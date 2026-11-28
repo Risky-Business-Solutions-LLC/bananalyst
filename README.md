@@ -1,4 +1,26 @@
+<div align="center">
+
+<img src="crates/app/assets/bananalyst-logo.png" alt="Bananalyst logo" width="112" />
+
 # Bananalyst
+
+**Open-canvas OSINT link-analysis workbench with cryptographic provenance.**
+
+Local-first desktop app for macOS, Windows & Linux · Zero accounts · Zero telemetry
+
+Built by **Risky Business Solutions** · Version **1.0.0** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/site/screenshots/board-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/site/screenshots/board-light.png" />
+  <img src="docs/site/screenshots/board-light.png" alt="Bananalyst 1.0 open canvas showing entities, Claim cards, watch-list hits, and the Inspector with Admiralty grading and provenance" width="100%" />
+</picture>
+
+</div>
+
+---
 
 An open-canvas link-analysis workbench for open-source investigations of fraud, financial crime,
 corporate due diligence, cyber threat intelligence, maritime/aviation tracking and blockchain
@@ -8,9 +30,6 @@ its source.
 
 Local-first: each case is a single `.bcase` file on your computer. No account, no cloud backend, no
 telemetry, and no network traffic except the lookups, tools and captures you explicitly run.
-
-Built by **Risky Business Solutions** · Version **1.0.0** · Licence: **GNU AGPL-3.0-or-later**
-(see [LICENSE](LICENSE)).
 
 ---
 
