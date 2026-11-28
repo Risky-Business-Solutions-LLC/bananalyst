@@ -294,7 +294,7 @@ impl Installer {
 
     /// Link the program into `~/.local/bin` for Terminal use (never
     /// replacing a file Bananalyst did not put there).
-    fn link(&self, program: &Path, binary: &str, notes: &mut Vec<String>) -> Option<PathBuf> {
+    fn link(&self, #[allow(unused_variables)] program: &Path, binary: &str, notes: &mut Vec<String>) -> Option<PathBuf> {
         let dir = self.link_dir.as_ref()?;
         if std::fs::create_dir_all(dir).is_err() {
             return None;

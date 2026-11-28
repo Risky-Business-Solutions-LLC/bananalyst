@@ -110,17 +110,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -186,10 +183,7 @@ fn is_forbidden_capture_host(raw_host: &str) -> bool {
     // Block non-canonical IPv4 encodings (dword `2130706433`, hex `0x7f000001`, shorthand `127.1`):
     // valid ICANN DNS TLDs are never all-numeric or hex-prefixed.
     let last_label = host.rsplit('.').next().unwrap_or("");
-    if last_label.bytes().all(|b| b.is_ascii_digit()) || last_label.starts_with("0x") {
-        return true;
-    }
-    false
+    last_label.bytes().all(|b| b.is_ascii_digit()) || last_label.starts_with("0x")
 }
 
 /// Validate that a URL is strictly `http://` or `https://` with a public host,
