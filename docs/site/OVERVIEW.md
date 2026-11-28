@@ -32,7 +32,7 @@ regulatory filings or published journalism. See the [README](../../README.md).
 * **Quiet Mode & Tor/SOCKS5h OPSEC**: one switch (`⌥⌘Q` / `Ctrl+Alt+Q`) blocks every lookup, tool
   and capture that would contact target infrastructure directly, and per-case fail-closed proxy
   settings route traffic over Tor with remote DNS resolution.
-* **Starling Cryptographic Provenance & Web Preservation**: Ed25519 bundle/audit signing, RFC 3161
+* **Cryptographic Provenance & Web Preservation** *(inspired by [Starling Lab for Data Integrity (Stanford/USC)](https://github.com/starlinglab/integrity-v2))*: Ed25519 bundle/audit signing, RFC 3161
   trusted timestamps, IPFS CIDv1 (`bafkrei…`), inbound & offline outbound **C2PA Content
   Credentials**, zero-script raw HTTP capture (default) plus isolated headless browser **WACZ 1.1.1**
   archives and full-page screenshots.

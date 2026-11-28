@@ -50,9 +50,9 @@ under `rejected/` is in the hash manifest and checked by `verify.py`.
 
 ## Per-asset metadata (`metadata/assets/<sha256>.json`)
 
-The top-level keys follow the asset attributes in Starling Lab's integrity-v2 pipeline
-(`docs/attributes.md` in <https://github.com/starlinglab/integrity-v2>), so the files can later be
-mapped onto that pipeline without conversion. Bananalyst's own record sits under `bananalyst`.
+The top-level keys follow the asset attributes in **Starling Lab for Data Integrity (Stanford/USC)**'s
+`integrity-v2` pipeline (`docs/attributes.md` in <https://github.com/starlinglab/integrity-v2>), so the
+files can later be mapped onto that pipeline without conversion. Bananalyst's own record sits under `bananalyst`.
 
 ```json
 {
@@ -152,9 +152,9 @@ key in both raw hex and standard RFC 8410 SPKI PEM.
 2. Or by hand: `shasum -a 256 -c manifest/sha256sums.txt` (macOS) / `sha256sum -c manifest/sha256sums.txt` (Linux),
    then recompute the audit chain and verify `manifest/bundle-signature.json` / `.tsr` tokens with `openssl`.
 
-## Path to Starling integrity-v2 (not integrated yet)
+## Path to Starling Lab for Data Integrity (`integrity-v2`)
 
-Intended mapping, to be tested in a later phase:
+Intended mapping for interoperability with **Starling Lab for Data Integrity (Stanford/USC)** (<https://github.com/starlinglab/integrity-v2>):
 
 * Sync the bundle's `assets/` folder as an integrity-v2 folder-preprocessor project path; asset
   files are plain, non-hidden and never end in `.partial`, as that preprocessor requires.

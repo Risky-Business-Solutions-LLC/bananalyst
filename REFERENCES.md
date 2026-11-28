@@ -13,7 +13,7 @@ standards and library documentation are listed; no commercial product was studie
 | Wayback API | Internet Archive Wayback Availability API | Wayback lookup: closest and earliest copies | <https://archive.org/help/wayback_api.php> |
 | RFC 3161 | Internet X.509 PKI Time-Stamp Protocol (TSP) | Time-stamp requests and tokens for captures | <https://www.rfc-editor.org/info/rfc3161/> |
 | c2pa-rs | Content Authenticity Initiative's Rust SDK for C2PA | Planned C2PA phase; `Evidence.c2pa` is reserved for it | <https://github.com/contentauth/c2pa-rs> and <https://docs.rs/c2pa/latest/c2pa/> |
-| integrity-v2 | Starling Lab integrity-v2 | Evidence Bundle **layout and attribute names only** (no code read, no integration) | <https://github.com/starlinglab/integrity-v2> |
+| integrity-v2 | Starling Lab for Data Integrity (Stanford/USC) — `integrity-v2` | Evidence Bundle layout, IPFS CIDv1 & asset attribute naming (`docs/attributes.md`; independent Rust implementation) | <https://github.com/starlinglab/integrity-v2> |
 | WCAG 2.1 AA | W3C Web Content Accessibility Guidelines 2.1, level AA | Contrast (SC 1.4.3, 1.4.11), use of colour (SC 1.4.1), keyboard access | <https://www.w3.org/TR/WCAG21/> |
 | Berkeley Protocol | Berkeley Protocol on Digital Open Source Investigations (OHCHR and UC Berkeley Human Rights Center, 2022) | Provenance, preservation and verification practice | <https://www.ohchr.org/en/publications/policy-and-methodological-publications/berkeley-protocol-digital-open-source> |
 | Admiralty code | Source reliability A–F and information credibility 1–6 (NATO / Admiralty system) | Grading; F6 = "cannot be judged" is the default | Public summary: <https://en.wikipedia.org/wiki/Admiralty_code> |

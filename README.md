@@ -118,7 +118,8 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
   and Keychain-backed API keys automatically. Tools execute without a shell in a cleared environment
   with strict timeouts and output caps.
 
-### Starling Cryptographic Provenance & Modern Web Preservation
+### Cryptographic Provenance & Modern Web Preservation
+Inspired by the open data-integrity architecture of [**Starling Lab for Data Integrity (Stanford/USC)**](https://github.com/starlinglab/integrity-v2) (`integrity-v2` asset attribute & verification layout):
 * **Ed25519 signing & hash-chained audit logs**: canonical JSON audit chain verified on every open
   and save; optional Ed25519 bundle & audit signing backed by your OS credential store.
 * **RFC 3161 trusted timestamps & IPFS CIDv1**: cryptographic TSA timestamps (`sha256sums.tsr` and
@@ -218,6 +219,9 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
 
 * **Bananalyst**: Copyright © Risky Business Solutions. Free and open-source software under the
   **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`; see [LICENSE](LICENSE)).
+* **Provenance architecture credit**: Evidence Bundle attribute naming and integrity concepts draw
+  from the public specifications of [**Starling Lab for Data Integrity (Stanford/USC)**](https://github.com/starlinglab/integrity-v2)
+  (`integrity-v2`) and the OHCHR / UC Berkeley **Berkeley Protocol on Digital Open Source Investigations**.
 * **Atkinson Hyperlegible Next & Mono**: © Braille Institute of America, SIL Open Font License 1.1
   (`crates/app/assets/fonts/OFL.txt`).
 * **Phosphor Icons**: MIT licence via `egui-phosphor`.
