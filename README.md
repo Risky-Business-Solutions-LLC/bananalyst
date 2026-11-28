@@ -12,11 +12,26 @@ Built by **Risky Business Solutions** · Version **1.0.0** · Licence: [**GNU AG
 
 <br />
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/site/screenshots/board-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/site/screenshots/board-light.png" />
-  <img src="docs/site/screenshots/board-light.png" alt="Bananalyst 1.0 open canvas showing entities, Claim cards, watch-list hits, and the Inspector with Admiralty grading and provenance" width="100%" />
-</picture>
+<img src="docs/site/screenshots/board-light.png" alt="Bananalyst 1.0 open canvas in Light mode showing entities, Claim cards, watch-list hits, and the Inspector with Admiralty grading and provenance" width="100%" />
+
+<sub><em>Light mode — open canvas with Claim cards, watch-list hits, and full provenance in the Inspector.</em></sub>
+
+<br /><br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/site/screenshots/board-dark.png" alt="Bananalyst 1.0 in Dark mode with Quiet mode enabled" width="100%" /><br />
+      <sub><em>Dark mode · Quiet mode ON</em></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/site/screenshots/hierarchy.png" alt="Bananalyst 1.0 directed hierarchical layout with routed S-curve and shared-trunk links" width="100%" /><br />
+      <sub><em>Directed hierarchical layout · Routed links</em></sub>
+    </td>
+  </tr>
+</table>
+
+<sub>Includes Light, Dark, and Match System themes · <a href="docs/site/OVERVIEW.md">See all screens</a></sub>
 
 </div>
 
