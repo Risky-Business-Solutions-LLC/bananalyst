@@ -1,0 +1,7 @@
+[-] Starting a search on top 500 sites from the Maigret database...
+[!] You can run search by full list of sites with flag `-a`
+[+] GitHub: https://github.com/harbor_ops
+        ├─uid: 1234567
+        └─fullname: Harbor Ops
+[+] Keybase: https://keybase.io/harbor_ops
+[*] Search completed: 2 accounts found.

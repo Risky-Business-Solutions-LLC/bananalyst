@@ -1,0 +1,9 @@
+example.com.		10	IN	A	172.66.147.243
+example.com.		10	IN	A	104.20.23.154
+example.com.		66	IN	AAAA	2606:4700:10::6814:179a
+example.com.		66	IN	AAAA	2606:4700:10::ac42:93f3
+example.com.		2	IN	MX	0 .
+example.com.		65083	IN	NS	hera.ns.cloudflare.com.
+example.com.		65083	IN	NS	elliott.ns.cloudflare.com.
+example.com.		300	IN	TXT	"v=spf1 -all"
+example.com.		300	IN	TXT	"_k2n1y4vw3qtb4skdx9e7dxt97qrmmq9"

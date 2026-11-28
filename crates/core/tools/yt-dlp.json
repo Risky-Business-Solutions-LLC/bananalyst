@@ -1,0 +1,55 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "yt-dlp",
+  "name": "yt-dlp (social profile & media metadata)",
+  "version": "1",
+  "description": "Reads public metadata JSON for YouTube, TikTok, Instagram and X profiles/posts (channel/uploader name, bio, follower count, upload date and linked websites) without downloading any media or scraping arbitrary websites.",
+  "docs": "https://github.com/yt-dlp/yt-dlp",
+  "install_hint": "pipx install yt-dlp  (or brew install yt-dlp, or press Install)",
+  "binary": "yt-dlp",
+  "inputs": [
+    "youtube_account",
+    "tiktok_account",
+    "instagram_account",
+    "x_account"
+  ],
+  "outputs": [
+    "person",
+    "online_account",
+    "url",
+    "email"
+  ],
+  "contacts_target": false,
+  "contact_note": "Fetches public metadata from supported social/media platforms only (generic arbitrary-website extractor disabled, no media download).",
+  "args": [
+    "--dump-single-json",
+    "--skip-download",
+    "--no-playlist",
+    "--no-warnings",
+    "--playlist-items",
+    "1",
+    "--ies",
+    "default,-generic",
+    "{input}"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "yt_dlp"
+  },
+  "timeout_seconds": 120,
+  "test": {
+    "input": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  "install": {
+    "method": "python",
+    "package": "yt-dlp"
+  },
+  "verify": {
+    "args": [
+      "--version"
+    ],
+    "expect": [
+      "202"
+    ]
+  }
+}

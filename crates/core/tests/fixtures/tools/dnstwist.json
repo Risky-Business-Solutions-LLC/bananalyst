@@ -1,0 +1,3 @@
+[{"fuzzer":"*original","domain":"harborlane.example","dns_a":["192.0.2.10"]},
+ {"fuzzer":"homoglyph","domain":"harb0rlane.example","dns_a":["198.51.100.7"],"dns_mx":["mx.harb0rlane.example"]},
+ {"fuzzer":"addition","domain":"harborlanes.example","dns_ns":["ns1.parking.example"]}]

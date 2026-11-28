@@ -1,0 +1,10 @@
+[{"generated": 1762790400.0, "type": "Internet Name", "data": "mail.harborlane.example", "module": "sfp_dnsresolve", "source": "harborlane.example"},
+{"generated": 1762790401.0, "type": "IP Address", "data": "192.0.2.44", "module": "sfp_dnsresolve", "source": "mail.harborlane.example"},
+{"generated": 1762790402.0, "type": "Email Address", "data": "ops@harborlane.example", "module": "sfp_email", "source": "harborlane.example"},
+{"generated": 1762790403.0, "type": "Account on External Site", "data": "GitHub (Category: coding)\n<SFURL>https://github.example/harbor_ops</SFURL>", "module": "sfp_accounts", "source": "harbor_ops"},
+{"generated": 1762790404.0, "type": "Company Name", "data": "Harbor Lane Logistics Ltd", "module": "sfp_company", "source": "harborlane.example"},
+{"generated": 1762790405.0, "type": "Open TCP Port", "data": "192.0.2.44:443", "module": "sfp_shodan", "source": "192.0.2.44"},
+{"generated": 1762790406.0, "type": "Vulnerability - CVE Critical", "data": "CVE-2021-44228", "module": "sfp_shodan", "source": "192.0.2.44"},
+{"generated": 1762790407.0, "type": "Raw DNS Records", "data": "harborlane.example. 300 IN A 192.0.2.44", "module": "sfp_dnsraw", "source": "harborlane.example"},
+{"generated": 1762790408.0, "type": "Physical Address", "data": "1 Quay Street, Portsmouth", "module": "sfp_whois", "source": "harborlane.example"},
+{"generated": 1762790409.0, "type": "Linked URL - Internal", "data": "https://harborlane.example/contact", "module": "sfp_spider", "source": "harborlane.example"}]

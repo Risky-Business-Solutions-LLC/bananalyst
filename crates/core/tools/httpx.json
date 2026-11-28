@@ -1,0 +1,53 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "httpx",
+  "name": "httpx (ProjectDiscovery)",
+  "version": "1",
+  "description": "Probes web servers: status, title, server and technologies. Note: the Python package of the same name also installs an httpx command; this manifest expects ProjectDiscovery's.",
+  "docs": "https://github.com/projectdiscovery/httpx",
+  "install_hint": "brew install httpx  (ProjectDiscovery's httpx, not the Python package of the same name)",
+  "binary": "httpx",
+  "inputs": [
+    "domain",
+    "url",
+    "ip_address"
+  ],
+  "outputs": [
+    "url",
+    "ip_address"
+  ],
+  "contacts_target": true,
+  "contact_note": "Connects to the target's web servers directly.",
+  "args": [
+    "-u",
+    "{input}",
+    "-json",
+    "-silent",
+    "-title",
+    "-status-code",
+    "-tech-detect",
+    "-ip",
+    "-follow-redirects"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "httpx"
+  },
+  "timeout_seconds": 300,
+  "test": {
+    "input": "example.com"
+  },
+  "install": {
+    "method": "brew",
+    "formula": "httpx"
+  },
+  "verify": {
+    "args": [
+      "-version"
+    ],
+    "expect": [
+      "projectdiscovery",
+      "Current Version"
+    ]
+  }
+}

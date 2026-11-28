@@ -1,0 +1,80 @@
+{
+  "constructor_args": "0x000000000000000000000000000000000000000000000000000000174876e800000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000a546574686572205553440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000045553445400000000000000000000000000000000000000000000000000000000",
+  "is_partially_verified": true,
+  "is_changed_bytecode": false,
+  "abi": null,
+  "conflicting_implementations": null,
+  "certified": false,
+  "additional_sources": null,
+  "is_verified_via_sourcify": false,
+  "can_be_visualized_via_sol2uml": true,
+  "evm_version": "default",
+  "language": "solidity",
+  "is_verified_via_eth_bytecode_db": true,
+  "is_fully_verified": false,
+  "license_type": "none",
+  "is_blueprint": false,
+  "name": "TetherToken",
+  "creation_bytecode": null,
+  "external_libraries": [],
+  "proxy_type": null,
+  "implementations": [],
+  "verified_at": "2019-04-18T23:27:13.673983Z",
+  "is_verified_via_verifier_alliance": true,
+  "compiler_version": "v0.4.18+commit.9cf6e910",
+  "decoded_constructor_args": [
+    [
+      "100000000000",
+      {
+        "name": "_initialSupply",
+        "type": "uint256"
+      }
+    ],
+    [
+      "Tether USD",
+      {
+        "name": "_name",
+        "type": "string"
+      }
+    ],
+    [
+      "USDT",
+      {
+        "name": "_symbol",
+        "type": "string"
+      }
+    ],
+    [
+      "6",
+      {
+        "name": "_decimals",
+        "type": "uint256"
+      }
+    ]
+  ],
+  "sourcify_repo_url": null,
+  "optimization_runs": null,
+  "compiler_settings": {
+    "libraries": {},
+    "optimizer": {
+      "enabled": false
+    },
+    "outputSelection": {
+      "*": {
+        "": [
+          "*"
+        ],
+        "*": [
+          "*"
+        ]
+      }
+    }
+  },
+  "is_verified": true,
+  "verified_twin_address_hash": null,
+  "optimization_enabled": false,
+  "deployed_bytecode": null,
+  "source_code": null,
+  "creation_status": "success",
+  "file_path": ".sol"
+}

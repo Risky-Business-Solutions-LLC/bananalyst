@@ -1,0 +1,52 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "maigret",
+  "name": "Maigret",
+  "version": "1",
+  "description": "Finds accounts with a username on many websites and reads public profile details. Results are possible accounts: check each profile.",
+  "docs": "https://github.com/soxoj/maigret",
+  "install_hint": "pipx install maigret  (or press Install: own environment, all dependencies)",
+  "binary": "maigret",
+  "inputs": [
+    "username"
+  ],
+  "outputs": [
+    "online_account"
+  ],
+  "contacts_target": false,
+  "contact_note": "Asks public websites whether the username exists. The person is not contacted, but the sites see the queries.",
+  "args": [
+    "{input}",
+    "--no-color",
+    "--no-progressbar",
+    "--timeout",
+    "15"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "maigret"
+  },
+  "timeout_seconds": 900,
+  "test": {
+    "input": "octocat",
+    "args": [
+      "octocat",
+      "--site",
+      "GitHub",
+      "--no-color",
+      "--no-progressbar"
+    ]
+  },
+  "install": {
+    "method": "python",
+    "package": "maigret"
+  },
+  "verify": {
+    "args": [
+      "--version"
+    ],
+    "expect": [
+      "maigret"
+    ]
+  }
+}

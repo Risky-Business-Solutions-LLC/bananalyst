@@ -1,0 +1,4 @@
+harborlane.example (FQDN) --> ns_record --> ns1.registrar-dns.example (FQDN)
+pay.harborlane.example (FQDN) --> a_record --> 192.0.2.20 (IPAddress)
+192.0.2.0/24 (Netblock) --> contains --> 192.0.2.20 (IPAddress)
+cdn.harborlane.example

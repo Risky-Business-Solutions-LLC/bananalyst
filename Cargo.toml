@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["Risky Business Solutions"]
+repository = "https://github.com/risky-business-solutions/bananalyst"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+# The shipped app needs no debugging information.
+strip = "debuginfo"
+
+# Debug and test builds: line numbers in backtraces only (not full debugging
+# information), and no incremental caches, which grow with every rebuild and
+# are never pruned. Rebuilds after a change take a little longer.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# Argon2 and the UI are painfully slow unoptimised; keep debug builds usable.
+# Libraries carry no debugging information at all.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

@@ -1,0 +1,45 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "holehe",
+  "name": "holehe",
+  "version": "1",
+  "description": "Checks which sites an email address is registered on. Results are possible accounts.",
+  "docs": "https://github.com/megadose/holehe",
+  "install_hint": "pipx install holehe  (or press Install: own environment, all dependencies)",
+  "binary": "holehe",
+  "inputs": [
+    "email"
+  ],
+  "outputs": [
+    "online_account"
+  ],
+  "contacts_target": false,
+  "contact_note": "Asks public websites (sign-up and password-reset pages) about the address. The person is not contacted, but the sites see the queries.",
+  "args": [
+    "{input}",
+    "--only-used",
+    "--no-color",
+    "--no-clear"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "holehe"
+  },
+  "timeout_seconds": 300,
+  "test": {
+    "input": "test@example.com"
+  },
+  "install": {
+    "method": "python",
+    "package": "holehe"
+  },
+  "verify": {
+    "args": [
+      "--help"
+    ],
+    "expect": [
+      "holehe",
+      "email"
+    ]
+  }
+}

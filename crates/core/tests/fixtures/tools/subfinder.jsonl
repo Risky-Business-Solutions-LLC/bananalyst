@@ -1,0 +1,3 @@
+{"host":"mail.harborlane.example","input":"harborlane.example","source":"crtsh"}
+{"host":"pay.harborlane.example","input":"harborlane.example","source":"hackertarget"}
+{"host":"mail.harborlane.example","input":"harborlane.example","source":"alienvault"}

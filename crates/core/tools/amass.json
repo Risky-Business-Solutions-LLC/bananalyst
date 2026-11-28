@@ -1,0 +1,48 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "amass",
+  "name": "Amass (passive)",
+  "version": "1",
+  "description": "Maps subdomains and related network data. Runs in passive mode by default.",
+  "docs": "https://github.com/owasp-amass/amass",
+  "install_hint": "brew install amass",
+  "binary": "amass",
+  "inputs": [
+    "domain"
+  ],
+  "outputs": [
+    "domain",
+    "ip_address",
+    "network"
+  ],
+  "contacts_target": false,
+  "contact_note": "Passive mode (-passive): third-party sources only, no queries to the domain's own servers.",
+  "args": [
+    "enum",
+    "-passive",
+    "-d",
+    "{input}",
+    "-timeout",
+    "10"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "amass"
+  },
+  "timeout_seconds": 900,
+  "test": {
+    "input": "example.com",
+    "args": [
+      "enum",
+      "-passive",
+      "-d",
+      "example.com",
+      "-timeout",
+      "1"
+    ]
+  },
+  "install": {
+    "method": "brew",
+    "formula": "amass"
+  }
+}

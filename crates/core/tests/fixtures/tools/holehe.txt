@@ -1,0 +1,7 @@
+********************************************************************************
+   ops@harborlane.example
+********************************************************************************
+[+] instagram.com
+[+] spotify.com
+[+] Email used, [-] Email not used, [x] Rate limit, [!] Error
+121 websites checked in 8.43 seconds

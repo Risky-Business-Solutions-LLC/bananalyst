@@ -1,0 +1,3 @@
+Host: 192.0.2.10 (mail.harborlane.example)	Status: Up
+Host: 192.0.2.10 (mail.harborlane.example)	Ports: 22/open/tcp//ssh///, 25/open/tcp//smtp///, 80/filtered/tcp//http///	Ignored State: closed (97)
+# Nmap done: 1 IP address (1 host up) scanned in 2.10 seconds

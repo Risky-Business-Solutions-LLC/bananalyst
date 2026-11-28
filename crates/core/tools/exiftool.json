@@ -1,0 +1,36 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "exiftool",
+  "name": "ExifTool",
+  "version": "1",
+  "description": "Reads metadata (author, software, dates, GPS) from a captured file.",
+  "docs": "https://exiftool.org/",
+  "install_hint": "brew install exiftool",
+  "binary": "exiftool",
+  "inputs": [
+    "document"
+  ],
+  "outputs": [
+    "person",
+    "organisation",
+    "location"
+  ],
+  "contacts_target": false,
+  "contact_note": "Runs on this computer only.",
+  "args": [
+    "-json",
+    "{input_file}"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "exiftool"
+  },
+  "timeout_seconds": 120,
+  "test": {
+    "input": "test file"
+  },
+  "install": {
+    "method": "brew",
+    "formula": "exiftool"
+  }
+}

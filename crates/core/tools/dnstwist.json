@@ -1,0 +1,53 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "dnstwist",
+  "name": "dnstwist",
+  "version": "1",
+  "description": "Finds registered look-alike domains (typo-squatting, homoglyphs) of a domain.",
+  "docs": "https://github.com/elceef/dnstwist",
+  "install_hint": "pipx install dnstwist[full]  (or press Install: own environment, all dependencies)",
+  "binary": "dnstwist",
+  "inputs": [
+    "domain"
+  ],
+  "outputs": [
+    "domain",
+    "ip_address"
+  ],
+  "contacts_target": true,
+  "contact_note": "Resolves the domain and its look-alikes through your DNS resolver; the domain's own name servers may see the query.",
+  "args": [
+    "--registered",
+    "--format",
+    "json",
+    "{input}"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "dnstwist"
+  },
+  "timeout_seconds": 900,
+  "test": {
+    "input": "example.com",
+    "args": [
+      "--format",
+      "json",
+      "--fuzzers",
+      "addition",
+      "example.com"
+    ]
+  },
+  "install": {
+    "method": "python",
+    "package": "dnstwist[full]"
+  },
+  "verify": {
+    "args": [
+      "--help"
+    ],
+    "expect": [
+      "dnstwist",
+      "domain"
+    ]
+  }
+}

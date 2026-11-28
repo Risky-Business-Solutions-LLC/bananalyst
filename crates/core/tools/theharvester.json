@@ -1,0 +1,57 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "theharvester",
+  "name": "theHarvester",
+  "version": "1",
+  "description": "Gathers host names, email addresses and IP addresses for a domain from passive public sources (certificate logs, search APIs).",
+  "docs": "https://github.com/laramies/theHarvester",
+  "install_hint": "Install button (pip from the GitHub repository; theHarvester needs a recent Python)",
+  "binary": "theHarvester",
+  "inputs": [
+    "domain"
+  ],
+  "outputs": [
+    "domain",
+    "email",
+    "ip_address"
+  ],
+  "contacts_target": false,
+  "contact_note": "Uses passive third-party sources only (no DNS brute force, no screenshots).",
+  "args": [
+    "-d",
+    "{input}",
+    "-b",
+    "crtsh,certspotter,hackertarget,rapiddns,otx",
+    "-l",
+    "500"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "theharvester"
+  },
+  "timeout_seconds": 600,
+  "test": {
+    "input": "example.com",
+    "args": [
+      "-d",
+      "example.com",
+      "-b",
+      "crtsh",
+      "-l",
+      "20"
+    ]
+  },
+  "install": {
+    "method": "python",
+    "package": "git+https://github.com/laramies/theHarvester.git"
+  },
+  "verify": {
+    "args": [
+      "-h"
+    ],
+    "expect": [
+      "theharvester",
+      "domain"
+    ]
+  }
+}

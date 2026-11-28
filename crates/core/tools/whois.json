@@ -1,0 +1,39 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "whois",
+  "name": "whois",
+  "version": "1",
+  "description": "Registration details of a domain or IP address from the WHOIS service.",
+  "docs": "https://www.rfc-editor.org/info/rfc3912/",
+  "install_hint": "Included with macOS (/usr/bin/whois)",
+  "binary": "whois",
+  "inputs": [
+    "domain",
+    "ip_address"
+  ],
+  "outputs": [
+    "domain",
+    "organisation",
+    "email",
+    "phone_number",
+    "location",
+    "network"
+  ],
+  "contacts_target": false,
+  "contact_note": "Asks registry and registrar WHOIS servers, not the target.",
+  "args": [
+    "{input}"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "whois"
+  },
+  "timeout_seconds": 120,
+  "suggested_grade": "B2",
+  "test": {
+    "input": "example.com"
+  },
+  "install": {
+    "method": "system"
+  }
+}

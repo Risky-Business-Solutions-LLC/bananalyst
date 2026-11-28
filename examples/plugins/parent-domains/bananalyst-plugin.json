@@ -1,0 +1,15 @@
+{
+  "protocol": "bananalyst-plugin/1",
+  "id": "parent-domains",
+  "name": "Parent domains",
+  "version": "1.0.0",
+  "description": "Proposes each parent of a domain name (a.b.example -> b.example). Runs offline.",
+  "inputs": ["domain"],
+  "outputs": ["domain"],
+  "contacts_target": false,
+  "contact_note": "Runs on this computer only; nothing is contacted.",
+  "network": false,
+  "run": { "command": "python3", "args": ["-I", "plugin.py"] },
+  "timeout_seconds": 10,
+  "max_output_bytes": 1048576
+}

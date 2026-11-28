@@ -1,0 +1,54 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "sherlock",
+  "name": "Sherlock",
+  "version": "1",
+  "description": "Finds accounts with a username on hundreds of websites. Results are possible accounts: check each profile.",
+  "docs": "https://github.com/sherlock-project/sherlock",
+  "install_hint": "pipx install sherlock-project  (or press Install: own environment, all dependencies)",
+  "binary": "sherlock",
+  "inputs": [
+    "username"
+  ],
+  "outputs": [
+    "online_account"
+  ],
+  "contacts_target": false,
+  "contact_note": "Asks public websites whether the username exists. The person is not contacted, but the sites see the queries.",
+  "args": [
+    "{input}",
+    "--print-found",
+    "--no-color",
+    "--timeout",
+    "15"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "sherlock"
+  },
+  "timeout_seconds": 600,
+  "test": {
+    "input": "octocat",
+    "args": [
+      "octocat",
+      "--site",
+      "GitHub",
+      "--print-found",
+      "--no-color",
+      "--timeout",
+      "15"
+    ]
+  },
+  "install": {
+    "method": "python",
+    "package": "sherlock-project"
+  },
+  "verify": {
+    "args": [
+      "--version"
+    ],
+    "expect": [
+      "sherlock"
+    ]
+  }
+}

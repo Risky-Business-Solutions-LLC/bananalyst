@@ -1,0 +1,26 @@
+# ARIN WHOIS data and services are subject to the Terms of Use
+
+NetRange:       192.0.2.0 - 192.0.2.255
+CIDR:           192.0.2.0/24
+NetName:        HARBOR-NET-1
+NetHandle:      NET-192-0-2-0-1
+Parent:         NET192 (NET-192-0-0-0-0)
+NetType:        Direct Allocation
+Organization:   Harbor Lane Hosting (HLH-12)
+RegDate:        2019-04-01
+Updated:        2024-02-10
+
+OrgName:        Harbor Lane Hosting
+OrgId:          HLH-12
+Address:        1 Sample Quay
+Address:        Suite 4
+City:           Exampleton
+StateProv:      CA
+PostalCode:     90000
+Country:        US
+
+OrgAbuseHandle: ABUSE-HLH
+OrgAbusePhone:  +1-555-0100
+OrgAbuseEmail:  abuse@harborlane.example
+OrgTechPhone:   +1-555-0101
+OrgTechEmail:   noc@harborlane.example

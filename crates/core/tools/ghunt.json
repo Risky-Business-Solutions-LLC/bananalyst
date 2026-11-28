@@ -1,0 +1,61 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "ghunt",
+  "name": "GHunt (Google account OSINT)",
+  "version": "1",
+  "description": "Queries Google account metadata by email address or numeric Gaia ID (display name, Gaia ID, profile photo, YouTube channel and public Google Maps reviews). Run 'ghunt login' once in Terminal before enabling.",
+  "docs": "https://github.com/mxrch/GHunt",
+  "install_hint": "pipx install ghunt && ghunt login  (or press Install, then run ghunt login)",
+  "binary": "ghunt",
+  "inputs": [
+    "email",
+    "google_account"
+  ],
+  "outputs": [
+    "person",
+    "google_account",
+    "youtube_account",
+    "location",
+    "url"
+  ],
+  "contacts_target": false,
+  "contact_note": "Contacts Google APIs using your local GHunt login session, not the target directly.",
+  "enabled_by_default": false,
+  "args": [
+    "email",
+    "{input}"
+  ],
+  "args_by_kind": {
+    "email": [
+      "email",
+      "{input}"
+    ],
+    "google_account": [
+      "gaia",
+      "{input}"
+    ]
+  },
+  "output": {
+    "format": "builtin",
+    "parser": "ghunt"
+  },
+  "timeout_seconds": 120,
+  "test": {
+    "input": "example@gmail.com",
+    "args": [
+      "--help"
+    ]
+  },
+  "install": {
+    "method": "python",
+    "package": "ghunt"
+  },
+  "verify": {
+    "args": [
+      "--help"
+    ],
+    "expect": [
+      "ghunt"
+    ]
+  }
+}

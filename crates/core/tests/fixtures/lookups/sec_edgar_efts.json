@@ -1,0 +1,140 @@
+{
+  "hits": {
+    "total": {
+      "value": 1811,
+      "relation": "eq"
+    },
+    "hits": [
+      {
+        "_index": "edgar_file",
+        "_id": "0000320193-26-000026:a10-kexhibit23109262026.htm",
+        "_score": 9.249618,
+        "_source": {
+          "ciks": [
+            "0000320193"
+          ],
+          "period_ending": "2026-09-26",
+          "file_num": [
+            "001-36743"
+          ],
+          "display_names": [
+            "Apple Inc.  (AAPL)  (CIK 0000320193)"
+          ],
+          "xsl": null,
+          "sequence": "9",
+          "root_forms": [
+            "10-K"
+          ],
+          "file_date": "2026-11-03",
+          "biz_states": [
+            "CA"
+          ],
+          "sics": [
+            "3571"
+          ],
+          "form": "10-K",
+          "adsh": "0000320193-26-000026",
+          "film_num": [
+            "261514222"
+          ],
+          "biz_locations": [
+            "Cupertino, CA"
+          ],
+          "file_type": "EX-23.1",
+          "ma_i_individual": null,
+          "file_description": "EX-23.1",
+          "inc_states": [
+            "CA"
+          ],
+          "items": []
+        }
+      },
+      {
+        "_index": "edgar_file",
+        "_id": "0000320193-24-000123:a10-kexhibit23109282024.htm",
+        "_score": 9.219366,
+        "_source": {
+          "ciks": [
+            "0000320193"
+          ],
+          "period_ending": "2024-09-28",
+          "file_num": [
+            "001-36743"
+          ],
+          "display_names": [
+            "Apple Inc.  (AAPL)  (CIK 0000320193)"
+          ],
+          "xsl": null,
+          "sequence": "9",
+          "root_forms": [
+            "10-K"
+          ],
+          "file_date": "2024-11-01",
+          "biz_states": [
+            "CA"
+          ],
+          "sics": [
+            "3571"
+          ],
+          "form": "10-K",
+          "adsh": "0000320193-24-000123",
+          "film_num": [
+            "241416806"
+          ],
+          "biz_locations": [
+            "Cupertino, CA"
+          ],
+          "file_type": "EX-23.1",
+          "file_description": "EX-23.1",
+          "inc_states": [
+            "CA"
+          ],
+          "items": []
+        }
+      },
+      {
+        "_index": "edgar_file",
+        "_id": "0000320193-22-000108:a10-kexhibit23109242022.htm",
+        "_score": 9.214869,
+        "_source": {
+          "ciks": [
+            "0000320193"
+          ],
+          "period_ending": "2022-09-24",
+          "file_num": [
+            "001-36743"
+          ],
+          "display_names": [
+            "Apple Inc.  (AAPL)  (CIK 0000320193)"
+          ],
+          "xsl": null,
+          "sequence": 4,
+          "root_forms": [
+            "10-K"
+          ],
+          "file_date": "2022-10-28",
+          "biz_states": [
+            "CA"
+          ],
+          "sics": [
+            "3571"
+          ],
+          "form": "10-K",
+          "adsh": "0000320193-22-000108",
+          "film_num": [
+            "221338448"
+          ],
+          "biz_locations": [
+            "Cupertino, CA"
+          ],
+          "file_type": "EX-23.1",
+          "file_description": "EX-23.1",
+          "inc_states": [
+            "CA"
+          ],
+          "items": []
+        }
+      }
+    ]
+  }
+}

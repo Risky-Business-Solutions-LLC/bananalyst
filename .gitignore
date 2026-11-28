@@ -1,0 +1,35 @@
+# Rust & Cargo build artifacts
+/target
+/.cargo-home
+
+# Case files & local investigation workspaces (never commit local cases or graphs)
+*.bcase
+*.mtgl
+/investigation.cany/
+/inspiration/
+
+# OS, editor & local agent metadata
+.DS_Store
+**/.DS_Store
+/.gemini/
+/.impeccable/
+/.vscode/
+/.idea/
+*.swp
+__pycache__/
+*.py[cod]
+
+# Local run logs & session state
+bananalyst-run-log-*.log
+/agent-session.jsonl
+/build-activity.log
+/craft.json
+/feed.json
+/usage.json
+/questions.json
+/inbox/
+/checks/
+/pinned/
+/attachments/
+/reference/
+/bananalyst-logo.png

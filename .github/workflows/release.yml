@@ -1,0 +1,302 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Build macOS Universal (.dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Universal macOS binary, .app bundle, and .dmg
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$VER" == "$GITHUB_REF_NAME" ]]; then
+            VER="$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          fi
+
+          cargo build --release -p bananalyst --target aarch64-apple-darwin
+          cargo build --release -p bananalyst --target x86_64-apple-darwin
+
+          APP_DIR="dist/macos/Bananalyst.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist/out
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/bananalyst \
+            target/x86_64-apple-darwin/release/bananalyst \
+            -output "$APP_DIR/Contents/MacOS/bananalyst"
+          chmod +x "$APP_DIR/Contents/MacOS/bananalyst"
+
+          # Build macOS .icns icon set from bundled PNG logo
+          ICONSET="dist/Bananalyst.iconset"
+          mkdir -p "$ICONSET"
+          SRC="crates/app/assets/bananalyst-logo.png"
+          for sz in 16 32 128 256 512; do
+            sips -z "$sz" "$sz" "$SRC" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z "$sz2" "$sz2" "$SRC" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Bananalyst</string>
+            <key>CFBundleDisplayName</key>
+            <string>Bananalyst</string>
+            <key>CFBundleIdentifier</key>
+            <string>org.bananalyst.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>bananalyst</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSHumanReadableCopyright</key>
+            <string>Built by Risky Business Solutions. GNU AGPL-3.0-or-later.</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP_DIR"
+          ln -s /Applications dist/macos/Applications
+          cp LICENSE README.md dist/macos/
+
+          hdiutil create \
+            -volname "Bananalyst ${VER}" \
+            -srcfolder dist/macos \
+            -ov -format UDZO \
+            "dist/out/Bananalyst-${VER}-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/out/*
+
+  build-linux:
+    name: Build Linux (.deb, .AppImage, .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-0 \
+            libssl-dev \
+            file \
+            desktop-file-utils \
+            imagemagick
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and package .deb, .AppImage, and .tar.gz
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$VER" == "$GITHUB_REF_NAME" ]]; then
+            VER="$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          fi
+
+          cargo build --release -p bananalyst
+          mkdir -p dist/out
+
+          # 1. Portable .tar.gz
+          STAGE="dist/bananalyst-${VER}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/bananalyst LICENSE README.md "$STAGE/"
+          tar -C dist -czf "dist/out/bananalyst-${VER}-linux-x86_64.tar.gz" "bananalyst-${VER}-linux-x86_64"
+
+          # 2. Debian / Ubuntu .deb
+          DEB_ROOT="dist/deb/bananalyst_${VER}_amd64"
+          mkdir -p \
+            "$DEB_ROOT/DEBIAN" \
+            "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+            "$DEB_ROOT/usr/share/doc/bananalyst"
+
+          cp target/release/bananalyst "$DEB_ROOT/usr/bin/bananalyst"
+          chmod 0755 "$DEB_ROOT/usr/bin/bananalyst"
+          convert crates/app/assets/bananalyst-logo.png -resize 256x256 "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/bananalyst.png"
+          cp LICENSE "$DEB_ROOT/usr/share/doc/bananalyst/copyright"
+
+          cat > "$DEB_ROOT/usr/share/applications/bananalyst.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Bananalyst
+          Comment=Open-canvas OSINT link-analysis workbench
+          Exec=bananalyst
+          Icon=bananalyst
+          Terminal=false
+          Categories=Utility;Security;Network;
+          EOF
+
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: bananalyst
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libgtk-3-0t64 | libgtk-3-0, libxkbcommon0, libxcb1, libgl1
+          Maintainer: Risky Business Solutions
+          Description: Open-canvas OSINT link-analysis workbench
+           Local-first OSINT investigation workbench with cryptographic provenance,
+           49 built-in lookups, WACZ web preservation, and citation-locked tools.
+          EOF
+
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/out/bananalyst_${VER}_amd64.deb"
+
+          # 3. Portable Linux .AppImage (via official AppImageKit appimagetool)
+          APPDIR="dist/AppDir"
+          mkdir -p "$APPDIR/usr/bin"
+          cp target/release/bananalyst "$APPDIR/usr/bin/bananalyst"
+          cp "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/bananalyst.png" "$APPDIR/bananalyst.png"
+          cp "$DEB_ROOT/usr/share/applications/bananalyst.desktop" "$APPDIR/bananalyst.desktop"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          exec "${HERE}/usr/bin/bananalyst" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+
+          curl -fsSL -o dist/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x dist/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./dist/appimagetool "$APPDIR" \
+            "dist/out/Bananalyst-${VER}-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/out/*
+
+  build-windows:
+    name: Build Windows (.msi & .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binary, .zip, and .msi installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($Ver -eq $env:GITHUB_REF_NAME) {
+            $Ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          }
+
+          cargo build --release -p bananalyst
+          New-Item -ItemType Directory -Force -Path dist/out, dist/zip | Out-Null
+
+          # 1. Portable .zip
+          Copy-Item target/release/bananalyst.exe, LICENSE, README.md -Destination dist/zip/
+          Compress-Archive -Path dist/zip/* -DestinationPath "dist/out/Bananalyst-$Ver-windows-x86_64.zip"
+
+          # 2. Native Windows .msi installer via WiX v5
+          dotnet tool install --global wix --version 5.0.2
+          $Wxs = @"
+          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+            <Package Name="Bananalyst"
+                     Manufacturer="Risky Business Solutions"
+                     Version="$Ver"
+                     UpgradeCode="8A6412B3-51D9-48A6-A8D3-2F1E9D40B5C1"
+                     Scope="perUser">
+              <MajorUpgrade DowngradeErrorMessage="A newer version of Bananalyst is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+              <StandardDirectory Id="LocalAppDataFolder">
+                <Directory Id="INSTALLFOLDER" Name="Bananalyst" />
+              </StandardDirectory>
+              <StandardDirectory Id="ProgramMenuFolder" />
+              <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+                <Component Id="MainExecutable">
+                  <File Id="BananalystExe" Source="target/release/bananalyst.exe" KeyPath="yes">
+                    <Shortcut Id="StartMenuShortcut"
+                              Directory="ProgramMenuFolder"
+                              Name="Bananalyst"
+                              WorkingDirectory="INSTALLFOLDER"
+                              Advertise="no" />
+                  </File>
+                </Component>
+              </ComponentGroup>
+              <Feature Id="MainFeature" Title="Bananalyst" Level="1">
+                <ComponentGroupRef Id="AppFiles" />
+              </Feature>
+            </Package>
+          </Wix>
+          "@
+          Set-Content -Path dist/bananalyst.wxs -Value $Wxs -Encoding UTF8
+          wix build dist/bananalyst.wxs -arch x64 -o "dist/out/Bananalyst-$Ver-windows-x64.msi"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/out/*
+
+  publish:
+    name: Compute SHA-256 Checksums & Publish Release
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * | tee SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bananalyst-release-bundle
+          path: release-assets/*
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

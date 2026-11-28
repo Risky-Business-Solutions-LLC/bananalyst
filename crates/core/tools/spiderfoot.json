@@ -1,0 +1,87 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "spiderfoot",
+  "name": "SpiderFoot",
+  "version": "1",
+  "description": "Runs SpiderFoot's passive modules on one target (domain, IP address, network, email, phone number, username, person's name or Bitcoin address) and reads every event it reports.",
+  "docs": "https://github.com/smicallef/spiderfoot",
+  "install_hint": "Press Install: downloads it from GitHub into its own environment with all its dependencies",
+  "binary": "spiderfoot",
+  "inputs": [
+    "domain",
+    "ip_address",
+    "network",
+    "email",
+    "phone_number",
+    "username",
+    "person",
+    "crypto_address"
+  ],
+  "outputs": [
+    "domain",
+    "ip_address",
+    "email",
+    "phone_number",
+    "url",
+    "online_account",
+    "organisation",
+    "person",
+    "service",
+    "cve"
+  ],
+  "contacts_target": false,
+  "contact_note": "Passive modules only (-u passive): they ask third-party sources, not the target. Many modules need their own API keys, set in SpiderFoot; without them those modules are skipped. A scan can take a long time.",
+  "enabled_by_default": true,
+  "args": [
+    "-s",
+    "{input}",
+    "-u",
+    "passive",
+    "-o",
+    "json",
+    "-q"
+  ],
+  "args_by_kind": {
+    "username": [
+      "-s",
+      "\"{input}\"",
+      "-u",
+      "passive",
+      "-o",
+      "json",
+      "-q"
+    ],
+    "person": [
+      "-s",
+      "\"{input}\"",
+      "-u",
+      "passive",
+      "-o",
+      "json",
+      "-q"
+    ]
+  },
+  "output": {
+    "format": "builtin",
+    "parser": "spiderfoot"
+  },
+  "timeout_seconds": 3600,
+  "test": {
+    "input": "example.com",
+    "args": [
+      "-M"
+    ]
+  },
+  "install": {
+    "method": "git",
+    "url": "https://github.com/smicallef/spiderfoot"
+  },
+  "verify": {
+    "args": [
+      "--help"
+    ],
+    "expect": [
+      "SpiderFoot"
+    ]
+  }
+}

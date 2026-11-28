@@ -1,0 +1,20 @@
+[
+  {
+    "SourceFile": "sample.xmp",
+    "ExifToolVersion": 13.36,
+    "FileName": "sample.xmp",
+    "Directory": ".",
+    "FileSize": "689 bytes",
+    "FileModifyDate": "2026:11:07 21:07:10-08:00",
+    "FileAccessDate": "2026:11:07 21:07:10-08:00",
+    "FileInodeChangeDate": "2026:11:07 21:07:10-08:00",
+    "FilePermissions": "-rw-r--r--",
+    "FileType": "XMP",
+    "FileTypeExtension": "xmp",
+    "MIMEType": "application/rdf+xml",
+    "XMPToolkit": "Image::ExifTool 13.36",
+    "Creator": "Jane Okafor",
+    "Title": "Harbor Lane invoice",
+    "CreatorTool": "Sample Writer 2.1"
+  }
+]

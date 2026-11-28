@@ -1,0 +1,45 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "phoneinfoga",
+  "name": "PhoneInfoga (phone OSINT)",
+  "version": "1",
+  "description": "Scans an international phone number for country, carrier, line type, E.164 formatting and public search-engine footprints.",
+  "docs": "https://github.com/sundowndev/phoneinfoga",
+  "install_hint": "brew install phoneinfoga  (or download binary from github.com/sundowndev/phoneinfoga/releases)",
+  "binary": "phoneinfoga",
+  "inputs": [
+    "phone_number"
+  ],
+  "outputs": [
+    "location",
+    "organisation",
+    "url"
+  ],
+  "contacts_target": false,
+  "contact_note": "Queries public search engines (Google/OVH dorks) as well as local numbering tables, so search engines see the queried number; never calls or texts the number. Use Offline identifier decoder for zero-network checks.",
+  "args": [
+    "scan",
+    "-n",
+    "{input}"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "phoneinfoga"
+  },
+  "timeout_seconds": 120,
+  "test": {
+    "input": "+14155550100"
+  },
+  "install": {
+    "method": "brew",
+    "formula": "phoneinfoga"
+  },
+  "verify": {
+    "args": [
+      "version"
+    ],
+    "expect": [
+      "phoneinfoga"
+    ]
+  }
+}

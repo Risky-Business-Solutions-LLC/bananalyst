@@ -1,0 +1,14 @@
+   Domain Name: HARBORLANE.EXAMPLE
+   Registrar: Sample Registrar LLC
+   Registrar WHOIS Server: whois.sample-registrar.example
+   Creation Date: 2021-05-04T10:00:00Z
+   Name Server: NS1.REGISTRAR-DNS.EXAMPLE
+   Registrant Name: REDACTED FOR PRIVACY
+   Registrant Organization: Harbor Lane Holdings Ltd
+   Registrant Street: 12 Quay Road
+   Registrant City: Portsmouth
+   Registrant Postal Code: PO1 1AA
+   Registrant Country: GB
+   Registrant Phone: +44.2079460958
+   Registrant Email: ops@harborlane.example
+   Admin Country: GB

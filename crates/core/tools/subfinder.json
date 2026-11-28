@@ -1,0 +1,44 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "subfinder",
+  "name": "subfinder",
+  "version": "1",
+  "description": "Finds subdomains of a domain from passive sources.",
+  "docs": "https://github.com/projectdiscovery/subfinder",
+  "install_hint": "brew install subfinder",
+  "binary": "subfinder",
+  "inputs": [
+    "domain"
+  ],
+  "outputs": [
+    "domain"
+  ],
+  "contacts_target": false,
+  "contact_note": "Passive: asks third-party sources, not the domain's own servers.",
+  "args": [
+    "-d",
+    "{input}",
+    "-silent",
+    "-oJ"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "subfinder"
+  },
+  "timeout_seconds": 600,
+  "test": {
+    "input": "example.com",
+    "args": [
+      "-d",
+      "example.com",
+      "-silent",
+      "-oJ",
+      "-timeout",
+      "10"
+    ]
+  },
+  "install": {
+    "method": "brew",
+    "formula": "subfinder"
+  }
+}

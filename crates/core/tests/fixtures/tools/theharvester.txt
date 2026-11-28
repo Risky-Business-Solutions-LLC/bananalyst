@@ -1,0 +1,21 @@
+*******************************************************************
+*  theHarvester                                                   *
+*******************************************************************
+
+[*] Target: harborlane.example
+
+[*] IPs found: 2
+-------------------
+192.0.2.10
+192.0.2.11
+
+[*] Emails found: 2
+----------------------
+billing@harborlane.example
+ops@harborlane.example
+
+[*] Hosts found: 3
+---------------------
+mail.harborlane.example:192.0.2.10
+pay.harborlane.example
+vpn.harborlane.example:192.0.2.11

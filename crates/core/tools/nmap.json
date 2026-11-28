@@ -1,0 +1,49 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "nmap",
+  "name": "Nmap (port scan)",
+  "version": "1",
+  "description": "Scans the 100 most common TCP ports of a host. Off by default: a scan is active contact and may be unlawful without permission.",
+  "docs": "https://nmap.org/book/man.html",
+  "install_hint": "brew install nmap",
+  "binary": "nmap",
+  "inputs": [
+    "ip_address",
+    "domain"
+  ],
+  "outputs": [
+    "service",
+    "ip_address",
+    "domain"
+  ],
+  "contacts_target": true,
+  "contact_note": "Connects to the target's ports directly. Only scan systems you are authorised to test.",
+  "enabled_by_default": false,
+  "args": [
+    "-sT",
+    "-Pn",
+    "--top-ports",
+    "100",
+    "-oG",
+    "-",
+    "{input}"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "nmap"
+  },
+  "timeout_seconds": 900,
+  "test": {
+    "input": "127.0.0.1",
+    "args": [
+      "-sn",
+      "-oG",
+      "-",
+      "127.0.0.1"
+    ]
+  },
+  "install": {
+    "method": "brew",
+    "formula": "nmap"
+  }
+}

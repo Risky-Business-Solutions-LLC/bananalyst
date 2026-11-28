@@ -1,0 +1,44 @@
+{
+  "protocol": "bananalyst-tool/1",
+  "id": "dig",
+  "name": "dig",
+  "version": "1",
+  "description": "DNS records (A, AAAA, MX, NS, TXT) through your system resolver.",
+  "docs": "https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility",
+  "install_hint": "Included with macOS (/usr/bin/dig)",
+  "binary": "dig",
+  "inputs": [
+    "domain"
+  ],
+  "outputs": [
+    "ip_address",
+    "domain"
+  ],
+  "contacts_target": true,
+  "contact_note": "Your resolver forwards the queries to the domain's own name servers, which the target may run and log.",
+  "args": [
+    "+noall",
+    "+answer",
+    "{input}",
+    "A",
+    "{input}",
+    "AAAA",
+    "{input}",
+    "MX",
+    "{input}",
+    "NS",
+    "{input}",
+    "TXT"
+  ],
+  "output": {
+    "format": "builtin",
+    "parser": "dig"
+  },
+  "timeout_seconds": 60,
+  "test": {
+    "input": "example.com"
+  },
+  "install": {
+    "method": "system"
+  }
+}
