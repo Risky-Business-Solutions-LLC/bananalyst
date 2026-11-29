@@ -163,13 +163,9 @@ pub fn timeline(app: &mut App, ui: &mut egui::Ui) {
                     return false;
                 }
             }
-            if !q_lower.is_empty()
-                && !d.label.to_ascii_lowercase().contains(&q_lower)
-                && !d.kind.label().to_ascii_lowercase().contains(&q_lower)
-            {
-                return false;
-            }
-            true
+            q_lower.is_empty()
+                || d.label.to_ascii_lowercase().contains(&q_lower)
+                || d.kind.label().to_ascii_lowercase().contains(&q_lower)
         })
         .map(|(i, _)| i)
         .collect();

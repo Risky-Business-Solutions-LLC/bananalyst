@@ -724,13 +724,7 @@ impl App {
     /// addresses are only sent externally when clicked directly.
     pub fn lookup_auto_run(&self, spec: &bananalyst_core::lookup::LookupSpec) -> bool {
         let split_email = self.case().map(|c| c.settings.split_email_lookups).unwrap_or(false);
-        if spec.id == bananalyst_core::lookup::identity::PGP_ID {
-            return false;
-        }
-        if split_email && spec.id == "xposedornot" {
-            return false;
-        }
-        true
+        spec.id != bananalyst_core::lookup::identity::PGP_ID && !(split_email && spec.id == "xposedornot")
     }
 
     /// Every lookup offered now, for the menus.
