@@ -79,6 +79,12 @@ pub struct Prefs {
     /// Brave, Chromium, Edge, or Vivaldi.
     #[serde(default)]
     pub capture_browser_path: Option<PathBuf>,
+    /// Non-secret names of API keys that the analyst has saved in the OS
+    /// credential store (e.g. "virustotal", "tool:shodan"). Kept here so
+    /// Bananalyst never touches the Keychain at startup or when opening
+    /// Settings; secrets are only read lazily when a lookup or tool runs.
+    #[serde(default)]
+    pub saved_keys: std::collections::BTreeSet<String>,
 }
 
 /// Light, dark, or whatever the system uses.
@@ -283,8 +289,29 @@ pub fn delete_secret(name: &str) -> Result<(), String> {
     e.delete_credential().map_err(|e| e.to_string())
 }
 
-pub fn has_secret(name: &str) -> bool {
-    get_secret(name).is_some()
+/// Map a lookup id to the credential-store key name it reads, if any.
+/// Used for lazy on-demand Keychain loading so startup never triggers OS
+/// Keychain prompts.
+pub fn lookup_key_name(lookup_id: &str) -> Option<String> {
+    let name = match lookup_id {
+        "opensanctions" => "opensanctions",
+        "threatfox" | "malwarebazaar" | "urlhaus" => "threatfox",
+        "uk-companies-house" => "uk_companies_house",
+        "virustotal" => "virustotal",
+        "gfw-vessels" => "gfw_token",
+        "occrp-aleph" => "occrp_aleph",
+        "abuseipdb" => "abuseipdb",
+        "greynoise" => "greynoise",
+        "alienvault-otx" => "alienvault_otx",
+        "urlscan" => "urlscan",
+        "tron-address" => "tronscan",
+        "solana-address" => "solscan",
+        id if id.starts_with("tool:") => {
+            return Some(bananalyst_core::tools::KeySpec::secret_name(id.trim_start_matches("tool:")));
+        }
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 // ----- optional Keychain storage of case passphrases (off by default) -----

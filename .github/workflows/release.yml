@@ -45,10 +45,10 @@ jobs:
             -output "$APP_DIR/Contents/MacOS/bananalyst"
           chmod +x "$APP_DIR/Contents/MacOS/bananalyst"
 
-          # Build macOS .icns icon set from bundled PNG logo
+          # Build macOS .icns icon set from 1024x1024 matte-black banana app icon
           ICONSET="dist/Bananalyst.iconset"
           mkdir -p "$ICONSET"
-          SRC="crates/app/assets/bananalyst-logo.png"
+          SRC="crates/app/assets/bananalyst-app-icon.png"
           for sz in 16 32 128 256 512; do
             sips -z "$sz" "$sz" "$SRC" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
             sz2=$((sz * 2))
@@ -153,7 +153,7 @@ jobs:
 
           cp target/release/bananalyst "$DEB_ROOT/usr/bin/bananalyst"
           chmod 0755 "$DEB_ROOT/usr/bin/bananalyst"
-          convert crates/app/assets/bananalyst-logo.png -resize 256x256 "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/bananalyst.png"
+          convert crates/app/assets/bananalyst-app-icon.png -resize 256x256 "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/bananalyst.png"
           cp LICENSE "$DEB_ROOT/usr/share/doc/bananalyst/copyright"
 
           cat > "$DEB_ROOT/usr/share/applications/bananalyst.desktop" <<EOF

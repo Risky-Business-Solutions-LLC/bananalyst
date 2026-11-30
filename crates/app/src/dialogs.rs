@@ -198,7 +198,13 @@ impl Dialog {
         Dialog::Merge { ids, keep }
     }
     pub fn settings(app: &App) -> Dialog {
-        let mut keys: Vec<(String, String, bool, String)> = prefs::KNOWN_KEYS.iter().map(|(k, d)| (k.to_string(), d.to_string(), prefs::has_secret(k), String::new())).collect();
+        let mut keys: Vec<(String, String, bool, String)> = prefs::KNOWN_KEYS
+            .iter()
+            .map(|(k, d)| {
+                let present = app.prefs.saved_keys.contains(*k) || app.loaded_keys.contains_key(*k);
+                (k.to_string(), d.to_string(), present, String::new())
+            })
+            .collect();
         keys.sort_by(|a, b| a.0.cmp(&b.0));
         let case = app.doc.as_ref().map(|d| {
             let s = &d.case.settings;
@@ -1784,7 +1790,20 @@ impl Dialog {
                                 let cfg_clone = ai.clone();
                                 let local_only = case.as_ref().map(|c| c.local_models_only).unwrap_or(false);
                                 let net = app.engine.net.clone();
-                                let key = cfg_clone.backend.api_key_name().and_then(prefs::get_secret);
+                                let key = cfg_clone.backend.api_key_name().and_then(|k| {
+                                    if let Some(v) = app.loaded_keys.get(k).cloned() {
+                                        return Some(v);
+                                    }
+                                    if !app.prefs.saved_keys.contains(k) && !cfg_clone.backend.requires_api_key() {
+                                        return None;
+                                    }
+                                    let v = prefs::get_secret(k)?;
+                                    app.loaded_keys.insert(k.to_string(), v.clone());
+                                    if app.prefs.saved_keys.insert(k.to_string()) {
+                                        app.prefs.save();
+                                    }
+                                    Some(v)
+                                });
                                 let ctx2 = ctx.clone();
                                 std::thread::spawn(move || {
                                     let res = bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string());
@@ -1817,6 +1836,35 @@ impl Dialog {
                             }
                         }
                         style::section(ui, &p, &format!("Sources (API keys are kept in {})", style::KEYRING_NAME));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Bananalyst only reads a key from the credential store when you run a lookup that needs it.")
+                                    .small()
+                                    .color(c(p.text_muted)),
+                            );
+                            if ui
+                                .small_button("Check saved keys")
+                                .on_hover_text(format!("Scan {} for API keys saved in an earlier version of Bananalyst", style::KEYRING_NAME))
+                                .clicked()
+                            {
+                                let mut found = 0usize;
+                                for (name, _, present, _) in keys.iter_mut() {
+                                    if let Some(v) = prefs::get_secret(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                                        *present = true;
+                                        app.loaded_keys.insert(name.clone(), v);
+                                        app.prefs.saved_keys.insert(name.clone());
+                                        found += 1;
+                                    } else {
+                                        *present = false;
+                                        app.loaded_keys.remove(name);
+                                        app.prefs.saved_keys.remove(name);
+                                    }
+                                }
+                                app.prefs.save();
+                                app.reload_tools();
+                                *message = Some(format!("Found {found} saved API key(s) in {}.", style::KEYRING_NAME));
+                            }
+                        });
                         for (name, desc, present, input) in keys.iter_mut() {
                             ui.horizontal(|ui| {
                                 ui.label(desc.as_str());
@@ -1824,11 +1872,15 @@ impl Dialog {
                             });
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(input).password(true).hint_text("Paste a new key").desired_width(240.0));
-                                if ui.add_enabled(!input.is_empty(), egui::Button::new("Save key")).clicked() {
-                                    match prefs::set_secret(name, input) {
+                                if ui.add_enabled(!input.trim().is_empty(), egui::Button::new("Save key")).clicked() {
+                                    let trimmed = input.trim().to_string();
+                                    match prefs::set_secret(name, &trimmed) {
                                         Ok(()) => {
                                             *present = true;
                                             input.clear();
+                                            app.loaded_keys.insert(name.clone(), trimmed);
+                                            app.prefs.saved_keys.insert(name.clone());
+                                            app.prefs.save();
                                             *message = Some(format!("Key saved to {}", style::KEYRING_NAME));
                                             app.reload_tools();
                                         }
@@ -1839,6 +1891,9 @@ impl Dialog {
                                     match prefs::delete_secret(name) {
                                         Ok(()) => {
                                             *present = false;
+                                            app.loaded_keys.remove(name);
+                                            app.prefs.saved_keys.remove(name);
+                                            app.prefs.save();
                                             app.reload_tools();
                                         }
                                         Err(e) => *message = Some(format!("Credential store error: {e}")),
@@ -1876,6 +1931,8 @@ impl Dialog {
                                 let slot = tests.get(id).cloned();
                                 let running = slot.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
                                 if ui.add_enabled(!running, egui::Button::new("Test connection")).clicked() {
+                                    app.ensure_key_for_lookup(id);
+                                    let Some(l) = app.registry.get(id) else { return };
                                     let s: Slot = Arc::new(Mutex::new(None));
                                     tests.insert(id.to_string(), s.clone());
                                     let (net, kind) = (app.engine.net.clone(), l.spec().accepts.first().copied().unwrap_or(EntityKind::Other));

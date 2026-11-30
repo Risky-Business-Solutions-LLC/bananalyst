@@ -510,9 +510,8 @@ pub fn kind_icon(kind: bananalyst_core::model::EntityKind) -> &'static str {
     }
 }
 
-/// The Bananalyst logo (assets/bananalyst-logo.png), decoded to RGBA.
-pub fn logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/bananalyst-logo.png")[..]));
+fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()];
@@ -526,6 +525,17 @@ pub fn logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
         png::ColorType::Indexed => return None,
     };
     Some((rgba, info.width, info.height))
+}
+
+/// The Bananalyst logo (assets/bananalyst-logo.png), decoded to RGBA.
+pub fn logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    decode_png_rgba(&include_bytes!("../assets/bananalyst-logo.png")[..])
+}
+
+/// The Bananalyst desktop app icon (yellow banana on matte black,
+/// assets/bananalyst-app-icon.png), decoded to RGBA.
+pub fn app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    decode_png_rgba(&include_bytes!("../assets/bananalyst-app-icon.png")[..])
 }
 
 /// The logo as a texture, loaded once.

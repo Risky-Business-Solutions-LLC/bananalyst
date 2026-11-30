@@ -19,9 +19,9 @@ mod views;
 
 use eframe::egui;
 
-/// The app icon: the Bananalyst logo (assets/bananalyst-logo.png).
+/// The desktop window/dock icon (yellow banana on black: assets/bananalyst-app-icon.png).
 fn icon() -> egui::IconData {
-    match style::logo_rgba() {
+    match style::app_icon_rgba() {
         Some((rgba, width, height)) => egui::IconData { rgba, width, height },
         None => egui::IconData::default(),
     }
@@ -210,6 +210,13 @@ mod accessibility {
         assert!(infos.iter().any(|l| l.id == "fr-annuaire" && !l.needs_key));
         assert!(infos.iter().any(|l| l.id == "no-brreg" && !l.needs_key));
         assert!(infos.iter().any(|l| l.id == "uk-companies-house" && l.needs_key));
+        // Recording a key name in `prefs.saved_keys` marks it ready for Run-All
+        // without touching the OS Keychain at startup.
+        h.state_mut().prefs.saved_keys.insert("uk_companies_house".into());
+        let saved_infos = h.state().lookup_infos();
+        assert!(saved_infos.iter().any(|l| l.id == "uk-companies-house" && !l.needs_key));
+        assert!(saved_infos.iter().any(|l| l.id == "virustotal" && l.needs_key));
+        h.state_mut().prefs.saved_keys.clear();
         assert!(infos.iter().any(|l| l.id == "virustotal" && l.needs_key));
         assert!(infos.iter().any(|l| l.id == "malwarebazaar" && l.needs_key));
         assert!(infos.iter().any(|l| l.id == "urlhaus" && l.needs_key));

@@ -506,6 +506,11 @@ pub struct App {
     pub styled_dark: Option<bool>,
     /// Cached GPU texture for the currently inspected image evidence item, keyed by SHA-256.
     pub image_preview: Mutex<Option<ImagePreviewEntry>>,
+    /// In-memory session cache of secrets loaded lazily from the OS Keychain
+    /// (populated only when the analyst runs a keyed lookup/tool or saves a key).
+    pub loaded_keys: HashMap<String, String>,
+    /// Secret key names declared by custom external plugins (lookup id -> secret names).
+    pub plugin_secrets: HashMap<String, Vec<String>>,
 }
 
 impl App {
@@ -559,6 +564,8 @@ impl App {
             watch_sig: usize::MAX,
             styled_dark: None,
             image_preview: Mutex::new(None),
+            loaded_keys: HashMap::new(),
+            plugin_secrets: HashMap::new(),
         };
         app.reload_tools();
         // Check in the background that the tools found really start (a
@@ -636,38 +643,108 @@ impl App {
             if demo.assistant {
                 app.inspector_tab = InspectorTab::Assistant;
             }
-        } else {
-            app.unlock_master_in_background(None);
-            if let Some(last) = app.prefs.last_case.clone().filter(|p| p.exists()) {
-                app.actions.push(Action::OpenPath(last));
-            }
+        } else if let Some(last) = app.prefs.last_case.clone().filter(|p| p.exists()) {
+            // Never read macOS Keychain / credential store at startup: master
+            // passphrases and API keys are only requested lazily when an
+            // encrypted case is opened or a keyed lookup/tool is actually run.
+            app.actions.push(Action::OpenPath(last));
         }
         app
     }
 
     /// Load (again) the plugins and command-line tools, and register the
-    /// enabled ones as lookups.
+    /// enabled ones as lookups using ONLY already-loaded in-memory session
+    /// keys (never prompting the OS Keychain on startup).
     pub fn reload_tools(&mut self) {
         let mut registry = Registry::builtin();
         self.plugin_messages.clear();
+        self.plugin_secrets.clear();
         if let Some(dir) = prefs::plugins_dir() {
             let (loaded, errors) = plugin::load_all(&dir);
             for p in loaded {
-                let secrets: HashMap<String, String> = p.manifest.secrets.iter().filter_map(|s| prefs::get_secret(s).map(|v| (s.clone(), v))).collect();
+                let secrets: HashMap<String, String> = p
+                    .manifest
+                    .secrets
+                    .iter()
+                    .filter_map(|s| self.loaded_keys.get(s).map(|v| (s.clone(), v.clone())))
+                    .collect();
                 if let Ok(pl) = plugin::PluginLookup::load(&p.dir).map(|pl| pl.with_secrets(secrets)) {
+                    if !pl.manifest.secrets.is_empty() {
+                        self.plugin_secrets.insert(pl.spec().id.clone(), pl.manifest.secrets.clone());
+                    }
                     self.plugin_messages.push(format!("Loaded plugin {} {}", pl.manifest.name, pl.manifest.version));
                     registry.add(Arc::new(pl));
                 }
             }
             self.plugin_messages.extend(errors);
         }
-        let keys: HashMap<String, String> = prefs::KNOWN_KEYS.iter().filter_map(|(k, _)| prefs::get_secret(k).map(|v| (k.to_string(), v))).collect();
-        registry.set_api_keys(&keys);
+        registry.set_api_keys(&self.loaded_keys);
         self.tools = plugins::ToolSet::load(&self.prefs, false);
-        for t in self.tools.enabled_lookups() {
+        for t in self.tools.enabled_lookups(&self.loaded_keys) {
             registry.add(t);
         }
         self.registry = registry;
+    }
+
+    /// True when a lookup still requires an API key that is neither loaded in
+    /// memory nor recorded in `prefs.saved_keys`.
+    pub fn lookup_needs_key(&self, l: &dyn Lookup) -> bool {
+        if !l.needs_api_key() {
+            return false;
+        }
+        match prefs::lookup_key_name(&l.spec().id) {
+            Some(k) => !self.prefs.saved_keys.contains(&k),
+            None => true,
+        }
+    }
+
+    /// Lazily fetch the OS Keychain secret(s) needed by `id` right before
+    /// running that lookup or testing its connection. Never touches Keychain
+    /// for zero-key lookups or unconfigured optional keys.
+    pub fn ensure_key_for_lookup(&mut self, id: &str) {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(k) = prefs::lookup_key_name(id) {
+            names.push(k);
+        }
+        if let Some(ps) = self.plugin_secrets.get(id) {
+            names.extend(ps.iter().cloned());
+        }
+        if names.is_empty() {
+            return;
+        }
+        let requires_key_now = self.registry.get(id).map(|l| l.needs_api_key()).unwrap_or(false);
+        let mut changed = false;
+        let mut prefs_dirty = false;
+        for name in names {
+            if self.loaded_keys.contains_key(&name) {
+                continue;
+            }
+            if !self.prefs.saved_keys.contains(&name) && !requires_key_now {
+                continue;
+            }
+            if let Some(val) = prefs::get_secret(&name) {
+                let clean = val.trim().to_string();
+                if !clean.is_empty() {
+                    self.loaded_keys.insert(name.clone(), clean);
+                    if self.prefs.saved_keys.insert(name) {
+                        prefs_dirty = true;
+                    }
+                    changed = true;
+                }
+            } else if self.prefs.saved_keys.remove(&name) {
+                prefs_dirty = true;
+            }
+        }
+        if prefs_dirty {
+            self.prefs.save();
+        }
+        if changed {
+            if id.starts_with("tool:") || self.plugin_secrets.contains_key(id) {
+                self.reload_tools();
+            } else {
+                self.registry.set_api_keys(&self.loaded_keys);
+            }
+        }
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, tone: Tone) {
@@ -738,7 +815,7 @@ impl App {
                 let s = l.spec();
                 let auto_run = self.lookup_auto_run(s);
                 let skip_email_auto_run = split_email && s.id == "occrp-aleph";
-                let needs_key = l.needs_api_key();
+                let needs_key = self.lookup_needs_key(l.as_ref());
                 let mut tip = format!("{}\n{}", s.description, s.contact_note);
                 if needs_key {
                     tip.push_str("\nNeeds an API key in Settings -> Sources (skipped by Run all suitable lookups until a key is saved).");
@@ -809,7 +886,11 @@ impl App {
                     Ok((case, key)) => self.opened(case, Protection::Key(key), path),
                     Err(e) => self.toast(format!("Could not open the case: {e}"), Tone::Problem),
                 },
-                None => self.dialog = Some(Dialog::master_unlock(Some(path))),
+                None => {
+                    if !self.try_unlock_master_from_keychain(Some(path.clone())) {
+                        self.dialog = Some(Dialog::master_unlock(Some(path)));
+                    }
+                }
             }
         } else {
             self.dialog = Some(Dialog::unlock(path));
@@ -844,8 +925,24 @@ impl App {
         });
     }
 
-    /// Unlock the master key with the passphrase kept in the Keychain (at
-    /// start-up), or with one the analyst typed.
+    /// Try unlocking the master key lazily from the OS Keychain when the
+    /// analyst opens a protected case or invokes Case > Protect. Returns true
+    /// if a saved passphrase was found and unlocking started in the background.
+    pub fn try_unlock_master_from_keychain(&mut self, then_open: Option<PathBuf>) -> bool {
+        let Some(block) = prefs::load_master_block() else { return false };
+        let Some(secret) = prefs::get_master_passphrase() else { return false };
+        if then_open.is_some() {
+            self.busy = Some("Unlocking\u{2026}".into());
+        }
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let r = MasterKey::unlock(&block, &secret).map_err(|e| e.to_string());
+            let _ = tx.send(Bg::MasterUnlocked(r, then_open));
+        });
+        true
+    }
+
+    /// Unlock the master key with a passphrase the analyst typed.
     pub fn unlock_master_in_background(&mut self, typed: Option<(String, Option<PathBuf>)>) {
         let Some(block) = prefs::load_master_block() else { return };
         let (secret, then_open) = match typed {
@@ -1456,7 +1553,7 @@ impl App {
                     let quiet = self.quiet();
                     self.suitable_lookups(&ents)
                         .iter()
-                        .filter(|l| !(quiet && l.spec().contacts_target) && self.lookup_auto_run(l.spec()) && !l.needs_api_key())
+                        .filter(|l| !(quiet && l.spec().contacts_target) && self.lookup_auto_run(l.spec()) && !self.lookup_needs_key(l.as_ref()))
                         .map(|l| l.spec().id.clone())
                         .collect()
                 };
@@ -2204,6 +2301,7 @@ impl App {
     }
 
     pub fn run_lookup(&mut self, id: &str, items: &[ItemRef]) {
+        self.ensure_key_for_lookup(id);
         let Some(lookup) = self.registry.get(id) else { return };
         let Some(doc) = &mut self.doc else { return };
         let inputs: Vec<RunInput> = items
@@ -2428,7 +2526,20 @@ impl App {
                 return;
             }
         }
-        let api_key = job.config.backend.api_key_name().and_then(prefs::get_secret);
+        let api_key = job.config.backend.api_key_name().and_then(|k| {
+            if let Some(v) = self.loaded_keys.get(k).cloned() {
+                return Some(v);
+            }
+            if !self.prefs.saved_keys.contains(k) && !job.config.backend.requires_api_key() {
+                return None;
+            }
+            let v = prefs::get_secret(k)?;
+            self.loaded_keys.insert(k.to_string(), v.clone());
+            if self.prefs.saved_keys.insert(k.to_string()) {
+                self.prefs.save();
+            }
+            Some(v)
+        });
         if job.config.backend.requires_api_key() && api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
             let msg = format!("Add an API key for {} in Settings > Sources first", job.config.backend.label());
             self.assistant.last_error = Some(msg.clone());

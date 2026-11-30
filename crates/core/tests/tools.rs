@@ -3,13 +3,20 @@
 //! sandboxed runner.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 use bananalyst_core::case::Case;
-use bananalyst_core::lookup::{Draft, Lookup, LookupOutput};
+#[cfg(unix)]
+use bananalyst_core::lookup::Lookup;
+use bananalyst_core::lookup::{Draft, LookupOutput};
 use bananalyst_core::model::*;
+#[cfg(unix)]
 use bananalyst_core::net::Net;
-use bananalyst_core::tools::{self, OutputSpec, RunLog, ToolLookup, ToolManifest};
+#[cfg(unix)]
+use bananalyst_core::tools::{RunLog, ToolLookup};
+use bananalyst_core::tools::{self, OutputSpec, ToolManifest};
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tools").join(name)).unwrap()

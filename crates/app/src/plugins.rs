@@ -79,13 +79,17 @@ impl ToolSet {
         set
     }
 
-    /// The tools that are installed and switched on, as lookups.
-    pub fn enabled_lookups(&self) -> Vec<Arc<dyn Lookup>> {
+    /// The tools that are installed and switched on, as lookups. Uses only
+    /// already-loaded session keys so startup never touches the OS Keychain.
+    pub fn enabled_lookups(&self, loaded_keys: &std::collections::HashMap<String, String>) -> Vec<Arc<dyn Lookup>> {
         self.entries
             .iter()
             .filter(|e| e.enabled)
             .filter_map(|e| match &e.status {
-                ToolStatus::Installed(p) => Some(Arc::new(tool_lookup(&e.manifest, p)) as Arc<dyn Lookup>),
+                ToolStatus::Installed(p) => {
+                    let key = e.manifest.key.as_ref().and_then(|_| loaded_keys.get(&KeySpec::secret_name(&e.manifest.id)).cloned());
+                    Some(Arc::new(ToolLookup::new(e.manifest.clone(), p.clone(), run_log()).with_key(key)) as Arc<dyn Lookup>)
+                }
                 _ => None,
             })
             .collect()
@@ -681,7 +685,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                             ui.label(RichText::new(format!("Runs: {}", m.command_line())).small().monospace().color(c(p.text_muted)));
                         });
                         if let Some(spec) = &m.key {
-                            let saved = prefs::has_secret(&KeySpec::secret_name(&m.id));
+                            let sec_name = KeySpec::secret_name(&m.id);
+                            let saved = app.prefs.saved_keys.contains(&sec_name) || app.loaded_keys.contains_key(&sec_name);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(format!("{} {}:", icon::KEY, spec.label)).small().strong());
                                 ui.label(RichText::new(if saved { "saved in the Keychain" } else { "not saved yet" }).small().color(c(if saved { p.text_muted } else { p.risk })));
@@ -692,15 +697,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                         ToolStatus::Installed(p) => Some(p.clone()),
                                         _ => None,
                                     };
-                                    st.message = Some(match save_key(m, program, &typed.clone(), ui.ctx().clone()) {
-                                        Ok(msg) => msg,
+                                    let val = typed.trim().to_string();
+                                    st.message = Some(match save_key(m, program, &val, ui.ctx().clone()) {
+                                        Ok(msg) => {
+                                            app.loaded_keys.insert(sec_name.clone(), val);
+                                            app.prefs.saved_keys.insert(sec_name.clone());
+                                            app.prefs.save();
+                                            msg
+                                        }
                                         Err(err) => format!("Could not save the key: {err}"),
                                     });
                                     typed.clear();
                                     reload = true;
                                 }
                                 if saved && style::confirm_button(ui, &p, ("forget_key", m.id.as_str()), "Forget", &format!("Remove the key from {}? This can\u{2019}t be undone.", style::KEYRING_NAME), "Remove Key") {
-                                    let _ = prefs::delete_secret(&KeySpec::secret_name(&m.id));
+                                    let _ = prefs::delete_secret(&sec_name);
+                                    app.loaded_keys.remove(&sec_name);
+                                    app.prefs.saved_keys.remove(&sec_name);
+                                    app.prefs.save();
                                     st.message = Some(format!("The {} is no longer kept in the Keychain.", spec.label));
                                     reload = true;
                                 }
