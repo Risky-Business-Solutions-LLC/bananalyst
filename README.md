@@ -170,6 +170,7 @@ Inspired by the open data-integrity architecture of [**Starling Lab for Data Int
 
 Pre-built binaries and installers for **macOS** (`.dmg`), **Linux** (`.deb` and `.AppImage`) and
 **Windows** (`.msi` and `.zip`) are built automatically by GitHub Actions on each `v*` release tag.
+See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing, verification, and privacy details.
 
 To build from source, install **Rust 1.85+** from <https://rustup.rs> (on Linux, install standard
 desktop headers: `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
@@ -225,6 +226,7 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
 ## Documentation
 
 * [SECURITY.md](SECURITY.md) — Threat model, OPSEC guarantees and vulnerability disclosure policy
+* [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Code signing policy, team roles and privacy declaration
 * [CONTRIBUTING.md](CONTRIBUTING.md) — How to add lookups, CLI tools, plugins and pull requests
 * [EVIDENCE_BUNDLE.md](EVIDENCE_BUNDLE.md) — Evidence Bundle layout, signatures and `verify.py`
 * [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md) — External plugin JSON protocol and all 50 entity codes
@@ -238,6 +240,8 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
 
 * **Bananalyst**: Copyright © Risky Business Solutions. Free and open-source software under the
   **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`; see [LICENSE](LICENSE)).
+* **Windows code signing**: Free code signing provided by [SignPath.io](https://about.signpath.io/),
+  certificate by [SignPath Foundation](https://signpath.org/) (see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)).
 * **Provenance architecture credit**: Evidence Bundle attribute naming and integrity concepts draw
   from the public specifications of [**Starling Lab for Data Integrity (Stanford/USC)**](https://github.com/starlinglab/integrity-v2)
   (`integrity-v2`) and the OHCHR / UC Berkeley **Berkeley Protocol on Digital Open Source Investigations**.

@@ -387,6 +387,47 @@ jobs:
           Set-Content -Path dist/bananalyst.wxs -Value $Wxs -Encoding UTF8
           wix build dist/bananalyst.wxs -arch x64 -o "dist/out/Bananalyst-$Ver-windows-x64.msi"
 
+      - name: Check whether SignPath Foundation secrets are configured
+        id: signpath_check
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        shell: pwsh
+        run: |
+          if ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORGANIZATION_ID) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
+          }
+
+      - name: Upload unsigned Windows artifact for SignPath
+        if: steps.signpath_check.outputs.enabled == 'true'
+        id: upload-windows-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows
+          path: dist/out/*
+
+      - name: Sign Windows release via SignPath Foundation
+        if: steps.signpath_check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'bananalyst' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-windows-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/out-signed
+
+      - name: Replace unsigned outputs with SignPath-signed binaries
+        if: steps.signpath_check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item -Force dist/out/*
+          Copy-Item -Recurse dist/out-signed/* dist/out/
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -402,6 +443,7 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
