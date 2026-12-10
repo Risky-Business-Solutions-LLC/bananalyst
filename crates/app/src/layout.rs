@@ -194,6 +194,9 @@ impl App {
                 if item(ui, has_case, "Watch-list\u{2026}", "") {
                     acts.push(Action::ImportWatchlist);
                 }
+                if item(ui, has_case, "Merge Another Case (.bcase)\u{2026}", "") {
+                    acts.push(Action::MergeCase);
+                }
                 ui.separator();
                 if item(ui, has_case, "Capture a Web Page or File\u{2026}", &style::shift_cmd("C")) {
                     acts.push(Action::Capture);

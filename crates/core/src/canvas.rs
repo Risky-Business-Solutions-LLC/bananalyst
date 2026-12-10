@@ -901,6 +901,344 @@ pub fn shortest_path(case: &Case, from: Id, to: Id) -> Option<(Vec<Id>, Vec<Id>)
     None
 }
 
+/// Result of cycle / circular-loop detection over a case's graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CycleReport {
+    /// Entities participating in at least one detected cycle.
+    pub entity_ids: Vec<Id>,
+    /// Relationships lying on at least one detected cycle.
+    pub relationship_ids: Vec<Id>,
+    /// Number of elementary cycles enumerated (capped for huge dense graphs).
+    pub cycle_count: usize,
+    /// Sample elementary cycles (each as a sequence of entity IDs).
+    pub cycles: Vec<Vec<Id>>,
+}
+
+const MAX_ENUM_CYCLES: usize = 64;
+const MAX_CYCLE_DEPTH: usize = 8;
+
+/// Find directed cycles (`A -> B -> ... -> A`) in the live (non-rejected) graph.
+///
+/// Uses Tarjan's Strongly Connected Components (O(V + E)) to identify every
+/// node and directed edge belonging to a cycle, plus bounded DFS enumeration
+/// of elementary cycles. If `seed` is non-empty, restricts to cycles in
+/// components touching at least one selected seed entity.
+pub fn directed_cycles(case: &Case, seed: &[Id]) -> Option<CycleReport> {
+    let live: HashSet<Id> = live_entities(case).map(|e| e.id).collect();
+    let mut nodes: Vec<Id> = live.iter().copied().collect();
+    nodes.sort();
+    let idx_of: HashMap<Id, usize> = nodes.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let n = nodes.len();
+    let mut adj: Vec<Vec<(usize, Id)>> = vec![Vec::new(); n];
+    for r in &case.relationships {
+        if r.review.status == ReviewStatus::Rejected || r.from == r.to {
+            continue;
+        }
+        if let (Some(&u), Some(&v)) = (idx_of.get(&r.from), idx_of.get(&r.to)) {
+            adj[u].push((v, r.id));
+        }
+    }
+
+    // Iterative Tarjan SCC so deep graphs never overflow the call stack.
+    let mut index_counter = 0usize;
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if disc[start] != usize::MAX {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        disc[start] = index_counter;
+        low[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((u, edge_i)) = call_stack.pop() {
+            if edge_i < adj[u].len() {
+                call_stack.push((u, edge_i + 1));
+                let (v, _) = adj[u][edge_i];
+                if disc[v] == usize::MAX {
+                    disc[v] = index_counter;
+                    low[v] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    low[u] = low[u].min(disc[v]);
+                }
+            } else {
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[u]);
+                }
+                if low[u] == disc[u] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    if comp.len() >= 2 {
+                        sccs.push(comp);
+                    }
+                }
+            }
+        }
+    }
+
+    let seed_set: HashSet<usize> = seed.iter().filter_map(|id| idx_of.get(id).copied()).collect();
+    let mut entity_set: HashSet<usize> = HashSet::new();
+    let mut rel_ids: Vec<Id> = Vec::new();
+    let mut rel_seen: HashSet<Id> = HashSet::new();
+    let mut cycles: Vec<Vec<Id>> = Vec::new();
+
+    for comp in sccs {
+        let comp_set: HashSet<usize> = comp.iter().copied().collect();
+        if !seed_set.is_empty() && !comp.iter().any(|u| seed_set.contains(u)) {
+            continue;
+        }
+        for &u in &comp {
+            entity_set.insert(u);
+            for &(v, rid) in &adj[u] {
+                if comp_set.contains(&v) && rel_seen.insert(rid) {
+                    rel_ids.push(rid);
+                }
+            }
+        }
+
+        // Enumerate canonical elementary cycles inside this SCC (starting at minimum node index).
+        let mut sorted_comp = comp;
+        sorted_comp.sort_unstable();
+        for &s in &sorted_comp {
+            if cycles.len() >= MAX_ENUM_CYCLES {
+                break;
+            }
+            let mut path = vec![s];
+            let mut in_path = HashSet::new();
+            in_path.insert(s);
+            let mut dfs: Vec<(usize, usize)> = vec![(s, 0)];
+            while let Some((u, ei)) = dfs.pop() {
+                if cycles.len() >= MAX_ENUM_CYCLES {
+                    break;
+                }
+                if ei < adj[u].len() {
+                    dfs.push((u, ei + 1));
+                    let (v, _) = adj[u][ei];
+                    if !comp_set.contains(&v) || v < s {
+                        continue;
+                    }
+                    if v == s && path.len() >= 2 {
+                        if seed_set.is_empty() || path.iter().any(|x| seed_set.contains(x)) {
+                            let cyc: Vec<Id> = path.iter().map(|&i| nodes[i]).collect();
+                            if !cycles.contains(&cyc) {
+                                cycles.push(cyc);
+                            }
+                        }
+                    } else if path.len() < MAX_CYCLE_DEPTH && in_path.insert(v) {
+                        path.push(v);
+                        dfs.push((v, 0));
+                    }
+                } else if path.len() > 1 {
+                    let popped = path.pop().unwrap();
+                    in_path.remove(&popped);
+                }
+            }
+        }
+    }
+
+    if entity_set.is_empty() {
+        return None;
+    }
+    let mut entity_ids: Vec<Id> = entity_set.into_iter().map(|i| nodes[i]).collect();
+    entity_ids.sort();
+    let cycle_count = cycles.len().max(1);
+    Some(CycleReport { entity_ids, relationship_ids: rel_ids, cycle_count, cycles })
+}
+
+/// Find all closed circular loops in the undirected graph (ignoring arrow
+/// direction) — catches circular financing triangles/diamonds like
+/// `Fund X -> NVDA`, `NVDA -> Startup Y`, `Fund X -> Startup Y` as well as
+/// bidirectional 2-node loops.
+///
+/// Uses Tarjan's biconnected components decomposition (O(V + E)): every block
+/// containing at least two edges forms a closed loop. If `seed` is non-empty,
+/// restricts to cyclic blocks containing at least one seed entity.
+pub fn closed_loops(case: &Case, seed: &[Id]) -> Option<CycleReport> {
+    let live: HashSet<Id> = live_entities(case).map(|e| e.id).collect();
+    let mut nodes: Vec<Id> = live.iter().copied().collect();
+    nodes.sort();
+    let idx_of: HashMap<Id, usize> = nodes.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let n = nodes.len();
+
+    // Build undirected edge list with unique edge index so parallel edges work accurately.
+    let mut edges: Vec<(usize, usize, Id)> = Vec::new();
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for r in &case.relationships {
+        if r.review.status == ReviewStatus::Rejected || r.from == r.to {
+            continue;
+        }
+        if let (Some(&u), Some(&v)) = (idx_of.get(&r.from), idx_of.get(&r.to)) {
+            let eid = edges.len();
+            edges.push((u, v, r.id));
+            adj[u].push((v, eid));
+            adj[v].push((u, eid));
+        }
+    }
+
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut time = 0usize;
+    let mut edge_stack: Vec<usize> = Vec::new();
+    let mut visited_edge = vec![false; edges.len()];
+    let mut cyclic_blocks: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if disc[start] != usize::MAX {
+            continue;
+        }
+        // Frame: (u, parent_edge_id_opt, next_adj_index)
+        let mut stack: Vec<(usize, Option<usize>, usize)> = vec![(start, None, 0)];
+        disc[start] = time;
+        low[start] = time;
+        time += 1;
+
+        while let Some((u, pe, ai)) = stack.pop() {
+            if ai < adj[u].len() {
+                stack.push((u, pe, ai + 1));
+                let (v, eid) = adj[u][ai];
+                if pe == Some(eid) {
+                    continue;
+                }
+                if !visited_edge[eid] {
+                    visited_edge[eid] = true;
+                    edge_stack.push(eid);
+                }
+                if disc[v] == usize::MAX {
+                    disc[v] = time;
+                    low[v] = time;
+                    time += 1;
+                    stack.push((v, Some(eid), 0));
+                } else if disc[v] < disc[u] {
+                    low[u] = low[u].min(disc[v]);
+                }
+            } else if let Some(parent_eid) = pe {
+                let (eu, ev, _) = edges[parent_eid];
+                let parent = if eu == u { ev } else { eu };
+                low[parent] = low[parent].min(low[u]);
+                if low[u] >= disc[parent] {
+                    let mut block = Vec::new();
+                    while let Some(popped) = edge_stack.pop() {
+                        block.push(popped);
+                        if popped == parent_eid {
+                            break;
+                        }
+                    }
+                    if block.len() >= 2 {
+                        cyclic_blocks.push(block);
+                    }
+                }
+            }
+        }
+        // Drain any leftover edges in root's stack (e.g. parallel edges on a 2-node component).
+        if edge_stack.len() >= 2 {
+            cyclic_blocks.push(std::mem::take(&mut edge_stack));
+        } else {
+            edge_stack.clear();
+        }
+    }
+
+    let seed_set: HashSet<usize> = seed.iter().filter_map(|id| idx_of.get(id).copied()).collect();
+    let mut entity_set: HashSet<usize> = HashSet::new();
+    let mut rel_ids: Vec<Id> = Vec::new();
+    let mut rel_seen: HashSet<Id> = HashSet::new();
+    let mut cycles: Vec<Vec<Id>> = Vec::new();
+
+    for block in cyclic_blocks {
+        let mut block_nodes: HashSet<usize> = HashSet::new();
+        let mut block_adj: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for &eid in &block {
+            let (u, v, _) = edges[eid];
+            block_nodes.insert(u);
+            block_nodes.insert(v);
+            block_adj.entry(u).or_default().push((v, eid));
+            block_adj.entry(v).or_default().push((u, eid));
+        }
+        if !seed_set.is_empty() && !block_nodes.iter().any(|u| seed_set.contains(u)) {
+            continue;
+        }
+        for &u in &block_nodes {
+            entity_set.insert(u);
+        }
+        for &eid in &block {
+            let rid = edges[eid].2;
+            if rel_seen.insert(rid) {
+                rel_ids.push(rid);
+            }
+        }
+
+        // Enumerate sample elementary undirected loops in this block.
+        let mut sorted_nodes: Vec<usize> = block_nodes.into_iter().collect();
+        sorted_nodes.sort_unstable();
+        for &s in &sorted_nodes {
+            if cycles.len() >= MAX_ENUM_CYCLES {
+                break;
+            }
+            let mut path = vec![s];
+            let mut used_edges: Vec<usize> = Vec::new();
+            let mut in_path = HashSet::new();
+            in_path.insert(s);
+            let mut dfs: Vec<(usize, usize)> = vec![(s, 0)];
+            while let Some((u, ei)) = dfs.pop() {
+                if cycles.len() >= MAX_ENUM_CYCLES {
+                    break;
+                }
+                let nbrs = block_adj.get(&u).map(Vec::as_slice).unwrap_or(&[]);
+                if ei < nbrs.len() {
+                    dfs.push((u, ei + 1));
+                    let (v, eid) = nbrs[ei];
+                    if v < s || used_edges.contains(&eid) {
+                        continue;
+                    }
+                    if v == s && path.len() >= 2 {
+                        // Canonicalize undirected direction to avoid counting A-B-C and A-C-B twice.
+                        if (path.len() == 2 || path[1] < *path.last().unwrap())
+                            && (seed_set.is_empty() || path.iter().any(|x| seed_set.contains(x)))
+                        {
+                            let cyc: Vec<Id> = path.iter().map(|&i| nodes[i]).collect();
+                            if !cycles.contains(&cyc) {
+                                cycles.push(cyc);
+                            }
+                        }
+                    } else if path.len() < MAX_CYCLE_DEPTH && in_path.insert(v) {
+                        path.push(v);
+                        used_edges.push(eid);
+                        dfs.push((v, 0));
+                    }
+                } else if path.len() > 1 {
+                    let popped = path.pop().unwrap();
+                    in_path.remove(&popped);
+                    used_edges.pop();
+                }
+            }
+        }
+    }
+
+    if entity_set.is_empty() {
+        return None;
+    }
+    let mut entity_ids: Vec<Id> = entity_set.into_iter().map(|i| nodes[i]).collect();
+    entity_ids.sort();
+    let cycle_count = cycles.len().max(1);
+    Some(CycleReport { entity_ids, relationship_ids: rel_ids, cycle_count, cycles })
+}
+
 /// One hit from a case-wide full-text search across entities, links,
 /// evidence, notes, properties, questions, hypotheses, and claims.
 #[derive(Clone, Debug, PartialEq, Eq)]

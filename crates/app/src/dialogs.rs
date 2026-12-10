@@ -78,6 +78,8 @@ pub struct ClaimEvidenceRow {
 pub enum Dialog {
     /// A Phase 1 case protected by its own passphrase.
     Unlock { path: PathBuf, pass: String, remember: bool, error: Option<String> },
+    /// Unlock a protected `.bcase` file in order to merge it into the open case.
+    MergeCaseUnlock { path: PathBuf, pass: String, error: Option<String> },
     MasterSetup { pass1: String, pass2: String, keychain: bool, error: Option<String> },
     MasterUnlock { path: Option<PathBuf>, pass: String, error: Option<String> },
     /// The one-time recovery key, shown when the master passphrase is first set.
@@ -330,6 +332,7 @@ impl Dialog {
     pub fn set_error(&mut self, e: String) {
         match self {
             Dialog::Unlock { error, .. }
+            | Dialog::MergeCaseUnlock { error, .. }
             | Dialog::MasterSetup { error, .. }
             | Dialog::MasterUnlock { error, .. }
             | Dialog::Capture { error, .. }
@@ -345,7 +348,7 @@ impl Dialog {
     /// Whether the analyst has typed or changed something that closing would lose.
     fn has_input(&self) -> bool {
         match self {
-            Dialog::Unlock { pass, .. } | Dialog::MasterUnlock { pass, .. } => !pass.is_empty(),
+            Dialog::Unlock { pass, .. } | Dialog::MergeCaseUnlock { pass, .. } | Dialog::MasterUnlock { pass, .. } => !pass.is_empty(),
             Dialog::MasterSetup { pass1, pass2, .. } => !pass1.is_empty() || !pass2.is_empty(),
             Dialog::Paste { title, text } => !title.trim().is_empty() || !text.trim().is_empty(),
             Dialog::Capture { url, .. } => !url.trim().is_empty(),
@@ -399,6 +402,30 @@ impl Dialog {
                         Choice::Primary => {
                             *error = None;
                             app.start_open(path.clone(), pass.clone(), *remember);
+                        }
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
+                    }
+                }
+                Dialog::MergeCaseUnlock { path, pass, error } => {
+                    ui.heading("Unlock case to merge");
+                    ui.label(path.display().to_string());
+                    ui.add_space(style::tokens::SP2);
+                    ui.label("Enter the passphrase or recovery key for the case you are merging:");
+                    let r = ui.add(egui::TextEdit::singleline(pass).password(true).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    if let Some(e) = error {
+                        ui.label(RichText::new(e.as_str()).color(c(p.risk)));
+                    }
+                    let _ = r;
+                    match dialog_buttons(ui, &p, "Unlock & merge", !busy && !pass.is_empty(), Submit::Return, Some("Cancel"), |_| {}) {
+                        Choice::Primary => {
+                            let path_clone = path.clone();
+                            let secret = pass.clone();
+                            match app.merge_case_with_passphrase(&path_clone, &secret) {
+                                Ok(()) => keep = false,
+                                Err(e) => *error = Some(e),
+                            }
                         }
                         Choice::Cancel => keep = false,
                         Choice::None => {}
@@ -1782,7 +1809,7 @@ impl Dialog {
                         });
                         ui.horizontal(|ui| {
                             ui.label("Model name");
-                            ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2 or claude-sonnet-4-20250514").desired_width(240.0));
+                            ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-2.5-flash, claude-sonnet-4-20250514").desired_width(240.0));
                             let probing = ai_probe.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
                             if ui.add_enabled(!probing, egui::Button::new("Test & detect models")).clicked() {
                                 let slot = Arc::new(Mutex::new(None));

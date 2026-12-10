@@ -82,6 +82,7 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
         cmd("Import list of values", "", Action::ImportList);
         cmd("Import from tool output", "", Action::ImportToolOutput);
         cmd("Load a watch-list", "", Action::ImportWatchlist);
+        cmd("Merge another case (.bcase)", "", Action::MergeCase);
         cmd("New results: add to canvas", "", Action::SetResultsMode(bananalyst_core::model::ResultsMode::Canvas));
         cmd("New results: send to Review Queue", "", Action::SetResultsMode(bananalyst_core::model::ResultsMode::ReviewQueue));
         cmd("New question", "", Action::NewQuestion);

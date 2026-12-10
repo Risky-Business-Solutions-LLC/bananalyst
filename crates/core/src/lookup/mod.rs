@@ -22,6 +22,7 @@ pub mod rdap;
 pub mod sources;
 pub mod threat_intel;
 pub mod tron_sol;
+pub mod us_disclosures;
 pub mod wayback;
 
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -268,6 +269,10 @@ impl Registry {
                 Arc::new(community_intel::AbuseIpDb::new()),
                 Arc::new(community_intel::GreyNoise::new()),
                 Arc::new(community_intel::AlienVaultOtx::new()),
+                Arc::new(corporate::SecEdgarFilings::new()),
+                Arc::new(us_disclosures::ProPublica990::new()),
+                Arc::new(us_disclosures::OpenFec::new()),
+                Arc::new(us_disclosures::SenateLda::new()),
             ],
         }
     }

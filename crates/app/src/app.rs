@@ -120,6 +120,10 @@ pub enum SelectTool {
     SimilarSiblings,
     /// The shortest paths joining every selected pair (2 to 12 items).
     ShortestPath,
+    /// Directed cycles (A -> B -> ... -> A), optionally scoped to selected items.
+    DirectedCycles,
+    /// Closed circular loops regardless of link direction (e.g. circular financing ties).
+    ClosedLoops,
     Invert,
     OfType(EntityKind),
     Bookmarked,
@@ -140,7 +144,11 @@ impl SelectTool {
             (SelectTool::SameType, "Same type", true),
             (SelectTool::SimilarSiblings, "Similar siblings (same type, same link)", true),
         ],
-        &[(SelectTool::ShortestPath, "Path between selected items", true)],
+        &[
+            (SelectTool::ShortestPath, "Path between selected items", true),
+            (SelectTool::DirectedCycles, "Directed cycles (loops)", false),
+            (SelectTool::ClosedLoops, "Closed loops (circular ties)", false),
+        ],
         &[(SelectTool::Bookmarked, "Bookmarked", false), (SelectTool::WatchHits, "Watch-list hits", false), (SelectTool::Unreviewed, "Unreviewed", false)],
     ];
 }
@@ -353,6 +361,7 @@ pub enum Action {
     ImportCsv,
     ImportList,
     ImportWatchlist,
+    MergeCase,
     ExportAuditLog,
     ExportStix,
     ExportCsv,
@@ -1872,6 +1881,7 @@ impl App {
             Action::ImportCsv => self.dialog = Some(Dialog::import_csv()),
             Action::ImportList => self.dialog = Some(Dialog::import_list()),
             Action::ImportWatchlist => self.import_watchlist(),
+            Action::MergeCase => self.merge_case_picker(),
             Action::ExportAuditLog => {
                 let Some(case) = self.case() else { return };
                 let text = case.audit.to_jsonl();
@@ -2207,6 +2217,66 @@ impl App {
                     }
                 }
             }
+            SelectTool::DirectedCycles => {
+                match ops::directed_cycles(case, &sel) {
+                    Some(rep) => {
+                        let n_ent = rep.entity_ids.len();
+                        let n_rel = rep.relationship_ids.len();
+                        let n_cyc = rep.cycle_count;
+                        let zoom_ids = rep.entity_ids.clone();
+                        self.selection = rep.entity_ids.into_iter().map(ItemRef::Entity).collect();
+                        self.canvas.selected_group = None;
+                        self.canvas.zoom_to = Some(zoom_ids);
+                        self.toast(
+                            format!(
+                                "Found {n_cyc} directed cycle{} ({n_ent} entities, {n_rel} links)",
+                                if n_cyc == 1 { "" } else { "s" }
+                            ),
+                            Tone::Info,
+                        );
+                        return;
+                    }
+                    None => {
+                        let msg = if sel.is_empty() {
+                            "No directed cycles found in this case."
+                        } else {
+                            "No directed cycles involve the selected item(s)."
+                        };
+                        self.toast(msg, Tone::Info);
+                        return;
+                    }
+                }
+            }
+            SelectTool::ClosedLoops => {
+                match ops::closed_loops(case, &sel) {
+                    Some(rep) => {
+                        let n_ent = rep.entity_ids.len();
+                        let n_rel = rep.relationship_ids.len();
+                        let n_cyc = rep.cycle_count;
+                        let zoom_ids = rep.entity_ids.clone();
+                        self.selection = rep.entity_ids.into_iter().map(ItemRef::Entity).collect();
+                        self.canvas.selected_group = None;
+                        self.canvas.zoom_to = Some(zoom_ids);
+                        self.toast(
+                            format!(
+                                "Found {n_cyc} closed loop{} ({n_ent} entities, {n_rel} links)",
+                                if n_cyc == 1 { "" } else { "s" }
+                            ),
+                            Tone::Info,
+                        );
+                        return;
+                    }
+                    None => {
+                        let msg = if sel.is_empty() {
+                            "No closed loops found in this case."
+                        } else {
+                            "No closed loops involve the selected item(s)."
+                        };
+                        self.toast(msg, Tone::Info);
+                        return;
+                    }
+                }
+            }
             SelectTool::Invert => {
                 let all: Vec<Id> = case.entities.iter().filter(|e| e.review.status != ReviewStatus::Rejected).map(|e| e.id).collect();
                 ops::invert(&all, &sel)
@@ -2352,6 +2422,71 @@ impl App {
             Ok(())
         });
         self.toast(format!("Watch-list \u{201c}{name}\u{201d} loaded: {n} entries. Matches are highlighted in the risk colour."), Tone::Info);
+    }
+
+    fn merge_case_picker(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Bananalyst case", &["bcase"])
+            .set_directory(prefs::cases_dir())
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => return self.toast(format!("Could not read case file: {e}"), Tone::Problem),
+        };
+        if !casefile::is_encrypted(&bytes) {
+            match casefile::open_plain(&bytes) {
+                Ok(other) => self.apply_merged_case(other, &path),
+                Err(e) => self.toast(format!("Could not open case to merge: {e}"), Tone::Problem),
+            }
+            return;
+        }
+        if casefile::uses_master_key(&bytes) {
+            if let Some(mk) = &self.master {
+                if let Ok((other, _)) = casefile::open_with_master(&bytes, mk) {
+                    self.apply_merged_case(other, &path);
+                    return;
+                }
+            }
+        }
+        self.dialog = Some(Dialog::MergeCaseUnlock { path, pass: String::new(), error: None });
+    }
+
+    pub fn merge_case_with_passphrase(&mut self, path: &std::path::Path, secret: &str) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("Could not read case file: {e}"))?;
+        let (other, _) = casefile::open(&bytes, secret).map_err(|e| e.to_string())?;
+        self.apply_merged_case(other, path);
+        Ok(())
+    }
+
+    fn apply_merged_case(&mut self, other: Case, path: &std::path::Path) {
+        let file_name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "case.bcase".into());
+        let mut summary_out = None;
+        self.step("Merge case", |c| {
+            let s = c.merge_case(&other, &file_name).map_err(|e| e.to_string())?;
+            summary_out = Some(s);
+            Ok(())
+        });
+        if let Some(s) = summary_out {
+            self.canvas.reload_positions = true;
+            self.toast(
+                format!(
+                    "Merged \u{201c}{}\u{201d}: +{} entities ({} merged), +{} links, +{} evidence, +{} claims",
+                    s.source_case_name,
+                    s.entities_added,
+                    s.entities_deduplicated,
+                    s.relationships_added,
+                    s.evidence_added,
+                    s.claims_added
+                ),
+                Tone::Info,
+            );
+        }
     }
 
     fn save_evidence_copy(&mut self, id: Id) {

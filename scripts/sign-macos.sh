@@ -20,11 +20,12 @@ cd "$ROOT_DIR"
 
 VER="${VERSION:-$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)}"
 IDENTITY="${APPLE_SIGNING_IDENTITY:-Developer ID Application: Risky Business Solutions LLC (LKJ9C4SY7P)}"
-APP_DIR="dist/macos-local/Bananalyst.app"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bananalyst-sign.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+APP_DIR="${STAGE_DIR}/dmg/Bananalyst.app"
 OUT_DIR="dist/out"
 
 echo "==> Building Bananalyst ${VER}"
-rm -rf dist/macos-local dist/Bananalyst.iconset
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$OUT_DIR"
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
@@ -43,7 +44,7 @@ fi
 chmod +x "$APP_DIR/Contents/MacOS/bananalyst"
 
 # Build .icns icon
-ICONSET="dist/Bananalyst.iconset"
+ICONSET="${STAGE_DIR}/Bananalyst.iconset"
 mkdir -p "$ICONSET"
 SRC="crates/app/assets/bananalyst-app-icon.png"
 for sz in 16 32 128 256 512; do
@@ -87,31 +88,37 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 echo "==> Signing .app with: ${IDENTITY}"
+xattr -cr "$APP_DIR"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR/Contents/MacOS/bananalyst"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-ln -s /Applications dist/macos-local/Applications
-cp LICENSE README.md dist/macos-local/
+ln -s /Applications "${STAGE_DIR}/dmg/Applications"
+cp LICENSE README.md "${STAGE_DIR}/dmg/"
 
+DMG_STAGE="${STAGE_DIR}/Bananalyst-${VER}-macos-${ARCH_SUFFIX}.dmg"
 DMG_PATH="${OUT_DIR}/Bananalyst-${VER}-macos-${ARCH_SUFFIX}.dmg"
 echo "==> Creating DMG: ${DMG_PATH}"
 hdiutil create \
   -volname "Bananalyst ${VER}" \
-  -srcfolder dist/macos-local \
+  -srcfolder "${STAGE_DIR}/dmg" \
   -ov -format UDZO \
-  "$DMG_PATH"
+  "$DMG_STAGE"
 
-codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
+xattr -cr "$DMG_STAGE"
+codesign --force --timestamp --sign "$IDENTITY" "$DMG_STAGE"
 
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
   echo "==> Submitting to Apple Notary Service using profile '${NOTARY_PROFILE}'..."
-  xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$DMG_STAGE" --keychain-profile "$NOTARY_PROFILE" --wait
   echo "==> Stapling notarization ticket..."
-  xcrun stapler staple "$DMG_PATH"
-  xcrun stapler validate "$DMG_PATH"
-  spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
-else
+  xcrun stapler staple "$DMG_STAGE"
+  xcrun stapler validate "$DMG_STAGE"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_STAGE"
+fi
+
+cp -f "$DMG_STAGE" "$DMG_PATH"
+if [[ -z "${NOTARY_PROFILE:-}" ]]; then
   echo "==> Signed DMG ready at: ${DMG_PATH}"
   echo "    (Set NOTARY_PROFILE=<profile> to also notarize & staple locally.)"
 fi

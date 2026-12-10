@@ -32,6 +32,7 @@ fn every_lookup_declares_whether_it_contacts_the_target() {
                     "malwarebazaar", "urlhaus", "virustotal",
                     "littlesis", "peeringdb", "urlscan", "xposedornot",
                     "occrp-aleph", "abuseipdb", "greynoise", "alienvault-otx",
+                    "sec-edgar-filings", "propublica-990", "openfec", "senate-lda",
                 ]
                 .map(|id| (id, false))
             )

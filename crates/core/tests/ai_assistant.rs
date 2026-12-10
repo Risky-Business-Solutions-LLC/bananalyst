@@ -967,3 +967,50 @@ fn attestation_screenshot_file_cap_sift_legend_and_claim_canvas_positions() {
     assert!(sent.contains("Screenshot of logged-in inbox"));
     case.validate().unwrap();
 }
+
+#[test]
+fn gemini_backend_defaults_policy_and_url_normalization() {
+    assert!(AiBackend::ALL.contains(&AiBackend::Gemini));
+    assert_eq!(AiBackend::Gemini.code(), "gemini");
+    assert_eq!(AiBackend::Gemini.api_key_name(), Some("ai_gemini"));
+    assert!(AiBackend::Gemini.requires_api_key());
+    assert_eq!(
+        AiBackend::Gemini.default_base_url(),
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+    );
+
+    // Gemini OpenAI-compatible URLs must NOT get a broken `/v1` appended.
+    assert_eq!(
+        ai::normalize_v1_url(AiBackend::Gemini.default_base_url(), "/chat/completions"),
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    );
+    assert_eq!(
+        ai::normalize_v1_url(AiBackend::Gemini.default_base_url(), "/models"),
+        "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    );
+    // OpenAI, Anthropic, and OpenRouter URLs preserve expected `/v1` routing.
+    assert_eq!(
+        ai::normalize_v1_url("https://api.openai.com", "/chat/completions"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        ai::normalize_v1_url("https://openrouter.ai/api/v1", "/chat/completions"),
+        "https://openrouter.ai/api/v1/chat/completions"
+    );
+    assert_eq!(
+        ai::normalize_v1_url("https://api.anthropic.com", "/messages"),
+        "https://api.anthropic.com/v1/messages"
+    );
+
+    // Local-only policy blocks Gemini until explicitly allowed; allowed when off.
+    let mut case = sample::harbor_lane("S.A.");
+    case.set_ai_settings(true, true);
+    let gem_cfg = AiConfig {
+        backend: AiBackend::Gemini,
+        base_url: AiBackend::Gemini.default_base_url().into(),
+        model: AiBackend::Gemini.default_model().into(),
+    };
+    assert!(matches!(case.check_ai_policy(&gem_cfg), Err(AiError::LocalOnlyBlocked(_))));
+    case.set_ai_settings(true, false);
+    assert_eq!(case.check_ai_policy(&gem_cfg), Ok(false));
+}

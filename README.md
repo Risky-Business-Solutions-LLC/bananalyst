@@ -8,7 +8,7 @@
 
 Local-first desktop app for macOS, Windows & Linux · Zero accounts · Zero telemetry
 
-Built by **Risky Business Solutions** · Version **1.0.1** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
+Built by **Risky Business Solutions** · Version **1.1.0** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
 
 <br />
 
@@ -82,8 +82,9 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
   grid layouts with live spacing presets (*Compact / Normal / Spacious / Wide*); **Claim cards**
   alongside entity pills; non-overlapping label placement; *Size by* connectivity; overview minimap
   (`Shift+⌘M`); rich *Select* menu (neighbours, N-hop grow, parents, children, leaves, similar
-  siblings, shortest paths between 2–12 items, bookmarked, watch-list hits, unreviewed); and copy/
-  paste of subgraphs across cases.
+  similar siblings, shortest paths between 2–12 items, directed cycles & closed circular loops, bookmarked,
+  watch-list hits, unreviewed); copy/paste of subgraphs across cases; and full **Case Merge** (`.bcase` →
+  master `.bcase` with canonical entity deduplication, blob preservation, and archived source audit log).
 * **Five synchronized views**: **Canvas**, **Table** (sortable/filterable entities & links),
   **Timeline** (zoomable axis with date-range and keyword filters), **Money Flow** (multi-hop value
   flows with curved parallel arcs, pan and zoom), and **Report** (footnoted Markdown & PDF with
@@ -95,7 +96,7 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
   Solana, Tron, Monero, smart contracts, securities/ISIN), and physical assets (vessels, aircraft,
   vehicles/VIN, real estate). Full code table in [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md).
 
-### 49 Built-in OSINT Lookups (48 Passive + 1 Active DNS)
+### 53 Built-in OSINT Lookups (52 Passive + 1 Active DNS)
 * **Offline standards decoder (zero network, Admiralty A1)**: decodes ISO 3779 vehicle VINs, ITU-R
   M.585 maritime MMSI/IMO flag states, ISO 13616 IBANs, ISO 9362 SWIFT/BICs, US ABA / IN IFSC / UK
   sort / AU BSB routing codes, ISO/IEC 7812 card BIN/Luhn (masked PAN only in evidence), E.164 phone
@@ -110,9 +111,12 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
 * **Corporate, Sanctions & Power Mapping**: **GLEIF** (name, registration number or LEI to legal
   entity & parent/child hierarchy), **France Annuaire des Entreprises** & **Norway Brønnøysund**
   (zero-key companies, HQ & named directors), **UK Companies House** (free key: officers & PSC
-  beneficial owners), **US SEC EDGAR** (CIK, EIN & filings), **EU VIES** VAT check, **OpenFIGI**
-  (ISIN to ticker/FIGI), **LittleSis** (zero-key boards, lobbying & political donations), **OCCRP
-  Aleph** (free key: leaks, court filings & registries), and **OpenSanctions**.
+  beneficial owners), **US SEC EDGAR** (CIK, EIN, filings + deep **Form D**, **13F-HR**, **DEF 14A** &
+  **Form N-PX** XML parsing), **ProPublica IRS Form 990** (zero-key US 501(c) nonprofits & foundations),
+  **US OpenFEC** (PACs & Schedule A campaign contributions), **US Senate LDA** (federal lobbying filings &
+  revolving-door covered positions), **EU VIES** VAT check, **OpenFIGI** (ISIN to ticker/FIGI),
+  **LittleSis** (zero-key boards, lobbying & political donations), **OCCRP Aleph** (free key: leaks, court
+  filings & registries), and **OpenSanctions**.
 * **Identity, Breach, Maritime, Aviation & Geolocation**: **GitHub & Bluesky** public profiles,
   **Gravatar v3** (SHA-256 hash only) & **Ubuntu HKP PGP** (with an optional per-case *Split email
   lookups* OPSEC toggle), **XposedOrNot** data breaches, **NHTSA vPIC** (VINs), **ADSBdb**
@@ -152,7 +156,7 @@ Inspired by the open data-integrity architecture of [**Starling Lab for Data Int
 
 ### Local-First Citation-Locked AI Assistant & SIFT Stress-Tester
 * **Off and local-only by default**: disabled until turned on per case, defaulting to local
-  **Ollama** models (`127.0.0.1`) with optional HTTPS-only OpenAI, Anthropic or custom endpoints.
+  **Ollama** models (`127.0.0.1`) with optional HTTPS-only OpenAI, Anthropic, Google Gemini or custom endpoints.
 * **Citation-locked provenance**: untrusted evidence and search snippets are isolated inside
   per-request CSPRNG nonce boundaries; proposed extractions and claims must pass verbatim quote
   verification against stored evidence blobs, and AI-assisted items carry permanent `AI` disclosures.

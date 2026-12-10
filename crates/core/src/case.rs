@@ -2087,4 +2087,377 @@ impl Case {
         }
         Ok(())
     }
+
+    // ----- merging another case (multi-investigator workflow) ---------------
+
+    /// Merge another validated [`Case`] into this one, preserving all content-
+    /// addressed evidence blobs, cryptographic provenance, sources, entities
+    /// (deduplicated by canonical `(kind, value)`), relationships, questions,
+    /// hypotheses, claims and watch-lists.
+    ///
+    /// The source case's full JSONL audit log is stored as a SHA-256-hashed
+    /// [`Evidence`] item so its chain of custody remains verifiable inside
+    /// exported Evidence Bundles, and a single `case_merged` entry is appended
+    /// to this case's own hash-chained audit log.
+    pub fn merge_case(&mut self, other: &Case, file_name: &str) -> Result<MergeSummary, CaseError> {
+        other.validate()?;
+        if other.id == self.id {
+            return Err(CaseError::Invalid("cannot merge a case into itself".into()));
+        }
+
+        let source_label = if other.name.trim().is_empty() { file_name.to_string() } else { other.name.clone() };
+        let merge_source_id = self.source_for(SourceKind::File, &format!("Merged case: {source_label}"), file_name);
+
+        // 1. Preserve the source case's complete audit log as a hashed evidence item.
+        let audit_jsonl = other.audit.to_jsonl();
+        let audit_bytes = audit_jsonl.into_bytes();
+        let audit_size = audit_bytes.len() as u64;
+        let audit_sha = self.blobs.put(audit_bytes);
+        let audit_prov = Provenance::new(
+            Method::Import { file_name: format!("merged case \u{201c}{source_label}\u{201d} ({file_name})"), sha256: audit_sha.clone() },
+            &self.analyst,
+        );
+        let audit_ev_id = new_id();
+        self.push_evidence(Evidence {
+            id: audit_ev_id,
+            kind: EvidenceKind::FileCapture,
+            title: format!("Merged case audit log: {source_label}"),
+            source_id: Some(merge_source_id),
+            sha256: audit_sha.clone(),
+            size: audit_size,
+            media_type: Some("application/x-ndjson".into()),
+            url: None,
+            final_url: None,
+            retrieved_at: Utc::now(),
+            http_status: None,
+            http_headers: Vec::new(),
+            request: None,
+            timestamp: None,
+            c2pa: None,
+            provenance: audit_prov,
+            grading: Grading::new(Reliability::A, Credibility::Confirmed),
+            suggested_grading: None,
+            graded_by: Some(self.analyst.clone()),
+            graded_at: Some(Utc::now()),
+            notes: format!(
+                "Source case ID: {}\nSource analyst: {}\nAudit entries: {}\nAudit head SHA-256: {}",
+                other.id,
+                other.analyst,
+                other.audit.len(),
+                other.audit.head_hash()
+            ),
+            from_cache: false,
+        });
+
+        // 2. Copy all content-addressed blobs (automatic SHA-256 deduplication).
+        for (sha, bytes) in other.blobs.iter() {
+            if !self.blobs.contains(sha) {
+                self.blobs.insert_verified(sha.clone(), bytes.to_vec());
+            }
+        }
+
+        // 3. Remap sources.
+        let mut source_map: HashMap<Id, Id> = HashMap::new();
+        for s in &other.sources {
+            let sid = self.source_for(s.kind, &s.name, &s.reference);
+            source_map.insert(s.id, sid);
+        }
+
+        // 4. Remap & deduplicate evidence items.
+        let mut ev_map: HashMap<Id, Id> = HashMap::new();
+        let mut evidence_added = 0usize;
+        for ev in &other.evidence {
+            if let Some(existing) = self.evidence.iter().find(|x| x.sha256 == ev.sha256 && x.title == ev.title) {
+                ev_map.insert(ev.id, existing.id);
+                continue;
+            }
+            let mut cloned = ev.clone();
+            let old_id = cloned.id;
+            cloned.id = new_id();
+            cloned.source_id = cloned.source_id.and_then(|s| source_map.get(&s).copied()).or(Some(merge_source_id));
+            cloned.provenance.id = new_id();
+            cloned.provenance.evidence_ids.clear();
+            ev_map.insert(old_id, cloned.id);
+            self.push_evidence(cloned);
+            evidence_added += 1;
+        }
+
+        let remap_prov = |p: &mut Provenance, ev_map: &HashMap<Id, Id>| -> Id {
+            let old_id = p.id;
+            p.id = new_id();
+            p.evidence_ids = p.evidence_ids.iter().filter_map(|id| ev_map.get(id).copied()).collect();
+            match &mut p.method {
+                Method::Extraction { evidence_id, .. } => {
+                    if let Some(&mapped) = ev_map.get(evidence_id) {
+                        *evidence_id = mapped;
+                    }
+                }
+                Method::Ai { citations, .. } => {
+                    for c in citations {
+                        c.evidence_id = c.evidence_id.and_then(|id| ev_map.get(&id).copied());
+                    }
+                }
+                _ => {}
+            }
+            old_id
+        };
+
+        let analyst_name = self.analyst.clone();
+        let make_merge_prov = || {
+            let mut p = Provenance::new(
+                Method::Import { file_name: format!("merged case \u{201c}{source_label}\u{201d}"), sha256: audit_sha.clone() },
+                &analyst_name,
+            );
+            p.evidence_ids.push(audit_ev_id);
+            p
+        };
+
+        // Compute an X-offset so newly merged canvas nodes sit cleanly to the right of existing ones.
+        let x_offset = self
+            .entities
+            .iter()
+            .filter_map(|e| e.canvas.map(|c| c.x))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let other_min_x = other
+            .entities
+            .iter()
+            .filter_map(|e| e.canvas.map(|c| c.x))
+            .fold(f32::INFINITY, f32::min);
+        let shift_x = if x_offset.is_finite() && other_min_x.is_finite() {
+            (x_offset - other_min_x) + 320.0
+        } else {
+            0.0
+        };
+
+        // 5. Merge entities (canonical deduplication on (kind, value)).
+        let mut ent_map: HashMap<Id, Id> = HashMap::new();
+        let mut entities_added = 0usize;
+        let mut entities_deduplicated = 0usize;
+
+        for e in &other.entities {
+            if e.review.status == ReviewStatus::Rejected {
+                continue;
+            }
+            let mut prov_id_map: HashMap<Id, Id> = HashMap::new();
+            let mut remapped_provs: Vec<Provenance> = e.provenance.clone();
+            for p in &mut remapped_provs {
+                let old_pid = remap_prov(p, &ev_map);
+                prov_id_map.insert(old_pid, p.id);
+            }
+            remapped_provs.push(make_merge_prov());
+
+            if let Some(existing_id) = self.find_entity(e.kind, &e.value).map(|x| x.id) {
+                if let Some(target) = self.entity_mut(existing_id) {
+                    for prop in &e.properties {
+                        let mapped_from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
+                        target.set_property(&prop.key, &prop.value, mapped_from);
+                    }
+                    target.provenance.extend(remapped_provs);
+                    for tag in &e.tags {
+                        if !target.tags.contains(tag) {
+                            target.tags.push(tag.clone());
+                        }
+                    }
+                    if !e.notes.trim().is_empty() && !target.notes.contains(e.notes.trim()) {
+                        if !target.notes.is_empty() {
+                            target.notes.push_str("\n\n");
+                        }
+                        target.notes.push_str(&format!("[From {source_label}] {}", e.notes.trim()));
+                    }
+                    target.bookmark |= e.bookmark;
+                    if target.grading == Grading::default() && e.grading != Grading::default() {
+                        target.grading = e.grading;
+                        target.graded_by = e.graded_by.clone();
+                        target.graded_at = e.graded_at;
+                    }
+                }
+                ent_map.insert(e.id, existing_id);
+                entities_deduplicated += 1;
+            } else {
+                let mut cloned = e.clone();
+                let old_id = cloned.id;
+                cloned.id = new_id();
+                cloned.provenance = remapped_provs;
+                for prop in &mut cloned.properties {
+                    prop.from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
+                }
+                if let Some(pos) = &mut cloned.canvas {
+                    pos.x += shift_x;
+                    pos.pinned = false;
+                }
+                ent_map.insert(old_id, cloned.id);
+                self.push_entity(cloned);
+                entities_added += 1;
+            }
+        }
+
+        // 6. Merge relationships (deduplicating identical (from, to, kind, occurred_at, amount)).
+        let mut rel_map: HashMap<Id, Id> = HashMap::new();
+        let mut relationships_added = 0usize;
+        for r in &other.relationships {
+            if r.review.status == ReviewStatus::Rejected {
+                continue;
+            }
+            let (Some(&from), Some(&to)) = (ent_map.get(&r.from), ent_map.get(&r.to)) else { continue };
+            if from == to {
+                continue;
+            }
+            let mut prov_id_map: HashMap<Id, Id> = HashMap::new();
+            let mut remapped_provs: Vec<Provenance> = r.provenance.clone();
+            for p in &mut remapped_provs {
+                let old_pid = remap_prov(p, &ev_map);
+                prov_id_map.insert(old_pid, p.id);
+            }
+            remapped_provs.push(make_merge_prov());
+
+            if let Some(existing_idx) = self.relationships.iter().position(|x| {
+                x.review.status != ReviewStatus::Rejected
+                    && x.from == from
+                    && x.to == to
+                    && x.kind == r.kind
+                    && x.occurred_at == r.occurred_at
+                    && x.amount == r.amount
+            }) {
+                let existing = &mut self.relationships[existing_idx];
+                for prop in &r.properties {
+                    let mapped_from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
+                    if !existing.properties.iter().any(|p| p.key == prop.key && p.value == prop.value) {
+                        existing.properties.push(Property { key: prop.key.clone(), value: prop.value.clone(), from: mapped_from });
+                    }
+                }
+                existing.provenance.extend(remapped_provs);
+                rel_map.insert(r.id, existing.id);
+            } else {
+                let mut cloned = r.clone();
+                let old_id = cloned.id;
+                cloned.id = new_id();
+                cloned.from = from;
+                cloned.to = to;
+                cloned.provenance = remapped_provs;
+                for prop in &mut cloned.properties {
+                    prop.from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
+                }
+                rel_map.insert(old_id, cloned.id);
+                self.push_relationship(cloned);
+                relationships_added += 1;
+            }
+        }
+
+        // 7. Merge questions, hypotheses, and claims.
+        let mut q_map: HashMap<Id, Id> = HashMap::new();
+        for q in &other.questions {
+            if let Some(existing) = self.questions.iter().find(|x| x.text.trim().eq_ignore_ascii_case(q.text.trim())) {
+                q_map.insert(q.id, existing.id);
+            } else {
+                let mut cloned = q.clone();
+                let old_id = cloned.id;
+                cloned.id = new_id();
+                q_map.insert(old_id, cloned.id);
+                self.questions.push(cloned);
+            }
+        }
+
+        let mut h_map: HashMap<Id, Id> = HashMap::new();
+        for h in &other.hypotheses {
+            let Some(&qid) = q_map.get(&h.question_id) else { continue };
+            if let Some(existing) = self.hypotheses.iter().find(|x| x.question_id == qid && x.text.trim().eq_ignore_ascii_case(h.text.trim())) {
+                h_map.insert(h.id, existing.id);
+            } else {
+                let mut cloned = h.clone();
+                let old_id = cloned.id;
+                cloned.id = new_id();
+                cloned.question_id = qid;
+                h_map.insert(old_id, cloned.id);
+                self.hypotheses.push(cloned);
+            }
+        }
+
+        let mut claims_added = 0usize;
+        for c in &other.claims {
+            if c.review.status == ReviewStatus::Rejected {
+                continue;
+            }
+            if self.claims.iter().any(|x| x.text.trim().eq_ignore_ascii_case(c.text.trim())) {
+                continue;
+            }
+            let mut cloned = c.clone();
+            cloned.id = new_id();
+            cloned.evidence_ids = cloned.evidence_ids.iter().filter_map(|id| ev_map.get(id).copied()).collect();
+            cloned.entity_ids = cloned.entity_ids.iter().filter_map(|id| ent_map.get(id).copied()).collect();
+            cloned.relationship_ids = cloned.relationship_ids.iter().filter_map(|id| rel_map.get(id).copied()).collect();
+            cloned.links = cloned
+                .links
+                .iter()
+                .filter_map(|l| h_map.get(&l.hypothesis_id).map(|&hid| ClaimLink { hypothesis_id: hid, stance: l.stance }))
+                .collect();
+            for quote in &mut cloned.quotes {
+                quote.evidence_id = quote.evidence_id.and_then(|id| ev_map.get(&id).copied());
+            }
+            remap_prov(&mut cloned.provenance, &ev_map);
+            if let Some(pos) = &mut cloned.canvas {
+                pos.x += shift_x;
+                pos.pinned = false;
+            }
+            self.claims.push(cloned);
+            claims_added += 1;
+        }
+
+        // 8. Merge watch-lists.
+        for wl in &other.watchlists {
+            if let Some(existing) = self.watchlists.iter_mut().find(|w| w.name.eq_ignore_ascii_case(&wl.name)) {
+                for entry in &wl.entries {
+                    if !existing.entries.iter().any(|e| e.kind == entry.kind && e.value == entry.value) {
+                        existing.entries.push(entry.clone());
+                    }
+                }
+            } else {
+                let mut cloned = wl.clone();
+                cloned.id = new_id();
+                cloned.provenance = make_merge_prov();
+                self.watchlists.push(cloned);
+            }
+        }
+
+        let summary = MergeSummary {
+            source_case_name: source_label.clone(),
+            entities_added,
+            entities_deduplicated,
+            relationships_added,
+            evidence_added,
+            claims_added,
+            audit_evidence_id: audit_ev_id,
+        };
+
+        self.log(
+            "case_merged",
+            json!({
+                "source_case_id": other.id,
+                "source_case_name": source_label,
+                "source_file": file_name,
+                "source_analyst": other.analyst,
+                "source_audit_head": other.audit.head_hash(),
+                "audit_evidence_id": audit_ev_id,
+                "entities_added": entities_added,
+                "entities_deduplicated": entities_deduplicated,
+                "relationships_added": relationships_added,
+                "evidence_added": evidence_added,
+                "claims_added": claims_added,
+            }),
+        );
+        self.rebuild_index();
+        self.validate()?;
+        Ok(summary)
+    }
+}
+
+/// Counts returned by [`Case::merge_case`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeSummary {
+    pub source_case_name: String,
+    pub entities_added: usize,
+    pub entities_deduplicated: usize,
+    pub relationships_added: usize,
+    pub evidence_added: usize,
+    pub claims_added: usize,
+    pub audit_evidence_id: Id,
 }

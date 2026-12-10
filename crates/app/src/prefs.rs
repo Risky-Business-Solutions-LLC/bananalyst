@@ -21,8 +21,11 @@ pub const KNOWN_KEYS: &[(&str, &str)] = &[
     ("urlscan", "urlscan.io API key (optional: higher passive search limits)"),
     ("tronscan", "TronScan API key (optional: higher limits)"),
     ("solscan", "Solscan API key (needed for Solana Pro lookups)"),
+    ("openfec", "US OpenFEC api.data.gov key (optional: 1,000 req/hr vs DEMO_KEY)"),
+    ("senate_lda", "US Senate LDA API key (optional: higher lobbying query limits)"),
     ("ai_openai", "OpenAI API key (optional: cloud AI assistant)"),
     ("ai_anthropic", "Anthropic API key (optional: cloud AI assistant)"),
+    ("ai_gemini", "Google Gemini API key (optional: cloud AI assistant)"),
     ("ai_custom", "Custom OpenAI-compatible AI key (optional)"),
 ];
 
@@ -306,6 +309,8 @@ pub fn lookup_key_name(lookup_id: &str) -> Option<String> {
         "urlscan" => "urlscan",
         "tron-address" => "tronscan",
         "solana-address" => "solscan",
+        "openfec" => "openfec",
+        "senate-lda" => "senate_lda",
         id if id.starts_with("tool:") => {
             return Some(bananalyst_core::tools::KeySpec::secret_name(id.trim_start_matches("tool:")));
         }

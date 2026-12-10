@@ -429,7 +429,7 @@ pub fn source_group(source: &str) -> String {
         "rdap" | "ripestat" | "peeringdb" => "Registries and BGP".into(),
         "crt.sh" => "Certificates".into(),
         "wayback" | "urlscan" => "Archives".into(),
-        "gleif" | "opensanctions" | "sec-edgar" | "eu-vies" | "openfigi" | "fr-annuaire" | "no-brreg" | "uk-companies-house" | "littlesis" | "occrp-aleph" => "Companies and finance".into(),
+        "gleif" | "opensanctions" | "sec-edgar" | "sec-edgar-filings" | "propublica-990" | "openfec" | "senate-lda" | "eu-vies" | "openfigi" | "fr-annuaire" | "no-brreg" | "uk-companies-house" | "littlesis" | "occrp-aleph" => "Companies and finance".into(),
         "internetdb" | "threatfox" | "cve-intel" | "circl-hashlookup" | "malwarebazaar" | "urlhaus" | "virustotal" | "abuseipdb" | "greynoise" | "alienvault-otx" => "Threat and vulnerability intelligence".into(),
         "mempool" | "blockscout" | "smart-contract" | "tronscan" | "solscan" | "solana-rpc" => "Blockchain".into(),
         "public-profiles" | "email-profiles" | "gravatar" | "pgp-keyserver" | "xposedornot" => "Identity and profiles".into(),

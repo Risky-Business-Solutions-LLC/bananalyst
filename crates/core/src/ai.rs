@@ -53,16 +53,18 @@ pub enum AiBackend {
     LlamaCpp,
     OpenAi,
     Anthropic,
+    Gemini,
     CustomOpenAi,
 }
 
 impl AiBackend {
-    pub const ALL: [AiBackend; 6] = [
+    pub const ALL: [AiBackend; 7] = [
         AiBackend::Ollama,
         AiBackend::LmStudio,
         AiBackend::LlamaCpp,
         AiBackend::OpenAi,
         AiBackend::Anthropic,
+        AiBackend::Gemini,
         AiBackend::CustomOpenAi,
     ];
 
@@ -73,6 +75,7 @@ impl AiBackend {
             AiBackend::LlamaCpp => "llama.cpp server (local)",
             AiBackend::OpenAi => "OpenAI (cloud)",
             AiBackend::Anthropic => "Anthropic (cloud)",
+            AiBackend::Gemini => "Google Gemini (cloud)",
             AiBackend::CustomOpenAi => "Custom OpenAI-compatible",
         }
     }
@@ -84,6 +87,7 @@ impl AiBackend {
             AiBackend::LlamaCpp => "llama_cpp",
             AiBackend::OpenAi => "openai",
             AiBackend::Anthropic => "anthropic",
+            AiBackend::Gemini => "gemini",
             AiBackend::CustomOpenAi => "custom_openai",
         }
     }
@@ -95,6 +99,7 @@ impl AiBackend {
             AiBackend::LlamaCpp => "http://127.0.0.1:8080",
             AiBackend::OpenAi => "https://api.openai.com",
             AiBackend::Anthropic => "https://api.anthropic.com",
+            AiBackend::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
             AiBackend::CustomOpenAi => "http://127.0.0.1:8000",
         }
     }
@@ -106,6 +111,7 @@ impl AiBackend {
             AiBackend::LlamaCpp => "local-model",
             AiBackend::OpenAi => "gpt-4o-mini",
             AiBackend::Anthropic => "claude-sonnet-4-20250514",
+            AiBackend::Gemini => "gemini-2.5-flash",
             AiBackend::CustomOpenAi => "",
         }
     }
@@ -116,12 +122,13 @@ impl AiBackend {
             AiBackend::Ollama | AiBackend::LmStudio | AiBackend::LlamaCpp => None,
             AiBackend::OpenAi => Some("ai_openai"),
             AiBackend::Anthropic => Some("ai_anthropic"),
+            AiBackend::Gemini => Some("ai_gemini"),
             AiBackend::CustomOpenAi => Some("ai_custom"),
         }
     }
 
     pub fn requires_api_key(self) -> bool {
-        matches!(self, AiBackend::OpenAi | AiBackend::Anthropic)
+        matches!(self, AiBackend::OpenAi | AiBackend::Anthropic | AiBackend::Gemini)
     }
 }
 
@@ -260,10 +267,23 @@ fn build_loopback_agent() -> ureq::Agent {
         .into()
 }
 
-fn normalize_v1_url(base: &str, suffix: &str) -> String {
+/// Build an OpenAI/Anthropic API endpoint URL from a configured base URL and
+/// suffix (e.g. `"/chat/completions"` or `"/models"`).
+///
+/// Preserves endpoints that already include a versioned or OpenAI-compat path
+/// segment (such as Google Gemini's `/v1beta/openai` or `/v1`, `/v2`, `/v1beta`)
+/// instead of appending a duplicate `/v1`.
+pub fn normalize_v1_url(base: &str, suffix: &str) -> String {
     let trimmed = base.trim().trim_end_matches('/');
-    if let Some(root) = trimmed.strip_suffix("/v1") {
-        format!("{root}/v1{suffix}")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/v1")
+        || lower.ends_with("/openai")
+        || lower.ends_with("/v1beta")
+        || lower.ends_with("/v1alpha")
+        || lower.contains("/v1beta/")
+        || lower.contains("/v1alpha/")
+    {
+        format!("{trimmed}{suffix}")
     } else {
         format!("{trimmed}/v1{suffix}")
     }
@@ -663,7 +683,12 @@ pub fn probe_models(config: &AiConfig, net: &Net, api_key: Option<&str>) -> Resu
                     if let Some(arr) = v.get("data").and_then(Value::as_array) {
                         for m in arr {
                             if let Some(n) = m.get("id").and_then(Value::as_str) {
-                                names.push(n.to_string());
+                                let clean = if config.backend == AiBackend::Gemini {
+                                    n.strip_prefix("models/").unwrap_or(n)
+                                } else {
+                                    n
+                                };
+                                names.push(clean.to_string());
                             }
                         }
                     }

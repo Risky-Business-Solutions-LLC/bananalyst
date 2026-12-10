@@ -222,6 +222,8 @@ pub fn sec_submission_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dr
     }
 
     // Recent SEC filings (Document entities with occurred_at for Timeline).
+    // Include the newest filings AND ensure key governance/investment forms
+    // (10-K, DEF 14A, 13F-HR, D, N-PX) are surfaced even when buried under Form 4s.
     let rec = &v["filings"]["recent"];
     let forms = rec["form"].as_array();
     let dates = rec["filingDate"].as_array();
@@ -230,22 +232,24 @@ pub fn sec_submission_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dr
     if let (Some(forms), Some(dates), Some(accs)) = (forms, dates, accs) {
         let max_filings = limit.clamp(1, 10);
         let cik_num = cik.as_deref().unwrap_or("0").trim_start_matches('0');
-        let n = forms.len().min(dates.len()).min(accs.len()).min(max_filings);
-        for i in 0..n {
+        let total = forms.len().min(dates.len()).min(accs.len());
+        let mut selected_indices: Vec<usize> = (0..total.min(max_filings)).collect();
+        // Surface at least the latest filing of each key governance/holdings form if missed above.
+        for wanted in ["DEF 14A", "13F-HR", "D", "N-PX", "10-K"] {
+            if let Some(idx) = (0..total).find(|&i| {
+                forms[i]
+                    .as_str()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(wanted) || f.eq_ignore_ascii_case(&format!("{wanted}/A")))
+            }) {
+                if !selected_indices.contains(&idx) {
+                    selected_indices.push(idx);
+                }
+            }
+        }
+        for i in selected_indices {
             let (Some(form), Some(date), Some(acc)) = (forms[i].as_str(), dates[i].as_str(), accs[i].as_str()) else { continue };
             let primary = docs.and_then(|d| d.get(i)).and_then(|x| x.as_str()).unwrap_or("");
-            let acc_nodash = acc.replace('-', "");
-            let safe_doc = !primary.is_empty()
-                && !primary.starts_with('/')
-                && !primary.contains("..")
-                && primary.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'));
-            let safe_acc = !acc_nodash.is_empty() && acc_nodash.chars().all(|c| c.is_ascii_alphanumeric());
-            let safe_cik = !cik_num.is_empty() && cik_num.chars().all(|c| c.is_ascii_digit());
-            let filing_url = if safe_doc && safe_acc && safe_cik {
-                format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/{primary}")
-            } else {
-                format!("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={}&type={}", encode_component(cik.as_deref().unwrap_or("")), encode_component(form))
-            };
+            let filing_url = sec_archive_url(cik_num, acc, primary, cik.as_deref().unwrap_or(""), form);
             let mut d = Draft::entity(EntityKind::Document, &format!("SEC {form} ({acc})"))
                 .label(&format!("SEC Form {form} ({date})"))
                 .prop("sec.form", form)
@@ -268,6 +272,25 @@ pub fn sec_submission_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dr
     out
 }
 
+fn sec_archive_url(cik_num: &str, acc: &str, primary: &str, cik_padded: &str, form: &str) -> String {
+    let acc_nodash = acc.replace('-', "");
+    let safe_doc = !primary.is_empty()
+        && !primary.starts_with('/')
+        && !primary.contains("..")
+        && primary.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'));
+    let safe_acc = !acc_nodash.is_empty() && acc_nodash.chars().all(|c| c.is_ascii_alphanumeric());
+    let safe_cik = !cik_num.is_empty() && cik_num.chars().all(|c| c.is_ascii_digit());
+    if safe_doc && safe_acc && safe_cik {
+        format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/{primary}")
+    } else {
+        format!(
+            "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={}&type={}",
+            encode_component(cik_padded),
+            encode_component(form)
+        )
+    }
+}
+
 impl Lookup for SecEdgar {
     fn spec(&self) -> &LookupSpec {
         &self.spec
@@ -280,7 +303,10 @@ impl Lookup for SecEdgar {
             c
         } else {
             let q = format!("\"{}\"", input.value.trim());
-            let search_url = format!("https://efts.sec.gov/LATEST/search-index?q={}&forms=10-K,10-Q,20-F,8-K", encode_component(&q));
+            let search_url = format!(
+                "https://efts.sec.gov/LATEST/search-index?q={}&forms=10-K,10-Q,20-F,8-K,DEF%2014A,13F-HR,D,N-PX",
+                encode_component(&q)
+            );
             let r = net.get_with(&self.spec.source, &search_url, "application/json", &headers, self.spec.min_interval).map_err(|e| e.to_string())?;
             let ev_search = out.add_evidence(RawEvidence::from_http(&format!("SEC EDGAR search for {}", input.value), &r));
             if r.status != 200 {
@@ -565,6 +591,547 @@ impl Lookup for OpenFigi {
         if out.results.is_empty() {
             let warn = v.as_array().and_then(|a| a.first()).and_then(|j| j["warning"].as_str()).unwrap_or("no mapping found");
             out.notes.push(format!("OpenFIGI: {warn}."));
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. US SEC EDGAR Governance & Holdings (Form D, 13F-HR, DEF 14A, N-PX)
+// ---------------------------------------------------------------------------
+
+pub struct SecEdgarFilings {
+    spec: LookupSpec,
+}
+
+impl SecEdgarFilings {
+    pub fn new() -> SecEdgarFilings {
+        SecEdgarFilings {
+            spec: spec(
+                "sec-edgar-filings",
+                "US SEC Form D / 13F / DEF 14A / N-PX",
+                "Fetches SEC EDGAR governance, private placement and institutional holdings filings (Form D officers/rounds, 13F-HR equity positions, DEF 14A proxy statements, and Form N-PX mutual-fund proxy votes) by company/fund name or CIK.",
+                vec![EntityKind::Organisation, EntityKind::CompanyNumber],
+                "Contacts the US SEC EDGAR public API (data.sec.gov / efts.sec.gov / www.sec.gov/Archives), not the target.",
+                "sec-edgar-filings",
+                600,
+                "https://www.sec.gov/search-filings/edgar-application-programming-interfaces",
+                Some(Grading::new(Reliability::A, Credibility::ProbablyTrue)),
+            ),
+        }
+    }
+}
+
+impl Default for SecEdgarFilings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Minimal namespace-tolerant XML block extractor (matches `<tag>`, `<ns:tag>`,
+/// `<tag attr="...">` up to `</tag>` or `</ns:tag>`). Pure Rust, zero deps.
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+}
+
+fn xml_tag_blocks<'a>(xml: &'a str, local_tag: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(lt_rel) = xml[pos..].find('<') else { break };
+        let open_start = pos + lt_rel;
+        let Some(gt_rel) = xml[open_start..].find('>') else { break };
+        let open_end = open_start + gt_rel;
+        let tag_inner = xml[open_start + 1..open_end].trim();
+        pos = open_end + 1;
+        if tag_inner.is_empty() || tag_inner.starts_with('/') || tag_inner.starts_with('!') || tag_inner.starts_with('?') || tag_inner.ends_with('/') {
+            continue;
+        }
+        let raw_name = tag_inner.split_whitespace().next().unwrap_or("");
+        let name_local = raw_name.rsplit_once(':').map(|(_, n)| n).unwrap_or(raw_name);
+        if !name_local.eq_ignore_ascii_case(local_tag) {
+            continue;
+        }
+        // Scan forward for matching closing tag with same local name.
+        let mut scan = pos;
+        while scan < bytes.len() {
+            let Some(clt_rel) = xml[scan..].find("</") else {
+                break;
+            };
+            let close_start = scan + clt_rel;
+            let Some(cgt_rel) = xml[close_start..].find('>') else {
+                break;
+            };
+            let close_end = close_start + cgt_rel;
+            let close_raw = xml[close_start + 2..close_end].trim();
+            let close_local = close_raw.rsplit_once(':').map(|(_, n)| n).unwrap_or(close_raw);
+            if close_local.eq_ignore_ascii_case(local_tag) {
+                blocks.push(&xml[pos..close_start]);
+                pos = close_end + 1;
+                break;
+            }
+            scan = close_end + 1;
+        }
+    }
+    blocks
+}
+
+fn xml_first_text(xml: &str, local_tag: &str) -> Option<String> {
+    let block = xml_tag_blocks(xml, local_tag).into_iter().next()?;
+    let trimmed = block.trim();
+    if trimmed.is_empty() || trimmed.contains('<') {
+        None
+    } else {
+        Some(xml_unescape(trimmed))
+    }
+}
+
+fn xml_all_texts(xml: &str, local_tag: &str) -> Vec<String> {
+    xml_tag_blocks(xml, local_tag)
+        .into_iter()
+        .filter_map(|b| {
+            let t = b.trim();
+            (!t.is_empty() && !t.contains('<')).then(|| xml_unescape(t))
+        })
+        .collect()
+}
+
+fn sec_filing_category(form: &str) -> Option<&'static str> {
+    let up = form.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "D" | "D/A" => Some("private_placement"),
+        "13F-HR" | "13F-HR/A" => Some("institutional_holdings"),
+        "DEF 14A" | "DEFA14A" => Some("proxy_statement"),
+        "N-PX" | "N-PX/A" => Some("fund_proxy_votes"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SecTargetFiling {
+    pub form: String,
+    pub category: &'static str,
+    pub filing_date: String,
+    pub report_date: String,
+    pub accession: String,
+    pub primary_doc: String,
+}
+
+/// Parse targeted governance & investment filings (Form D, 13F-HR, DEF 14A, N-PX)
+/// from an SEC submissions JSON payload.
+pub fn sec_governance_filings_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec<Draft>, EntityRef, String, Vec<SecTargetFiling>) {
+    let Some(name) = non_empty_str(v, "name") else {
+        return (Vec::new(), input_ref(input), String::new(), Vec::new());
+    };
+    let cik = non_empty_str(v, "cik").map(|c| format!("{c:0>10}")).unwrap_or_default();
+    let cik_num = cik.trim_start_matches('0').to_string();
+    let me = input_ref(input);
+    let mut out = Vec::new();
+
+    let org_ref = if input.kind == EntityKind::CompanyNumber {
+        out.push(
+            Draft::entity(EntityKind::Organisation, name)
+                .link("registered_number_of", Direction::Incoming, me.clone())
+                .prop("sec.cik", &cik)
+                .prop("source", "SEC EDGAR")
+                .quote(&format!("SEC CIK {cik}: {name}")),
+        );
+        EntityRef::Key { kind: EntityKind::Organisation, value: EntityKind::Organisation.normalise(name) }
+    } else {
+        me.clone()
+    };
+
+    let rec = &v["filings"]["recent"];
+    let (Some(forms), Some(dates), Some(accs)) = (rec["form"].as_array(), rec["filingDate"].as_array(), rec["accessionNumber"].as_array()) else {
+        return (out, org_ref, cik_num, Vec::new());
+    };
+    let docs = rec["primaryDocument"].as_array();
+    let rdates = rec["reportDate"].as_array();
+
+    let mut matched: Vec<SecTargetFiling> = Vec::new();
+    let total = forms.len().min(dates.len()).min(accs.len());
+    for i in 0..total {
+        let (Some(form), Some(date), Some(acc)) = (forms[i].as_str(), dates[i].as_str(), accs[i].as_str()) else { continue };
+        let Some(cat) = sec_filing_category(form) else { continue };
+        let primary = docs.and_then(|d| d.get(i)).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let report_date = rdates.and_then(|d| d.get(i)).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        matched.push(SecTargetFiling {
+            form: form.to_string(),
+            category: cat,
+            filing_date: date.to_string(),
+            report_date,
+            accession: acc.to_string(),
+            primary_doc: primary,
+        });
+        if matched.len() >= limit.clamp(1, 20) {
+            break;
+        }
+    }
+
+    for f in &matched {
+        let filing_url = sec_archive_url(&cik_num, &f.accession, &f.primary_doc, &cik, &f.form);
+        let mut d = Draft::entity(EntityKind::Document, &format!("SEC {} ({})", f.form, f.accession))
+            .label(&format!("SEC Form {} ({}) — {name}", f.form, f.filing_date))
+            .link("filed_by", Direction::Outgoing, org_ref.clone())
+            .prop("sec.form", &f.form)
+            .prop("sec.filing_category", f.category)
+            .prop("sec.filing_date", &f.filing_date)
+            .prop("sec.accession_number", &f.accession)
+            .prop("url", &filing_url)
+            .prop("source", "SEC EDGAR")
+            .quote(&format!("{name} filed Form {} on {} ({})", f.form, f.filing_date, f.accession));
+        if !f.report_date.is_empty() {
+            d = d.prop("sec.report_date", &f.report_date);
+        }
+        if f.filing_date.len() == 10 {
+            if let ProposedItem::Entity { links, .. } = &mut d.item {
+                if let Some(l) = links.last_mut() {
+                    l.properties.push(("occurred_at".into(), format!("{}T00:00:00Z", f.filing_date)));
+                }
+            }
+        }
+        out.push(d);
+    }
+
+    (out, org_ref, cik_num, matched)
+}
+
+/// Parse an SEC Form D XML (`primary_doc.xml`) for offering totals, industry group,
+/// and related officers/directors/promoters.
+pub fn sec_form_d_parse(xml: &str, org_ref: &EntityRef, issuer_name: &str, filing_date: &str) -> Vec<Draft> {
+    let mut out = Vec::new();
+    let mut props = Vec::new();
+    if let Some(ind) = xml_first_text(xml, "industryGroupType") {
+        props.push(("sec.form_d.industry".into(), ind));
+    }
+    if let Some(off) = xml_first_text(xml, "totalOfferingAmount") {
+        props.push(("sec.form_d.offering_amount_usd".into(), off));
+    }
+    if let Some(sold) = xml_first_text(xml, "totalAmountSold") {
+        props.push(("sec.form_d.amount_sold_usd".into(), sold));
+    }
+    if let Some(rem) = xml_first_text(xml, "totalRemaining") {
+        props.push(("sec.form_d.remaining_usd".into(), rem));
+    }
+    if let Some(first_sale) = xml_first_text(xml, "dateOfFirstSale").or_else(|| xml_first_text(xml, "value")) {
+        if first_sale.len() == 10 && first_sale.as_bytes()[4] == b'-' {
+            props.push(("sec.form_d.first_sale_date".into(), first_sale));
+        }
+    }
+    if !props.is_empty() {
+        out.push(
+            Draft::properties(org_ref.clone(), props)
+                .quote(&format!("SEC Form D ({filing_date}) offering data for {issuer_name}")),
+        );
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for blk in xml_tag_blocks(xml, "relatedPersonInfo").into_iter().take(20) {
+        let first = xml_first_text(blk, "firstName").unwrap_or_default();
+        let last = xml_first_text(blk, "lastName").unwrap_or_default();
+        let full = format!("{first} {last}").trim().to_string();
+        if full.is_empty() || !seen.insert(full.to_ascii_lowercase()) {
+            continue;
+        }
+        let roles = xml_all_texts(blk, "relationship");
+        let link = if roles.iter().any(|r| r.eq_ignore_ascii_case("Director")) {
+            rel::DIRECTOR_OF
+        } else {
+            "officer_of"
+        };
+        let role_str = if roles.is_empty() { "Related person".into() } else { roles.join(", ") };
+        let mut d = Draft::entity(EntityKind::Person, &full)
+            .link(link, Direction::Outgoing, org_ref.clone())
+            .prop("sec.form_d.relationship", &role_str)
+            .prop("source", "SEC EDGAR Form D")
+            .quote(&format!("{full} ({role_str}) on Form D for {issuer_name} ({filing_date})"));
+        if filing_date.len() == 10 {
+            if let ProposedItem::Entity { links, .. } = &mut d.item {
+                if let Some(l) = links.last_mut() {
+                    l.properties.push(("occurred_at".into(), format!("{filing_date}T00:00:00Z")));
+                }
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// Parse an SEC 13F-HR Information Table XML for top institutional equity holdings
+/// (sorted by value descending, capped at `limit`).
+pub fn sec_13f_infotable_parse(xml: &str, filer_ref: &EntityRef, filer_name: &str, filing_date: &str, limit: usize) -> Vec<Draft> {
+    // SEC switched 13F XML `value` from thousands-of-dollars to exact dollars on 2023-01-03.
+    let value_multiplier: f64 = if !filing_date.is_empty() && filing_date < "2023-01-03" { 1000.0 } else { 1.0 };
+
+    #[derive(Clone)]
+    struct Holding {
+        issuer: String,
+        cusip: String,
+        value_usd: f64,
+        shares: String,
+        put_call: Option<String>,
+    }
+
+    // Aggregate multiple manager slices of the same issuer + put/call.
+    let mut agg: std::collections::HashMap<(String, Option<String>), Holding> = std::collections::HashMap::new();
+    for blk in xml_tag_blocks(xml, "infoTable") {
+        let Some(issuer) = xml_first_text(blk, "nameOfIssuer") else { continue };
+        let cusip = xml_first_text(blk, "cusip").unwrap_or_default();
+        let val_raw = xml_first_text(blk, "value")
+            .and_then(|s| s.replace(',', "").parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let value_usd = val_raw * value_multiplier;
+        let shares = xml_first_text(blk, "sshPrnamt").unwrap_or_default();
+        let put_call = xml_first_text(blk, "putCall");
+        let key = (issuer.to_ascii_uppercase(), put_call.as_ref().map(|p| p.to_ascii_uppercase()));
+        agg.entry(key)
+            .and_modify(|h| h.value_usd += value_usd)
+            .or_insert(Holding { issuer, cusip, value_usd, shares, put_call });
+    }
+
+    let mut holdings: Vec<Holding> = agg.into_values().collect();
+    holdings.sort_by(|a, b| b.value_usd.partial_cmp(&a.value_usd).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out = Vec::new();
+    for h in holdings.into_iter().take(limit.clamp(1, 20)) {
+        let link_kind = match h.put_call.as_deref() {
+            Some(pc) if pc.eq_ignore_ascii_case("Put") => "holds_put_options",
+            Some(pc) if pc.eq_ignore_ascii_case("Call") => "holds_call_options",
+            _ => "holds_public_equity",
+        };
+        let mut d = Draft::entity(EntityKind::Organisation, &h.issuer)
+            .link(link_kind, Direction::Incoming, filer_ref.clone())
+            .prop("sec.13f.value_usd", &format!("{:.0}", h.value_usd))
+            .prop("source", "SEC EDGAR 13F-HR")
+            .quote(&format!(
+                "{filer_name} reported {} (${:.0}) in {} on 13F-HR ({filing_date})",
+                link_kind.replace('_', " "),
+                h.value_usd,
+                h.issuer
+            ));
+        if !h.cusip.is_empty() {
+            d = d.prop("sec.cusip", &h.cusip);
+        }
+        if !h.shares.is_empty() {
+            d = d.prop("sec.13f.shares", &h.shares);
+        }
+        if let Some(pc) = &h.put_call {
+            d = d.prop("sec.13f.put_call", pc);
+        }
+        if let ProposedItem::Entity { links, .. } = &mut d.item {
+            if let Some(l) = links.last_mut() {
+                if filing_date.len() == 10 {
+                    l.properties.push(("occurred_at".into(), format!("{filing_date}T00:00:00Z")));
+                }
+                if h.value_usd > 0.0 {
+                    l.properties.push(("amount.value".into(), format!("{:.0}", h.value_usd)));
+                    l.properties.push(("amount.asset".into(), "USD".into()));
+                }
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// Parse an SEC Form N-PX Proxy Vote Table XML (`proxyTable` blocks) for mutual-fund
+/// proxy votes (`voted_for`, `voted_against`, `voted_abstain`).
+pub fn sec_npx_votetable_parse(xml: &str, filer_ref: &EntityRef, filer_name: &str, filing_date: &str, limit: usize) -> Vec<Draft> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for blk in xml_tag_blocks(xml, "proxyTable") {
+        let Some(issuer) = xml_first_text(blk, "issuerName") else { continue };
+        let how = xml_first_text(blk, "howVoted").unwrap_or_default();
+        let desc = xml_first_text(blk, "voteDescription").unwrap_or_default();
+        let cusip = xml_first_text(blk, "cusip").unwrap_or_default();
+        let meeting = xml_first_text(blk, "meetingDate").unwrap_or_else(|| filing_date.to_string());
+
+        let link = match how.to_ascii_uppercase().as_str() {
+            "FOR" => "voted_for",
+            "AGAINST" | "WITHHOLD" => "voted_against",
+            "ABSTAIN" => "voted_abstain",
+            _ => "voted_proxy_on",
+        };
+        let dedup = (issuer.to_ascii_uppercase(), link.to_string(), desc.to_ascii_lowercase());
+        if !seen.insert(dedup) {
+            continue;
+        }
+        let mut d = Draft::entity(EntityKind::Organisation, &issuer)
+            .link(link, Direction::Incoming, filer_ref.clone())
+            .prop("sec.npx.how_voted", &how)
+            .prop("source", "SEC EDGAR Form N-PX")
+            .quote(&format!(
+                "{filer_name} voted {how} on {issuer}{}",
+                if desc.is_empty() { String::new() } else { format!(": {}", crate::util::shorten(&desc, 120)) }
+            ));
+        if !desc.is_empty() {
+            d = d.prop("sec.npx.vote_description", &crate::util::shorten(&desc, 220));
+        }
+        if !cusip.is_empty() {
+            d = d.prop("sec.cusip", &cusip);
+        }
+        if let ProposedItem::Entity { links, .. } = &mut d.item {
+            if let Some(l) = links.last_mut() {
+                if meeting.len() == 10 && meeting.as_bytes()[4] == b'-' {
+                    l.properties.push(("occurred_at".into(), format!("{meeting}T00:00:00Z")));
+                }
+            }
+        }
+        out.push(d);
+        if out.len() >= limit.clamp(1, 20) {
+            break;
+        }
+    }
+    out
+}
+
+/// Find the best non-primary XML filename (e.g. 13F infotable or N-PX proxy vote table)
+/// from an SEC EDGAR filing directory `index.json`.
+pub fn sec_index_find_xml(index_json: &Value, primary_doc: &str, prefer_keywords: &[&str]) -> Option<String> {
+    let items = index_json["directory"]["item"].as_array()?;
+    let primary_base = primary_doc.rsplit('/').next().unwrap_or(primary_doc);
+    let xmls: Vec<&str> = items
+        .iter()
+        .filter_map(|it| it["name"].as_str())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".xml") && !n.eq_ignore_ascii_case("FilingSummary.xml"))
+        .collect();
+    for kw in prefer_keywords {
+        if let Some(hit) = xmls.iter().find(|n| n.to_ascii_lowercase().contains(kw)) {
+            return Some((*hit).to_string());
+        }
+    }
+    xmls.iter()
+        .find(|n| !n.eq_ignore_ascii_case(primary_base))
+        .or_else(|| xmls.first())
+        .map(|s| (*s).to_string())
+}
+
+impl Lookup for SecEdgarFilings {
+    fn spec(&self) -> &LookupSpec {
+        &self.spec
+    }
+
+    fn run_one(&self, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+        let mut out = LookupOutput::default();
+        let headers = [("User-Agent", SEC_USER_AGENT)];
+        let cik = if let Some(c) = parse_sec_cik(&input.value) {
+            c
+        } else {
+            let q = format!("\"{}\"", input.value.trim());
+            let search_url = format!(
+                "https://efts.sec.gov/LATEST/search-index?q={}&forms=DEF%2014A,13F-HR,D,N-PX,10-K",
+                encode_component(&q)
+            );
+            let r = net.get_with(&self.spec.source, &search_url, "application/json", &headers, self.spec.min_interval).map_err(|e| e.to_string())?;
+            let _ev_search = out.add_evidence(RawEvidence::from_http(&format!("SEC EDGAR governance search for {}", input.value), &r));
+            if r.status != 200 {
+                return Err(format!("SEC EDGAR search returned HTTP {}", r.status));
+            }
+            let v = parse_json(&r, "SEC EDGAR search")?;
+            let ciks = sec_efts_ciks(&v);
+            let Some((top_cik, _)) = ciks.into_iter().next() else {
+                out.notes.push(format!("SEC EDGAR found no filer matching '{}' with governance/holdings filings.", input.value));
+                return Ok(out);
+            };
+            top_cik
+        };
+
+        let sub_url = format!("https://data.sec.gov/submissions/CIK{cik}.json");
+        let r = net.get_with(&self.spec.source, &sub_url, "application/json", &headers, self.spec.min_interval).map_err(|e| e.to_string())?;
+        if r.status == 404 {
+            out.notes.push(format!("SEC EDGAR has no submission record for CIK {cik}."));
+            return Ok(out);
+        }
+        if r.status != 200 {
+            return Err(format!("SEC EDGAR submissions returned HTTP {}", r.status));
+        }
+        let v = parse_json(&r, "SEC EDGAR")?;
+        let issuer_name = non_empty_str(&v, "name").unwrap_or(&input.value).to_string();
+        let ev = out.add_evidence(RawEvidence::from_http(&format!("SEC EDGAR submissions for CIK {cik}"), &r));
+        let lim = result_limit();
+        let (drafts, org_ref, cik_num, matched) = sec_governance_filings_parse(&v, input, lim);
+        for d in drafts {
+            out.results.push(d.evidence(ev));
+        }
+
+        // Deep-parse the latest Form D XML if present.
+        if let Some(fd) = matched.iter().find(|f| f.category == "private_placement") {
+            let acc_nodash = fd.accession.replace('-', "");
+            let primary_clean = fd.primary_doc.rsplit('/').next().unwrap_or("primary_doc.xml");
+            if primary_clean.to_ascii_lowercase().ends_with(".xml") && !cik_num.is_empty() {
+                let xml_url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/{primary_clean}");
+                if let Ok(rx) = net.get_with(&self.spec.source, &xml_url, "application/xml", &headers, self.spec.min_interval) {
+                    if rx.status == 200 {
+                        let xml_text = String::from_utf8_lossy(&rx.body).into_owned();
+                        let ev_d = out.add_evidence(RawEvidence::from_http(&format!("SEC Form D XML ({})", fd.accession), &rx));
+                        for d in sec_form_d_parse(&xml_text, &org_ref, &issuer_name, &fd.filing_date) {
+                            out.results.push(d.evidence(ev_d));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deep-parse the latest 13F-HR infotable XML if present.
+        if let Some(f13) = matched.iter().find(|f| f.category == "institutional_holdings") {
+            let acc_nodash = f13.accession.replace('-', "");
+            if !cik_num.is_empty() {
+                let idx_url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/index.json");
+                if let Ok(ri) = net.get_with(&self.spec.source, &idx_url, "application/json", &headers, self.spec.min_interval) {
+                    if ri.status == 200 {
+                        if let Ok(iv) = parse_json(&ri, "SEC 13F index") {
+                            if let Some(xml_name) = sec_index_find_xml(&iv, &f13.primary_doc, &["infotable", "13f", "table"]) {
+                                let xml_url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/{xml_name}");
+                                if let Ok(rx) = net.get_with(&self.spec.source, &xml_url, "application/xml", &headers, self.spec.min_interval) {
+                                    if rx.status == 200 {
+                                        let xml_text = String::from_utf8_lossy(&rx.body).into_owned();
+                                        let ev_13f = out.add_evidence(RawEvidence::from_http(&format!("SEC 13F-HR InfoTable ({})", f13.accession), &rx));
+                                        for d in sec_13f_infotable_parse(&xml_text, &org_ref, &issuer_name, &f13.filing_date, lim) {
+                                            out.results.push(d.evidence(ev_13f));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deep-parse the latest Form N-PX proxy vote table XML if present.
+        if let Some(fnpx) = matched.iter().find(|f| f.category == "fund_proxy_votes") {
+            let acc_nodash = fnpx.accession.replace('-', "");
+            if !cik_num.is_empty() {
+                let idx_url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/index.json");
+                if let Ok(ri) = net.get_with(&self.spec.source, &idx_url, "application/json", &headers, self.spec.min_interval) {
+                    if ri.status == 200 {
+                        if let Ok(iv) = parse_json(&ri, "SEC N-PX index") {
+                            if let Some(xml_name) = sec_index_find_xml(&iv, &fnpx.primary_doc, &["proxy", "vote", "npx"]) {
+                                let xml_url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodash}/{xml_name}");
+                                if let Ok(rx) = net.get_with(&self.spec.source, &xml_url, "application/xml", &headers, self.spec.min_interval) {
+                                    if rx.status == 200 {
+                                        let xml_text = String::from_utf8_lossy(&rx.body).into_owned();
+                                        let ev_npx = out.add_evidence(RawEvidence::from_http(&format!("SEC Form N-PX Vote Table ({})", fnpx.accession), &rx));
+                                        for d in sec_npx_votetable_parse(&xml_text, &org_ref, &issuer_name, &fnpx.filing_date, lim) {
+                                            out.results.push(d.evidence(ev_npx));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            out.notes.push(format!("No Form D, 13F-HR, DEF 14A, or N-PX filings found in recent SEC EDGAR submissions for {issuer_name}."));
         }
         Ok(out)
     }
