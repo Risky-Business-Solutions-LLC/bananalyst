@@ -23,7 +23,7 @@ All repository administrators, committers, reviewers, and signing approvers enfo
 | Role | Responsibility | Members |
 | :--- | :--- | :--- |
 | **Committers & Reviewers** | Author, review, and merge source changes; verify CI checks (Clippy, unit/integration tests, bundle verifier) pass before release tags are created. | `@risky-business-solutions` |
-| **Approvers** | Independently verify release commit provenance, CI build logs, and checksums, and explicitly authorize production Windows release signing requests in SignPath. | `@risky-business-solutions` |
+| **Approvers** | Independently verify release commit provenance, CI build logs, and checksums, and explicitly authorize production Windows release signing requests in SignPath. | `@risky-business-solutions`, `@frenchie04` |
 
 *(Additional team members or approvers are documented here before being granted repository write or SignPath approval permissions.)*
 

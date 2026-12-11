@@ -7,7 +7,7 @@ version = "1.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 authors = ["Risky Business Solutions"]
-repository = "https://github.com/risky-business-solutions/bananalyst"
+repository = "https://github.com/Risky-Business-Solutions-LLC/bananalyst"
 
 [profile.release]
 lto = "thin"
