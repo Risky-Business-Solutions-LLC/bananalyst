@@ -240,8 +240,6 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
 
 * **Bananalyst**: Copyright © Risky Business Solutions. Free and open-source software under the
   **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`; see [LICENSE](LICENSE)).
-* **Windows code signing**: Free code signing provided by [SignPath.io](https://about.signpath.io/),
-  certificate by [SignPath Foundation](https://signpath.org/) (see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)).
 * **Provenance architecture credit**: Evidence Bundle attribute naming and integrity concepts draw
   from the public specifications of [**Starling Lab for Data Integrity (Stanford/USC)**](https://github.com/starlinglab/integrity-v2)
   (`integrity-v2`) and the OHCHR / UC Berkeley **Berkeley Protocol on Digital Open Source Investigations**.
