@@ -271,6 +271,25 @@ impl MasterKey {
     pub fn id_hex(&self) -> String {
         hex::encode(self.id)
     }
+
+    /// Re-wrap the existing 256-bit master key under a new passphrase (keeping
+    /// the same key ID and recovery key so existing protected cases keep opening).
+    pub fn change_passphrase(&self, new_passphrase: &str) -> Result<MasterKey, CaseFileError> {
+        if new_passphrase.chars().count() < 10 {
+            return Err(CaseFileError::Kdf("use at least 10 characters for the master passphrase".into()));
+        }
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let kek = derive_kek(new_passphrase, &salt, self.params)?;
+        let pass_slot = wrap_slot(SLOT_MASTER_PASSPHRASE, &kek, salt, &self.key, self.params)?;
+        Ok(MasterKey {
+            id: self.id,
+            key: self.key.clone(),
+            params: self.params,
+            pass_slot,
+            recovery_slot: self.recovery_slot,
+        })
+    }
 }
 
 /// Make a new recovery key: 160 random bits in Crockford base32, grouped
@@ -379,6 +398,17 @@ impl CaseKey {
     pub fn change_passphrase(&mut self, new_passphrase: &str) -> Result<(), CaseFileError> {
         self.slots.retain(|s| s[0] != SLOT_PASSPHRASE);
         self.add_slot(SLOT_PASSPHRASE, new_passphrase)
+    }
+
+    /// Update the embedded master passphrase and recovery slots when this case
+    /// is protected by `mk`, so standalone opening uses the new passphrase too.
+    pub fn refresh_master_slots(&mut self, mk: &MasterKey) -> bool {
+        let Some(master_slot) = self.slots.iter().find(|s| s[0] == SLOT_MASTER && s[1..17] == mk.id).copied() else {
+            return false;
+        };
+        self.slots = vec![master_slot, mk.pass_slot, mk.recovery_slot];
+        self.params = mk.params;
+        true
     }
 
     pub fn has_recovery_slot(&self) -> bool {
@@ -699,4 +729,157 @@ pub fn open_path(path: &Path, passphrase: &str) -> Result<(Case, CaseKey), CaseF
     }
     let bytes = std::fs::read(path)?;
     open(&bytes, passphrase)
+}
+
+// ----- backup, concurrent-open lock, and external change detection -----------
+
+/// Backup path right alongside `path` (e.g. `case.bcase` -> `case.bcase.bak`).
+pub fn backup_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    std::path::PathBuf::from(name)
+}
+
+/// Write an atomic `.bak` copy of an existing `.bcase` file on disk before
+/// major cross-session operations such as Case Merge. Preserves encryption
+/// verbatim because it copies the raw container bytes.
+pub fn create_backup(path: &Path) -> Result<std::path::PathBuf, CaseFileError> {
+    let bytes = std::fs::read(path)?;
+    let bak = backup_path(path);
+    write_atomic(&bytes, &bak)?;
+    Ok(bak)
+}
+
+/// Lock files older than this (in seconds) are treated as stale from a prior crash.
+pub const LOCK_STALE_SECS: i64 = 45;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CaseLockInfo {
+    pub pid: u32,
+    pub started_at: String,
+    pub updated_at: i64,
+}
+
+/// Hidden sidecar lock path next to a `.bcase` file (e.g. `.case.bcase.lock`).
+pub fn lock_path(path: &Path) -> std::path::PathBuf {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("case.bcase");
+    dir.join(format!(".{fname}.lock"))
+}
+
+/// Check whether another Bananalyst process currently holds a non-stale lock
+/// on `path`. Returns `Some(info)` if another process appears to have it open.
+pub fn check_lock(path: &Path, my_pid: u32, stale_after_secs: i64) -> Option<CaseLockInfo> {
+    let bytes = std::fs::read(lock_path(path)).ok()?;
+    let info: CaseLockInfo = serde_json::from_slice(&bytes).ok()?;
+    if info.pid == my_pid {
+        return None;
+    }
+    let now = chrono::Utc::now().timestamp();
+    if now.saturating_sub(info.updated_at) <= stale_after_secs {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Create or refresh the heartbeat lock file for `path` under `my_pid`.
+pub fn acquire_lock(path: &Path, my_pid: u32) -> Result<(), CaseFileError> {
+    let lp = lock_path(path);
+    let now_dt = chrono::Utc::now();
+    let started_at = std::fs::read(&lp)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CaseLockInfo>(&b).ok())
+        .filter(|i| i.pid == my_pid)
+        .map(|i| i.started_at)
+        .unwrap_or_else(|| now_dt.to_rfc3339());
+    let info = CaseLockInfo {
+        pid: my_pid,
+        started_at,
+        updated_at: now_dt.timestamp(),
+    };
+    let bytes = serde_json::to_vec(&info).unwrap_or_default();
+    write_atomic(&bytes, &lp)
+}
+
+/// Remove the lock file for `path` if it belongs to `my_pid`.
+pub fn release_lock(path: &Path, my_pid: u32) {
+    let lp = lock_path(path);
+    if let Ok(bytes) = std::fs::read(&lp) {
+        if let Ok(info) = serde_json::from_slice::<CaseLockInfo>(&bytes) {
+            if info.pid == my_pid {
+                let _ = std::fs::remove_file(&lp);
+            }
+        }
+    }
+}
+
+/// Lightweight file metadata snapshot used to detect external modifications
+/// while a case is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub modified: std::time::SystemTime,
+    pub len: u64,
+}
+
+pub fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DiskStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+#[cfg(test)]
+mod safeguard_tests {
+    use super::*;
+
+    #[test]
+    fn master_key_change_passphrase_keeps_cases_and_recovery_working() {
+        let (mk1, recovery) = MasterKey::create("first-secret-passphrase", KdfParams::TESTING).unwrap();
+        let mut case_key = CaseKey::for_master(&mk1);
+        let case = Case::new("Test", "Analyst");
+        let sealed_before = seal(&case, &case_key).unwrap();
+
+        let mk2 = mk1.change_passphrase("second-secret-passphrase").unwrap();
+        let block2 = mk2.block();
+        // Old passphrase no longer unlocks the updated master block; new passphrase and recovery key both do.
+        assert!(MasterKey::unlock(&block2, "first-secret-passphrase").is_err());
+        let unlocked = MasterKey::unlock(&block2, "second-secret-passphrase").unwrap();
+        assert!(MasterKey::unlock(&block2, &recovery).is_ok());
+        // Previously sealed case still opens with the unlocked rotated master key.
+        assert!(open_with_master(&sealed_before, &unlocked).is_ok());
+
+        // Refreshing slots on the case key updates standalone opening too.
+        assert!(case_key.refresh_master_slots(&mk2));
+        let sealed_after = seal(&case, &case_key).unwrap();
+        assert!(open(&sealed_after, "second-secret-passphrase").is_ok());
+        assert!(open(&sealed_after, "first-secret-passphrase").is_err());
+        assert!(open(&sealed_after, &recovery).is_ok());
+    }
+
+    #[test]
+    fn backup_lock_and_disk_stamp_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("demo.bcase");
+        let case = Case::new("Demo", "Analyst");
+        save_plain(&case, &p).unwrap();
+
+        let stamp1 = disk_stamp(&p).unwrap();
+        let bak = create_backup(&p).unwrap();
+        assert!(bak.exists());
+        assert_eq!(std::fs::read(&bak).unwrap(), std::fs::read(&p).unwrap());
+
+        acquire_lock(&p, 1111).unwrap();
+        assert!(check_lock(&p, 1111, LOCK_STALE_SECS).is_none());
+        let other = check_lock(&p, 2222, LOCK_STALE_SECS).expect("lock visible to other pid");
+        assert_eq!(other.pid, 1111);
+        assert!(check_lock(&p, 2222, -1).is_none(), "stale lock expires");
+        release_lock(&p, 2222);
+        assert!(check_lock(&p, 2222, LOCK_STALE_SECS).is_some(), "wrong pid cannot release");
+        release_lock(&p, 1111);
+        assert!(check_lock(&p, 2222, LOCK_STALE_SECS).is_none());
+
+        assert_eq!(disk_stamp(&p).unwrap(), stamp1);
+    }
 }

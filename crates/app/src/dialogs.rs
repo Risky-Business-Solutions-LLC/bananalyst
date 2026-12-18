@@ -75,13 +75,48 @@ pub struct ClaimEvidenceRow {
     pub checked: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Case,
+    Network,
+    Assistant,
+    Sources,
+}
+
+impl SettingsTab {
+    pub const ALL: [(SettingsTab, &'static str); 5] = [
+        (SettingsTab::General, "General"),
+        (SettingsTab::Case, "This Case"),
+        (SettingsTab::Network, "Network & OPSEC"),
+        (SettingsTab::Assistant, "AI Assistant"),
+        (SettingsTab::Sources, "API Keys & Sources"),
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateCheckState {
+    Checking,
+    UpToDate(bananalyst_core::update::UpdateInfo),
+    Available(bananalyst_core::update::UpdateInfo),
+    Error(String),
+}
+
 pub enum Dialog {
-    /// A Phase 1 case protected by its own passphrase.
+    /// A case protected by an older per-case passphrase.
     Unlock { path: PathBuf, pass: String, remember: bool, error: Option<String> },
     /// Unlock a protected `.bcase` file in order to merge it into the open case.
     MergeCaseUnlock { path: PathBuf, pass: String, error: Option<String> },
     MasterSetup { pass1: String, pass2: String, keychain: bool, error: Option<String> },
     MasterUnlock { path: Option<PathBuf>, pass: String, error: Option<String> },
+    ChangeMasterPassphrase {
+        current: String,
+        new1: String,
+        new2: String,
+        update_keychain: bool,
+        error: Option<String>,
+    },
     /// The one-time recovery key, shown when the master passphrase is first set.
     Recovery { key: String, stored: bool },
     Paste { title: String, text: String },
@@ -122,6 +157,8 @@ pub enum Dialog {
     },
     Export { zip: bool, sign: bool, timestamp_manifest: bool },
     Settings {
+        tab: SettingsTab,
+        sources_filter: String,
         analyst: String,
         browser_path: String,
         case: Option<CaseSettingsForm>,
@@ -137,6 +174,11 @@ pub enum Dialog {
     },
     Plugins(Box<PluginsState>),
     Shortcuts,
+    QuickStart,
+    ReportIssue,
+    UpdateCheck { state: UpdateCheckState },
+    CaseLocked { path: PathBuf, lock: bananalyst_core::casefile::CaseLockInfo },
+    ExternalChange { path: PathBuf },
     ImportTool { tool: usize, input: String, error: Option<String> },
     ImportCsv { form: Option<CsvForm>, error: Option<String> },
     ImportList { error: Option<String> },
@@ -155,6 +197,15 @@ impl Dialog {
     }
     pub fn master_unlock(path: Option<PathBuf>) -> Dialog {
         Dialog::MasterUnlock { path, pass: String::new(), error: None }
+    }
+    pub fn change_master_passphrase() -> Dialog {
+        Dialog::ChangeMasterPassphrase {
+            current: String::new(),
+            new1: String::new(),
+            new2: String::new(),
+            update_keychain: true,
+            error: None,
+        }
     }
     pub fn paste() -> Dialog {
         Dialog::Paste { title: String::new(), text: String::new() }
@@ -241,7 +292,20 @@ impl Dialog {
             .unwrap_or_default();
         let ai = app.prefs.ai.clone();
         let original = Box::new((analyst.clone(), browser_path.clone(), case.clone(), ai.clone()));
-        Dialog::Settings { analyst, browser_path, case, ai, ai_probe: None, keys, message: None, tests: HashMap::new(), original, confirm_discard: false }
+        Dialog::Settings {
+            tab: SettingsTab::General,
+            sources_filter: String::new(),
+            analyst,
+            browser_path,
+            case,
+            ai,
+            ai_probe: None,
+            keys,
+            message: None,
+            tests: HashMap::new(),
+            original,
+            confirm_discard: false,
+        }
     }
     pub fn claim(case: &Case, items: &[ItemRef]) -> Dialog {
         Self::claim_for_hypothesis(case, items, None)
@@ -335,6 +399,7 @@ impl Dialog {
             | Dialog::MergeCaseUnlock { error, .. }
             | Dialog::MasterSetup { error, .. }
             | Dialog::MasterUnlock { error, .. }
+            | Dialog::ChangeMasterPassphrase { error, .. }
             | Dialog::Capture { error, .. }
             | Dialog::Claim { error, .. }
             | Dialog::AddSourceForClaim { error, .. }
@@ -350,6 +415,7 @@ impl Dialog {
         match self {
             Dialog::Unlock { pass, .. } | Dialog::MergeCaseUnlock { pass, .. } | Dialog::MasterUnlock { pass, .. } => !pass.is_empty(),
             Dialog::MasterSetup { pass1, pass2, .. } => !pass1.is_empty() || !pass2.is_empty(),
+            Dialog::ChangeMasterPassphrase { current, new1, new2, .. } => !current.is_empty() || !new1.is_empty() || !new2.is_empty(),
             Dialog::Paste { title, text } => !title.trim().is_empty() || !text.trim().is_empty(),
             Dialog::Capture { url, .. } => !url.trim().is_empty(),
             Dialog::Question { text } | Dialog::Hypothesis { text, .. } => !text.trim().is_empty(),
@@ -375,7 +441,8 @@ impl Dialog {
         let mut keep = true;
         let width = match self {
             Dialog::Plugins(_) => 760.0,
-            Dialog::Shortcuts | Dialog::Settings { .. } | Dialog::ImportCsv { .. } | Dialog::CaseSearch { .. } => 620.0,
+            Dialog::Settings { .. } => 700.0,
+            Dialog::Shortcuts | Dialog::ImportCsv { .. } | Dialog::CaseSearch { .. } | Dialog::QuickStart | Dialog::UpdateCheck { .. } => 620.0,
             Dialog::Claim { .. } | Dialog::AddSourceForClaim { .. } => 590.0,
             _ => 520.0,
         };
@@ -386,7 +453,7 @@ impl Dialog {
                     ui.heading("Open protected case");
                     ui.label(path.display().to_string());
                     ui.add_space(style::tokens::SP2);
-                    ui.label("This case has its own passphrase (from Phase 1). Passphrase or recovery key:");
+                    ui.label("This case uses an older per-case passphrase. Enter the passphrase or recovery key:");
                     let r = ui.add(egui::TextEdit::singleline(pass).password(true).desired_width(f32::INFINITY));
                     r.request_focus();
                     ui.checkbox(remember, format!("Remember the passphrase in {}", style::KEYRING_NAME));
@@ -492,6 +559,45 @@ impl Dialog {
                         Choice::Primary => {
                             *error = None;
                             app.unlock_master_in_background(Some((pass.clone(), path.clone())));
+                        }
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
+                    }
+                }
+                Dialog::ChangeMasterPassphrase { current, new1, new2, update_keychain, error } => {
+                    ui.heading(format!("{} Change master passphrase", icon::LOCK));
+                    ui.label("Your recovery key and existing protected cases keep working. Opening and saving an older protected case updates its embedded header too.");
+                    ui.add_space(style::tokens::SP2);
+                    egui::Grid::new("cmp").num_columns(2).spacing([style::tokens::SP3, style::tokens::SP2]).show(ui, |ui| {
+                        ui.label("Current passphrase or recovery key");
+                        ui.add(egui::TextEdit::singleline(current).password(true).desired_width(260.0));
+                        ui.end_row();
+                        ui.label("New master passphrase");
+                        ui.add(egui::TextEdit::singleline(new1).password(true).desired_width(260.0));
+                        ui.end_row();
+                        ui.label("Repeat new passphrase");
+                        ui.add(egui::TextEdit::singleline(new2).password(true).desired_width(260.0));
+                        ui.end_row();
+                    });
+                    ui.checkbox(update_keychain, format!("Update saved passphrase in {}", style::KEYRING_NAME));
+                    if !new1.is_empty() && new1.chars().count() < 10 {
+                        ui.label(RichText::new("Use at least 10 characters; a few unrelated words work well.").small().color(c(p.text_muted)));
+                    }
+                    if let Some(e) = error {
+                        ui.label(RichText::new(e.as_str()).color(c(p.risk)));
+                    }
+                    let ok = !busy && !current.is_empty() && new1.chars().count() >= 10 && new1 == new2;
+                    let differ = new1 != new2 && !new2.is_empty();
+                    match dialog_buttons(ui, &p, "Update passphrase", ok, Submit::Return, Some("Cancel"), |ui| {
+                        if busy {
+                            ui.spinner();
+                        } else if differ {
+                            ui.label(RichText::new("The new passphrases differ.").color(c(p.risk)));
+                        }
+                    }) {
+                        Choice::Primary => {
+                            *error = None;
+                            app.start_change_master_passphrase(current.clone(), new1.clone(), *update_keychain, ctx);
                         }
                         Choice::Cancel => keep = false,
                         Choice::None => {}
@@ -1394,8 +1500,217 @@ impl Dialog {
                             .font(style::regular(style::text::FOOTNOTE))
                             .color(c(p.text_muted)),
                     );
+                    ui.add_space(style::tokens::SP3);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("{} Check for Updates\u{2026}", icon::ARROWS_CLOCKWISE)).clicked() {
+                            app.actions.push(Action::CheckUpdates { manual: true });
+                            keep = false;
+                        }
+                        if ui.button(format!("{} Release Notes", icon::ARROW_SQUARE_OUT)).clicked() {
+                            app.actions.push(Action::OpenUrl(bananalyst_core::update::RELEASES_URL.to_string()));
+                        }
+                        if ui.button(format!("{} Copy System Info", icon::COPY)).clicked() {
+                            app.actions.push(Action::CopySystemInfo);
+                        }
+                    });
                     if dialog_buttons(ui, &p, "Done", true, Submit::Return, None, |_| {}) == Choice::Primary {
                         keep = false;
+                    }
+                }
+                Dialog::QuickStart => {
+                    ui.heading(format!("{} Quick Start Guide", icon::BOOK_OPEN));
+                    ui.label(RichText::new("Five steps to run a traceable open-source investigation.").color(c(p.text_muted)));
+                    ui.add_space(style::tokens::SP2);
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        let steps = [
+                            ("1. Start or open a case", "Click New case (no sign-up or setup wizard). Cases are local .bcase files in your Documents/Bananalyst Cases folder and autosave as you work."),
+                            ("2. Paste anything onto the canvas", "Press Paste on the canvas with an email, domain, wallet, IBAN, VIN, vessel IMO, or a whole paragraph. Bananalyst detects indicators with checksum validation."),
+                            ("3. Right-click to run lookups", "Choose Run all suitable lookups to query free passive sources automatically, or pick an individual lookup or CLI tool. Undo reverses an entire lookup in one step."),
+                            ("4. Grade evidence and test claims", "Select any item to inspect its raw evidence, Admiralty grade, and notes. Place Claim cards on the canvas and use Findings or the local AI SIFT checker to verify support."),
+                            ("5. Preserve and export", "Use Capture to archive web pages (zero-script HTTP by default, or opt-in WACZ + C2PA screenshots) and Export for verifiable Evidence Bundles, PDF/Markdown reports, STIX 2.1, Obsidian, or SVG."),
+                        ];
+                        for (title, body) in steps {
+                            style::inset(&p).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(title).font(style::semibold(style::text::BODY)));
+                                ui.label(RichText::new(body).color(c(p.text_muted)));
+                            });
+                            ui.add_space(style::tokens::SP2);
+                        }
+                    });
+                    let choice = dialog_buttons(ui, &p, "Done", true, Submit::Return, None, |ui| {
+                        if ui.button(format!("{} Explore Sample Case", icon::SPARKLE)).clicked() {
+                            app.actions.push(Action::OpenSample("sample"));
+                            keep = false;
+                        }
+                        if ui.button(format!("{} Online Guide", icon::ARROW_SQUARE_OUT)).clicked() {
+                            app.actions.push(Action::OpenUrl(bananalyst_core::update::DOCS_URL.to_string()));
+                        }
+                    });
+                    if choice == Choice::Primary {
+                        keep = false;
+                    }
+                }
+                Dialog::ReportIssue => {
+                    ui.heading(format!("{} Report an Issue", icon::BUG));
+                    ui.label("Help improve Bananalyst by sharing clear reproduction steps on GitHub Issues.");
+                    ui.add_space(style::tokens::SP2);
+                    style::inset(&p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(format!("{} Operational security reminder", icon::SHIELD_WARNING)).font(style::semibold(style::text::CONTROL)).color(c(p.risk)));
+                        ui.label("Never attach real .bcase files, private watch-lists, API keys, or target personal information to public bug reports. Reproduce issues using a built-in sample case whenever possible.");
+                    });
+                    ui.add_space(style::tokens::SP2);
+                    ui.label(RichText::new("Non-sensitive system info you can paste into your report:").small().color(c(p.text_muted)));
+                    let info = prefs::system_info_summary(env!("CARGO_PKG_VERSION"), app.prefs.appearance(), app.prefs.text_size());
+                    style::inset(&p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&info).font(style::mono(style::text::FOOTNOTE))).selectable(true));
+                    });
+                    let choice = dialog_buttons(ui, &p, "Open GitHub Issues", true, Submit::Return, Some("Close"), |ui| {
+                        if ui.button(format!("{} Copy System Info", icon::COPY)).clicked() {
+                            app.actions.push(Action::CopySystemInfo);
+                        }
+                    });
+                    match choice {
+                        Choice::Primary => {
+                            app.actions.push(Action::OpenUrl(bananalyst_core::update::ISSUES_URL.to_string()));
+                            keep = false;
+                        }
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
+                    }
+                }
+                Dialog::UpdateCheck { state } => {
+                    ui.heading(format!("{} Check for Updates", icon::ARROWS_CLOCKWISE));
+                    ui.label(RichText::new(format!("Installed version: v{}", env!("CARGO_PKG_VERSION"))).color(c(p.text_muted)));
+                    ui.add_space(style::tokens::SP2);
+                    let mut retry = false;
+                    let mut open_url: Option<String> = None;
+                    match state {
+                        UpdateCheckState::Checking => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Checking GitHub Releases\u{2026}");
+                            });
+                            ui.add_space(style::tokens::SP1);
+                            ui.label(RichText::new("Uses your active case proxy/Tor setting if configured. Sends no personal or case data.").small().color(c(p.text_muted)));
+                        }
+                        UpdateCheckState::UpToDate(info) => {
+                            ui.label(RichText::new(format!("{} You are running the latest version (v{}).", icon::CHECK_CIRCLE, info.current)).font(style::semibold(style::text::BODY)));
+                            if let Some(date) = &info.published_at {
+                                ui.label(RichText::new(format!("Latest published release: v{} ({date})", info.latest)).small().color(c(p.text_muted)));
+                            }
+                        }
+                        UpdateCheckState::Available(info) => {
+                            let date_suffix = info.published_at.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} Bananalyst v{} is available{date_suffix}",
+                                    icon::DOWNLOAD_SIMPLE,
+                                    info.latest
+                                ))
+                                .font(style::semibold(style::text::HEADLINE)),
+                            );
+                            ui.add_space(style::tokens::SP2);
+                            if !info.release_notes.is_empty() {
+                                ui.label(RichText::new("What\u{2019}s new").font(style::semibold(style::text::SECTION)).color(c(p.text_muted)));
+                                style::inset(&p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&info.release_notes).font(style::regular(style::text::FOOTNOTE))).wrap());
+                                    });
+                                });
+                                ui.add_space(style::tokens::SP2);
+                            }
+                            ui.label(
+                                RichText::new("Bananalyst never overwrites itself silently. Download the signed installer for your OS from GitHub Releases and verify its checksum against SHA256SUMS.txt.")
+                                    .small()
+                                    .color(c(p.text_muted)),
+                            );
+                            open_url = Some(info.release_url.clone());
+                        }
+                        UpdateCheckState::Error(msg) => {
+                            ui.label(RichText::new(format!("{} {msg}", icon::WARNING)).color(c(p.risk)));
+                            ui.add_space(style::tokens::SP1);
+                            ui.label(RichText::new("You can retry or open the official Releases page in your browser.").small().color(c(p.text_muted)));
+                            retry = true;
+                        }
+                    }
+                    ui.add_space(style::tokens::SP2);
+                    let mut auto = app.prefs.check_updates_on_startup;
+                    if ui.checkbox(&mut auto, "Check for new versions when Bananalyst opens (skipped in Quiet mode)").changed() {
+                        app.prefs.check_updates_on_startup = auto;
+                        app.prefs.save();
+                    }
+                    if let Some(url) = open_url {
+                        let choice = dialog_buttons(ui, &p, "Open Download Page", true, Submit::Return, Some("Later"), |ui| {
+                            if ui.button(format!("{} Copy Link", icon::COPY)).clicked() {
+                                app.actions.push(Action::Copy(url.clone()));
+                            }
+                        });
+                        match choice {
+                            Choice::Primary => {
+                                app.actions.push(Action::OpenUrl(url));
+                                keep = false;
+                            }
+                            Choice::Cancel => keep = false,
+                            Choice::None => {}
+                        }
+                    } else {
+                        let choice = dialog_buttons(ui, &p, "Done", true, Submit::Return, None, |ui| {
+                            if retry && ui.button("Retry").clicked() {
+                                app.actions.push(Action::CheckUpdates { manual: true });
+                            }
+                            if ui.button(format!("{} Releases Page", icon::ARROW_SQUARE_OUT)).clicked() {
+                                app.actions.push(Action::OpenUrl(bananalyst_core::update::RELEASES_URL.to_string()));
+                            }
+                        });
+                        if choice == Choice::Primary {
+                            keep = false;
+                        }
+                    }
+                }
+                Dialog::CaseLocked { path, lock } => {
+                    ui.heading(format!("{} Case may already be open", icon::WARNING));
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                    ui.label(format!("\u{201c}{name}\u{201d} appears to be open in another Bananalyst window (process {}).", lock.pid));
+                    ui.add_space(style::tokens::SP1);
+                    ui.label(RichText::new("Opening the same .bcase file in two windows at once can cause one window\u{2019}s autosave to overwrite the other. Close the other window first, or open anyway only if that process is no longer running.").color(c(p.text_muted)));
+                    match dialog_buttons(ui, &p, "Open Anyway", true, Submit::None, Some("Cancel"), |_| {}) {
+                        Choice::Primary => {
+                            let target = path.clone();
+                            app.actions.push(Action::ForceOpenPath(target));
+                            keep = false;
+                        }
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
+                    }
+                }
+                Dialog::ExternalChange { path } => {
+                    ui.heading(format!("{} Case file changed on disk", icon::WARNING));
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                    ui.label(format!("\u{201c}{name}\u{201d} was modified outside this window (for example, by another app or cloud sync)."));
+                    ui.add_space(style::tokens::SP1);
+                    ui.label(RichText::new("Autosave is paused so neither copy is silently overwritten. Choose how to continue:").color(c(p.text_muted)));
+                    ui.add_space(style::tokens::SP3);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("{} Reload from Disk", icon::ARROWS_CLOCKWISE)).on_hover_text("Discard unsaved edits in this window and load the version on disk").clicked() {
+                            app.actions.push(Action::ReloadCaseFromDisk);
+                            keep = false;
+                        }
+                        if ui.button(format!("{} Save a Copy\u{2026}", icon::FLOPPY_DISK)).on_hover_text("Save your current version to a new file so both versions are kept").clicked() {
+                            app.actions.push(Action::SaveCopy);
+                            keep = false;
+                        }
+                    });
+                    match dialog_buttons(ui, &p, "Keep Mine & Overwrite (saves .bak)", true, Submit::None, Some("Pause Autosave"), |_| {}) {
+                        Choice::Primary => {
+                            app.actions.push(Action::OverwriteCaseOnDisk);
+                            keep = false;
+                        }
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
                     }
                 }
                 Dialog::Shortcuts => {
@@ -1598,394 +1913,479 @@ impl Dialog {
                         }
                     }
                 }
-                Dialog::Settings { analyst, browser_path, case, ai, ai_probe, keys, message, tests, original, confirm_discard } => {
+                Dialog::Settings { tab, sources_filter, analyst, browser_path, case, ai, ai_probe, keys, message, tests, original, confirm_discard } => {
                     ui.heading("Settings");
-                    egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                        style::section(ui, &p, "You");
-                        ui.horizontal(|ui| {
-                            ui.label("Analyst name");
-                            ui.add(egui::TextEdit::singleline(analyst).desired_width(260.0));
-                        });
-                        ui.horizontal(|ui| {
-                            let set = prefs::load_master_block().is_some();
-                            ui.label(if set { format!("{} Master passphrase set", icon::LOCK) } else { "No master passphrase yet (it is set the first time you protect a case)".into() });
-                            if set && app.master.is_some() {
-                                ui.label(RichText::new("unlocked for this session").small().color(c(p.text_muted)));
+                    ui.add_space(style::tokens::SP1);
+                    style::segmented_bar(ui, &p, |ui| {
+                        for (t, label) in SettingsTab::ALL {
+                            let r = style::segmented_tab(ui, &p, *tab == t, label);
+                            style::name(&r, egui::WidgetType::Button, true, label);
+                            if r.clicked() {
+                                *tab = t;
                             }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            match prefs::load_signing_identity() {
-                                Some(sig_id) => {
-                                    ui.label(format!("{} Signing key (Ed25519): {}", icon::SHIELD_CHECK, sig_id.fingerprint));
-                                    if ui.small_button("Copy fingerprint").on_hover_text("Copy the 128-bit key fingerprint for verify.py --expect-key").clicked() {
-                                        app.actions.push(Action::Copy(sig_id.fingerprint.clone()));
-                                    }
-                                    if ui.small_button("Copy public key").on_hover_text("Copy the public key in PEM format for bundle verification").clicked() {
-                                        app.actions.push(Action::Copy(sig_id.public_key_pem));
-                                    }
-                                    if style::confirm_button(
-                                        ui,
-                                        &p,
-                                        "remove_signing_key",
-                                        "Remove",
-                                        &format!("Remove the signing key from {}? You can\u{2019}t sign with this identity again.", style::KEYRING_NAME),
-                                        "Remove Key",
-                                    ) {
-                                        match prefs::delete_signing_key() {
-                                            Ok(()) => *message = Some("Removed analyst signing key".into()),
-                                            Err(e) => *message = Some(format!("Could not remove signing key: {e}")),
+                        }
+                    });
+                    ui.add_space(style::tokens::SP2);
+                    egui::ScrollArea::vertical().id_salt(("settings_scroll", *tab)).max_height(500.0).show(ui, |ui| {
+                        match *tab {
+                            SettingsTab::General => {
+                                style::section(ui, &p, "Profile");
+                                ui.horizontal(|ui| {
+                                    ui.label("Analyst name");
+                                    ui.add(egui::TextEdit::singleline(analyst).desired_width(280.0));
+                                });
+
+                                // Viewing preferences apply at once (not part of Save).
+                                style::section(ui, &p, "Appearance");
+                                ui.horizontal(|ui| {
+                                    let current = app.prefs.appearance();
+                                    for a in prefs::Appearance::ALL {
+                                        if ui.radio(current == a, a.label()).clicked() {
+                                            app.prefs.set_appearance(a);
+                                            app.prefs.save();
                                         }
                                     }
-                                }
-                                None => {
-                                    ui.label("No analyst signing key yet (signs Evidence Bundles & C2PA screenshots)");
-                                    if ui.small_button("Generate signing key").on_hover_text(format!("Creates an Ed25519 key stored in {}", style::KEYRING_NAME)).clicked() {
-                                        match prefs::generate_signing_key(analyst) {
-                                            Ok(sig_id) => *message = Some(format!("Generated signing key ({})", sig_id.fingerprint)),
-                                            Err(e) => *message = Some(format!("Could not create signing key: {e}")),
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                        ui.label(
-                            RichText::new("Your Ed25519 key signs Evidence Bundles and embeds local C2PA Content Credentials in captured screenshots (tamper-evident and bound to your key fingerprint; reported as local unverified signer unless using a CA-issued C2PA trust-list cert).")
-                                .small()
-                                .color(c(p.text_muted)),
-                        );
-                        style::section(ui, &p, "Rendered web capture browser (app-wide)");
-                        let detected_list = bananalyst_core::web_capture::detect_browsers();
-                        let detected_summary = if detected_list.is_empty() {
-                            "No Chromium-family browser auto-detected.".to_string()
-                        } else {
-                            let names: Vec<&str> = detected_list.iter().map(|b| b.name.as_str()).collect();
-                            format!("Auto-detected: {}", names.join(", "))
-                        };
-                        ui.label(RichText::new(detected_summary).small().color(c(p.text_muted)));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(browser_path)
-                                    .hint_text("Leave blank to auto-detect Chrome, Brave, Chromium, Edge, or Vivaldi")
-                                    .desired_width(340.0),
-                            );
-                            if ui.small_button("Browse\u{2026}").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    *browser_path = p.display().to_string();
-                                }
-                            }
-                            if !browser_path.is_empty() && ui.small_button("Clear").clicked() {
-                                browser_path.clear();
-                            }
-                        });
-                        // Viewing preferences apply at once (not part of Save).
-                        style::section(ui, &p, "Appearance");
-                        ui.horizontal(|ui| {
-                            let current = app.prefs.appearance();
-                            for a in prefs::Appearance::ALL {
-                                if ui.radio(current == a, a.label()).clicked() {
-                                    app.prefs.set_appearance(a);
+                                });
+                                let mut rm = app.prefs.reduce_motion;
+                                if ui.checkbox(&mut rm, "Reduce motion: no layout animation or fading highlights").changed() {
+                                    app.prefs.reduce_motion = rm;
                                     app.prefs.save();
                                 }
-                            }
-                        });
-                        let mut rm = app.prefs.reduce_motion;
-                        if ui.checkbox(&mut rm, "Reduce motion: no layout animation or fading highlights").changed() {
-                            app.prefs.reduce_motion = rm;
-                            app.prefs.save();
-                        }
-                        ui.label(RichText::new("These apply at once.").small().color(c(p.text_muted)));
-                        if let Some(f) = case.as_mut() {
-                            style::section(ui, &p, "This case");
-                            ui.label("New lookup results");
-                            ui.radio_value(&mut f.results_mode, ResultsMode::Canvas, "Add to canvas (unreviewed, undoable in one step)");
-                            ui.radio_value(&mut f.results_mode, ResultsMode::ReviewQueue, "Send to the Review Queue first");
-                            ui.add_space(style::tokens::SP1);
-                            ui.label("RFC 3161 time-stamp server (optional)");
-                            ui.add(egui::TextEdit::singleline(&mut f.tsa).hint_text("e.g. https://freetsa.org/tsr").desired_width(f32::INFINITY));
-                            ui.horizontal(|ui| {
-                                ui.label("Reuse cached lookup responses for");
-                                ui.add(egui::DragValue::new(&mut f.cache_hours).range(0..=720).suffix(" hours"));
-                            });
-                            ui.checkbox(&mut f.doh_on, "Offer \u{201c}DNS via DNS-over-HTTPS resolver\u{201d}");
-                            ui.label(RichText::new(bananalyst_core::lookup::doh::NOTE).small().color(c(p.text_muted)));
-                            if f.doh_on {
-                                ui.horizontal(|ui| {
-                                    ui.label("Resolver");
-                                    ui.add(egui::TextEdit::singleline(&mut f.doh_url).desired_width(320.0));
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Rejected responses in Evidence Bundles, at most");
-                                ui.add(egui::DragValue::new(&mut f.rejected_cap_mb).range(0..=100_000).suffix(" MB"));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Maximum single-file attachment size");
-                                ui.add(egui::DragValue::new(&mut f.max_file_capture_mb).range(1..=HARD_MAX_FILE_CAPTURE_MB).suffix(" MB"));
-                                ui.label(RichText::new("(default 50 MB)").small().color(c(p.text_muted)));
-                            });
-                            if f.max_file_capture_mb > DEFAULT_MAX_FILE_CAPTURE_MB {
-                                ui.label(
-                                    RichText::new("Large-file warning: attaching files over 50 MB grows the single-file .bcase archive and slows encryption, autosave, and sharing.")
-                                        .small()
-                                        .color(c(p.risk)),
-                                );
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Default country for phone numbers");
-                                ui.add(egui::TextEdit::singleline(&mut f.country).hint_text("e.g. GB").desired_width(50.0).char_limit(2));
-                            });
+                                ui.label(RichText::new("Appearance and update check settings apply at once.").small().color(c(p.text_muted)));
 
-                            style::section(ui, &p, "Network & OPSEC (this case)");
-                            ui.label("Outbound proxy (HTTP, HTTPS, SOCKS5, or SOCKS5h/Tor)");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut f.proxy_url).hint_text("e.g. socks5h://127.0.0.1:9050 or http://127.0.0.1:8080").desired_width(340.0));
-                                if ui.small_button("Tor preset").on_hover_text("Route HTTP lookups, captures, and CLI tools through local Tor with remote DNS (socks5h://127.0.0.1:9050)").clicked() {
-                                    f.proxy_url = TOR_PROXY_URL.to_string();
-                                }
-                                if !f.proxy_url.is_empty() && ui.small_button("Clear").clicked() {
-                                    f.proxy_url.clear();
-                                }
-                            });
-                            ui.label(RichText::new("Use socks5h:// (not socks5://) for Tor so DNS resolves remotely without leaking locally. Proxy credentials are redacted from the audit log.").small().color(c(p.text_muted)));
-                            ui.add_space(style::tokens::SP1);
-                            ui.label("HTTP User-Agent profile");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.radio_value(&mut f.ua_kind, 0, "Bananalyst (default)");
-                                ui.radio_value(&mut f.ua_kind, 1, "Desktop browser (Firefox ESR)");
-                                ui.radio_value(&mut f.ua_kind, 2, "Custom");
-                            });
-                            if f.ua_kind == 2 {
-                                ui.add(egui::TextEdit::singleline(&mut f.ua_custom).hint_text("Custom User-Agent header value").desired_width(f32::INFINITY));
-                            }
-                            ui.add_space(style::tokens::SP1);
-                            ui.checkbox(
-                                &mut f.split_email_lookups,
-                                "Split email lookups (separate Gravatar hash from PGP keyserver)",
-                            )
-                            .on_hover_text("Off by default: Email profiles checks both Gravatar (SHA-256 hash only) and the Ubuntu HKP PGP keyserver together. When on, they appear separately and Run all suitable lookups runs only hash-based Gravatar.");
-                            ui.label(
-                                RichText::new("Off by default (combined). Turn on if you want Run all suitable lookups to send only SHA-256 email hashes to Gravatar and hold back plaintext PGP keyserver queries until clicked directly.")
-                                    .small()
-                                    .color(c(p.text_muted)),
-                            );
-
-                            style::section(ui, &p, "AI Assistant (this case)");
-                            ui.checkbox(&mut f.ai_enabled, "Enable AI assistant for this case")
-                                .on_hover_text("Off by default. Proposals are always marked AI-generated, locked to verbatim evidence quotes, and start unreviewed.");
-                            ui.checkbox(&mut f.local_models_only, "Local models only (127.0.0.1 / localhost)")
-                                .on_hover_text("Refuses any non-loopback AI endpoint so case evidence never leaves this computer.");
-                            if !f.local_models_only {
-                                let host = bananalyst_core::ai::endpoint_host(&ai.base_url);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Cloud egress warning: when off, selected evidence text and entity labels you send to the Assistant may leave this computer for {host}."
-                                    ))
-                                    .small()
-                                    .color(c(p.risk)),
-                                );
-                            }
-                        }
-
-                        style::section(ui, &p, "AI Assistant provider (app-wide)");
-                        ui.horizontal(|ui| {
-                            ui.label("Provider");
-                            let prev_backend = ai.backend;
-                            egui::ComboBox::from_id_salt("ai_backend")
-                                .selected_text(ai.backend.label())
-                                .show_ui(ui, |ui| {
-                                    for b in bananalyst_core::ai::AiBackend::ALL {
-                                        ui.selectable_value(&mut ai.backend, b, b.label());
-                                    }
-                                });
-                            if ai.backend != prev_backend {
-                                ai.base_url = ai.backend.default_base_url().to_string();
-                                ai.model = ai.backend.default_model().to_string();
-                                *ai_probe = None;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Endpoint URL");
-                            ui.add(egui::TextEdit::singleline(&mut ai.base_url).hint_text("http://127.0.0.1:11434").desired_width(320.0));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Model name");
-                            ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-2.5-flash, claude-sonnet-4-20250514").desired_width(240.0));
-                            let probing = ai_probe.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
-                            if ui.add_enabled(!probing, egui::Button::new("Test & detect models")).clicked() {
-                                let slot = Arc::new(Mutex::new(None));
-                                *ai_probe = Some(slot.clone());
-                                let cfg_clone = ai.clone();
-                                let local_only = case.as_ref().map(|c| c.local_models_only).unwrap_or(false);
-                                let net = app.engine.net.clone();
-                                let key = cfg_clone.backend.api_key_name().and_then(|k| {
-                                    if let Some(v) = app.loaded_keys.get(k).cloned() {
-                                        return Some(v);
-                                    }
-                                    if !app.prefs.saved_keys.contains(k) && !cfg_clone.backend.requires_api_key() {
-                                        return None;
-                                    }
-                                    let v = prefs::get_secret(k)?;
-                                    app.loaded_keys.insert(k.to_string(), v.clone());
-                                    if app.prefs.saved_keys.insert(k.to_string()) {
+                                style::section(ui, &p, "Updates");
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut auto_upd = app.prefs.check_updates_on_startup;
+                                    if ui.checkbox(&mut auto_upd, "Check for new versions when Bananalyst opens").changed() {
+                                        app.prefs.check_updates_on_startup = auto_upd;
                                         app.prefs.save();
                                     }
-                                    Some(v)
+                                    if ui.small_button(format!("{} Check now", icon::ARROWS_CLOCKWISE)).clicked() {
+                                        app.actions.push(Action::CheckUpdates { manual: true });
+                                        keep = false;
+                                    }
                                 });
-                                let ctx2 = ctx.clone();
-                                std::thread::spawn(move || {
-                                    let res = bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string());
-                                    *slot.lock().expect("ai probe lock") = Some(res);
-                                    ctx2.request_repaint();
+                                ui.label(
+                                    RichText::new("Off by default for zero background network traffic. When enabled, checks GitHub Releases once on launch unless Quiet mode is on; sends no personal or case data.")
+                                        .small()
+                                        .color(c(p.text_muted)),
+                                );
+
+                                style::section(ui, &p, "Encryption & signing identity");
+                                ui.horizontal_wrapped(|ui| {
+                                    let set = prefs::load_master_block().is_some();
+                                    ui.label(if set { format!("{} Master passphrase set", icon::LOCK) } else { "No master passphrase yet (set the first time you protect a case)".into() });
+                                    if set && app.master.is_some() {
+                                        ui.label(RichText::new("unlocked for this session").small().color(c(p.text_muted)));
+                                    }
+                                    if set && ui.small_button("Change passphrase\u{2026}").clicked() {
+                                        app.actions.push(Action::ChangeMasterPassphrase);
+                                        keep = false;
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    match prefs::load_signing_identity() {
+                                        Some(sig_id) => {
+                                            ui.label(format!("{} Signing key (Ed25519): {}", icon::SHIELD_CHECK, sig_id.fingerprint));
+                                            if ui.small_button("Copy fingerprint").on_hover_text("Copy the 128-bit key fingerprint for verify.py --expect-key").clicked() {
+                                                app.actions.push(Action::Copy(sig_id.fingerprint.clone()));
+                                            }
+                                            if ui.small_button("Copy public key").on_hover_text("Copy the public key in PEM format for bundle verification").clicked() {
+                                                app.actions.push(Action::Copy(sig_id.public_key_pem));
+                                            }
+                                            if style::confirm_button(
+                                                ui,
+                                                &p,
+                                                "remove_signing_key",
+                                                "Remove",
+                                                &format!("Remove the signing key from {}? You can\u{2019}t sign with this identity again.", style::KEYRING_NAME),
+                                                "Remove Key",
+                                            ) {
+                                                match prefs::delete_signing_key() {
+                                                    Ok(()) => *message = Some("Removed analyst signing key".into()),
+                                                    Err(e) => *message = Some(format!("Could not remove signing key: {e}")),
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            ui.label("No analyst signing key yet (signs Evidence Bundles & C2PA screenshots)");
+                                            if ui.small_button("Generate signing key").on_hover_text(format!("Creates an Ed25519 key stored in {}", style::KEYRING_NAME)).clicked() {
+                                                match prefs::generate_signing_key(analyst) {
+                                                    Ok(sig_id) => *message = Some(format!("Generated signing key ({})", sig_id.fingerprint)),
+                                                    Err(e) => *message = Some(format!("Could not create signing key: {e}")),
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new("Your Ed25519 key signs Evidence Bundles and embeds local C2PA Content Credentials in captured screenshots (tamper-evident and bound to your key fingerprint; reported as local unverified signer unless using a CA-issued C2PA trust-list cert).")
+                                        .small()
+                                        .color(c(p.text_muted)),
+                                );
+
+                                style::section(ui, &p, "Rendered web capture browser (app-wide)");
+                                let detected_list = bananalyst_core::web_capture::detect_browsers();
+                                let detected_summary = if detected_list.is_empty() {
+                                    "No Chromium-family browser auto-detected.".to_string()
+                                } else {
+                                    let names: Vec<&str> = detected_list.iter().map(|b| b.name.as_str()).collect();
+                                    format!("Auto-detected: {}", names.join(", "))
+                                };
+                                ui.label(RichText::new(detected_summary).small().color(c(p.text_muted)));
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(browser_path)
+                                            .hint_text("Leave blank to auto-detect Chrome, Brave, Chromium, Edge, or Vivaldi")
+                                            .desired_width(480.0),
+                                    );
+                                    if ui.small_button("Browse\u{2026}").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                            *browser_path = p.display().to_string();
+                                        }
+                                    }
+                                    if !browser_path.is_empty() && ui.small_button("Clear").clicked() {
+                                        browser_path.clear();
+                                    }
                                 });
                             }
-                            if probing {
-                                ui.spinner();
-                            }
-                        });
-                        if let Some(res) = ai_probe.as_ref().and_then(|s| s.lock().ok().and_then(|g| g.clone())) {
-                            match res {
-                                Ok(models) if models.is_empty() => {
-                                    ui.label(RichText::new("Connected, but the server reported no installed models yet.").small().color(c(p.text_muted)));
+                            SettingsTab::Case => {
+                                if let Some(f) = case.as_mut() {
+                                    style::section(ui, &p, "Lookup workflow");
+                                    ui.label("New lookup results");
+                                    ui.radio_value(&mut f.results_mode, ResultsMode::Canvas, "Add to canvas (unreviewed, undoable in one step)");
+                                    ui.radio_value(&mut f.results_mode, ResultsMode::ReviewQueue, "Send to the Review Queue first");
+                                    ui.add_space(style::tokens::SP1);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Reuse cached lookup responses for");
+                                        ui.add(egui::DragValue::new(&mut f.cache_hours).range(0..=720).suffix(" hours"));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Default country for phone numbers");
+                                        ui.add(egui::TextEdit::singleline(&mut f.country).hint_text("e.g. GB").desired_width(50.0).char_limit(2));
+                                    });
+
+                                    style::section(ui, &p, "Evidence & timestamps");
+                                    ui.label("RFC 3161 time-stamp server (optional)");
+                                    ui.add(egui::TextEdit::singleline(&mut f.tsa).hint_text("e.g. https://freetsa.org/tsr").desired_width(f32::INFINITY));
+                                    ui.add_space(style::tokens::SP1);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Rejected responses in Evidence Bundles, at most");
+                                        ui.add(egui::DragValue::new(&mut f.rejected_cap_mb).range(0..=100_000).suffix(" MB"));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Maximum single-file attachment size");
+                                        ui.add(egui::DragValue::new(&mut f.max_file_capture_mb).range(1..=HARD_MAX_FILE_CAPTURE_MB).suffix(" MB"));
+                                        ui.label(RichText::new("(default 50 MB)").small().color(c(p.text_muted)));
+                                    });
+                                    if f.max_file_capture_mb > DEFAULT_MAX_FILE_CAPTURE_MB {
+                                        ui.label(
+                                            RichText::new("Large-file warning: attaching files over 50 MB grows the single-file .bcase archive and slows encryption, autosave, and sharing.")
+                                                .small()
+                                                .color(c(p.risk)),
+                                        );
+                                    }
+
+                                    style::section(ui, &p, "DNS options");
+                                    ui.checkbox(&mut f.doh_on, "Offer \u{201c}DNS via DNS-over-HTTPS resolver\u{201d}");
+                                    ui.label(RichText::new(bananalyst_core::lookup::doh::NOTE).small().color(c(p.text_muted)));
+                                    if f.doh_on {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Resolver");
+                                            ui.add(egui::TextEdit::singleline(&mut f.doh_url).desired_width(360.0));
+                                        });
+                                    }
+                                } else {
+                                    ui.add_space(style::tokens::SP2);
+                                    style::inset(&p).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label("No case is currently open.");
+                                        ui.label(RichText::new("Open or create a case to edit per-case lookup, timestamp, cache, and attachment settings.").small().color(c(p.text_muted)));
+                                    });
                                 }
-                                Ok(models) => {
-                                    ui.label(RichText::new(format!("Connected: {} model(s) found (click one to select):", models.len())).small().color(c(p.text_muted)));
+                            }
+                            SettingsTab::Network => {
+                                if let Some(f) = case.as_mut() {
+                                    style::section(ui, &p, "Outbound proxy & Tor (this case)");
+                                    ui.label("Outbound proxy (HTTP, HTTPS, SOCKS5, or SOCKS5h/Tor)");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut f.proxy_url).hint_text("e.g. socks5h://127.0.0.1:9050 or http://127.0.0.1:8080").desired_width(380.0));
+                                        if ui.small_button("Tor preset").on_hover_text("Route HTTP lookups, captures, and CLI tools through local Tor with remote DNS (socks5h://127.0.0.1:9050)").clicked() {
+                                            f.proxy_url = TOR_PROXY_URL.to_string();
+                                        }
+                                        if !f.proxy_url.is_empty() && ui.small_button("Clear").clicked() {
+                                            f.proxy_url.clear();
+                                        }
+                                    });
+                                    ui.label(RichText::new("Use socks5h:// (not socks5://) for Tor so DNS resolves remotely without leaking locally. Proxy credentials are redacted from the audit log.").small().color(c(p.text_muted)));
+
+                                    style::section(ui, &p, "HTTP User-Agent profile");
                                     ui.horizontal_wrapped(|ui| {
-                                        for m in models.iter().take(12) {
-                                            if ui.small_button(m).clicked() {
-                                                ai.model = m.clone();
+                                        ui.radio_value(&mut f.ua_kind, 0, "Bananalyst (default)");
+                                        ui.radio_value(&mut f.ua_kind, 1, "Desktop browser (Firefox ESR)");
+                                        ui.radio_value(&mut f.ua_kind, 2, "Custom");
+                                    });
+                                    if f.ua_kind == 2 {
+                                        ui.add(egui::TextEdit::singleline(&mut f.ua_custom).hint_text("Custom User-Agent header value").desired_width(f32::INFINITY));
+                                    }
+
+                                    style::section(ui, &p, "Email lookup OPSEC");
+                                    ui.checkbox(
+                                        &mut f.split_email_lookups,
+                                        "Split email lookups (separate Gravatar hash from PGP keyserver)",
+                                    )
+                                    .on_hover_text("Off by default: Email profiles checks both Gravatar (SHA-256 hash only) and the Ubuntu HKP PGP keyserver together. When on, they appear separately and Run all suitable lookups runs only hash-based Gravatar.");
+                                    ui.label(
+                                        RichText::new("Off by default (combined). Turn on if you want Run all suitable lookups to send only SHA-256 email hashes to Gravatar and hold back plaintext PGP keyserver queries until clicked directly.")
+                                            .small()
+                                            .color(c(p.text_muted)),
+                                    );
+                                } else {
+                                    ui.add_space(style::tokens::SP2);
+                                    style::inset(&p).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label("No case is currently open.");
+                                        ui.label(RichText::new("Network proxy, Tor routing, User-Agent, and email OPSEC settings are stored per case. Open or create a case to configure them.").small().color(c(p.text_muted)));
+                                    });
+                                }
+                            }
+                            SettingsTab::Assistant => {
+                                if let Some(f) = case.as_mut() {
+                                    style::section(ui, &p, "This case");
+                                    ui.checkbox(&mut f.ai_enabled, "Enable AI assistant for this case")
+                                        .on_hover_text("Off by default. Proposals are always marked AI-generated, locked to verbatim evidence quotes, and start unreviewed.");
+                                    ui.checkbox(&mut f.local_models_only, "Local models only (127.0.0.1 / localhost)")
+                                        .on_hover_text("Refuses any non-loopback AI endpoint so case evidence never leaves this computer.");
+                                    if !f.local_models_only {
+                                        let host = bananalyst_core::ai::endpoint_host(&ai.base_url);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Cloud egress warning: when off, selected evidence text and entity labels you send to the Assistant may leave this computer for {host}."
+                                            ))
+                                            .small()
+                                            .color(c(p.risk)),
+                                        );
+                                    }
+                                }
+                                style::section(ui, &p, "AI Assistant provider (app-wide)");
+                                ui.horizontal(|ui| {
+                                    ui.label("Provider");
+                                    let prev_backend = ai.backend;
+                                    egui::ComboBox::from_id_salt("ai_backend")
+                                        .selected_text(ai.backend.label())
+                                        .show_ui(ui, |ui| {
+                                            for b in bananalyst_core::ai::AiBackend::ALL {
+                                                ui.selectable_value(&mut ai.backend, b, b.label());
+                                            }
+                                        });
+                                    if ai.backend != prev_backend {
+                                        ai.base_url = ai.backend.default_base_url().to_string();
+                                        ai.model = ai.backend.default_model().to_string();
+                                        *ai_probe = None;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Endpoint URL");
+                                    ui.add(egui::TextEdit::singleline(&mut ai.base_url).hint_text("http://127.0.0.1:11434").desired_width(360.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Model name");
+                                    ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-2.5-flash, claude-sonnet-4-20250514").desired_width(260.0));
+                                    let probing = ai_probe.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
+                                    if ui.add_enabled(!probing, egui::Button::new("Test & detect models")).clicked() {
+                                        let slot = Arc::new(Mutex::new(None));
+                                        *ai_probe = Some(slot.clone());
+                                        let cfg_clone = ai.clone();
+                                        let local_only = case.as_ref().map(|c| c.local_models_only).unwrap_or(false);
+                                        let net = app.engine.net.clone();
+                                        let key = cfg_clone.backend.api_key_name().and_then(|k| {
+                                            if let Some(v) = app.loaded_keys.get(k).cloned() {
+                                                return Some(v);
+                                            }
+                                            if !app.prefs.saved_keys.contains(k) && !cfg_clone.backend.requires_api_key() {
+                                                return None;
+                                            }
+                                            let v = prefs::get_secret(k)?;
+                                            app.loaded_keys.insert(k.to_string(), v.clone());
+                                            if app.prefs.saved_keys.insert(k.to_string()) {
+                                                app.prefs.save();
+                                            }
+                                            Some(v)
+                                        });
+                                        let ctx2 = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let res = bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string());
+                                            *slot.lock().expect("ai probe lock") = Some(res);
+                                            ctx2.request_repaint();
+                                        });
+                                    }
+                                    if probing {
+                                        ui.spinner();
+                                    }
+                                });
+                                if let Some(res) = ai_probe.as_ref().and_then(|s| s.lock().ok().and_then(|g| g.clone())) {
+                                    match res {
+                                        Ok(models) if models.is_empty() => {
+                                            ui.label(RichText::new("Connected, but the server reported no installed models yet.").small().color(c(p.text_muted)));
+                                        }
+                                        Ok(models) => {
+                                            ui.label(RichText::new(format!("Connected: {} model(s) found (click one to select):", models.len())).small().color(c(p.text_muted)));
+                                            ui.horizontal_wrapped(|ui| {
+                                                for m in models.iter().take(12) {
+                                                    if ui.small_button(m).clicked() {
+                                                        ai.model = m.clone();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        Err(e) => {
+                                            ui.label(RichText::new(format!("Connection test failed: {e}")).small().color(c(p.risk)));
+                                        }
+                                    }
+                                }
+                                ui.add_space(style::tokens::SP1);
+                                ui.label(RichText::new("Cloud AI API keys (OpenAI, Anthropic, Google Gemini) are managed in the API Keys & Sources tab.").small().color(c(p.text_muted)));
+                            }
+                            SettingsTab::Sources => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(sources_filter)
+                                            .hint_text(format!("{} Filter services\u{2026}", icon::FUNNEL))
+                                            .desired_width(240.0),
+                                    );
+                                    if !sources_filter.is_empty() && ui.small_button("Clear").clicked() {
+                                        sources_filter.clear();
+                                    }
+                                    if ui
+                                        .small_button("Check saved keys")
+                                        .on_hover_text(format!("Scan {} for API keys saved in an earlier version of Bananalyst", style::KEYRING_NAME))
+                                        .clicked()
+                                    {
+                                        let mut found = 0usize;
+                                        for (name, _, present, _) in keys.iter_mut() {
+                                            if let Some(v) = prefs::get_secret(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                                                *present = true;
+                                                app.loaded_keys.insert(name.clone(), v);
+                                                app.prefs.saved_keys.insert(name.clone());
+                                                found += 1;
+                                            } else {
+                                                *present = false;
+                                                app.loaded_keys.remove(name);
+                                                app.prefs.saved_keys.remove(name);
+                                            }
+                                        }
+                                        app.prefs.save();
+                                        app.reload_tools();
+                                        *message = Some(format!("Found {found} saved API key(s) in {}.", style::KEYRING_NAME));
+                                    }
+                                    if ui.small_button(format!("{} Plugins & CLI Tools\u{2026}", icon::PUZZLE_PIECE)).clicked() {
+                                        app.actions.push(Action::Plugins);
+                                        keep = false;
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "API keys are kept in {} and only read when you run a lookup that needs them.",
+                                        style::KEYRING_NAME
+                                    ))
+                                    .small()
+                                    .color(c(p.text_muted)),
+                                );
+                                let q = sources_filter.trim().to_lowercase();
+                                style::section(ui, &p, "API keys & keyed services");
+                                for (name, desc, present, input) in keys.iter_mut() {
+                                    if !q.is_empty() && !name.to_lowercase().contains(&q) && !desc.to_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    let test_target = key_test_target(name.as_str());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(desc.as_str()).font(style::medium(style::text::CONTROL)));
+                                        ui.label(RichText::new(if *present { "key set" } else { "no key" }).small().color(c(p.text_muted)));
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::TextEdit::singleline(input).password(true).hint_text("Paste a new key").desired_width(230.0));
+                                        if ui.add_enabled(!input.trim().is_empty(), egui::Button::new("Save key")).clicked() {
+                                            let trimmed = input.trim().to_string();
+                                            match prefs::set_secret(name, &trimmed) {
+                                                Ok(()) => {
+                                                    *present = true;
+                                                    input.clear();
+                                                    app.loaded_keys.insert(name.clone(), trimmed);
+                                                    app.prefs.saved_keys.insert(name.clone());
+                                                    app.prefs.save();
+                                                    *message = Some(format!("Key saved to {}", style::KEYRING_NAME));
+                                                    app.reload_tools();
+                                                }
+                                                Err(e) => *message = Some(format!("Credential store error: {e}")),
+                                            }
+                                        }
+                                        if *present
+                                            && style::confirm_button(
+                                                ui,
+                                                &p,
+                                                ("remove_key", name.as_str()),
+                                                "Remove",
+                                                &format!("Remove the key from {}? This can\u{2019}t be undone.", style::KEYRING_NAME),
+                                                "Remove Key",
+                                            )
+                                        {
+                                            match prefs::delete_secret(name) {
+                                                Ok(()) => {
+                                                    *present = false;
+                                                    app.loaded_keys.remove(name);
+                                                    app.prefs.saved_keys.remove(name);
+                                                    app.prefs.save();
+                                                    app.reload_tools();
+                                                }
+                                                Err(e) => *message = Some(format!("Credential store error: {e}")),
+                                            }
+                                        }
+                                        if let Some((lookup_id, sample)) = test_target {
+                                            if app.registry.get(lookup_id).is_some() {
+                                                render_connection_test(ui, app, ctx, tests, lookup_id, sample);
                                             }
                                         }
                                     });
-                                }
-                                Err(e) => {
-                                    ui.label(RichText::new(format!("Connection test failed: {e}")).small().color(c(p.risk)));
-                                }
-                            }
-                        }
-                        style::section(ui, &p, &format!("Sources (API keys are kept in {})", style::KEYRING_NAME));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new("Bananalyst only reads a key from the credential store when you run a lookup that needs it.")
-                                    .small()
-                                    .color(c(p.text_muted)),
-                            );
-                            if ui
-                                .small_button("Check saved keys")
-                                .on_hover_text(format!("Scan {} for API keys saved in an earlier version of Bananalyst", style::KEYRING_NAME))
-                                .clicked()
-                            {
-                                let mut found = 0usize;
-                                for (name, _, present, _) in keys.iter_mut() {
-                                    if let Some(v) = prefs::get_secret(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                                        *present = true;
-                                        app.loaded_keys.insert(name.clone(), v);
-                                        app.prefs.saved_keys.insert(name.clone());
-                                        found += 1;
-                                    } else {
-                                        *present = false;
-                                        app.loaded_keys.remove(name);
-                                        app.prefs.saved_keys.remove(name);
-                                    }
-                                }
-                                app.prefs.save();
-                                app.reload_tools();
-                                *message = Some(format!("Found {found} saved API key(s) in {}.", style::KEYRING_NAME));
-                            }
-                        });
-                        for (name, desc, present, input) in keys.iter_mut() {
-                            ui.horizontal(|ui| {
-                                ui.label(desc.as_str());
-                                ui.label(RichText::new(if *present { "key set" } else { "no key" }).color(c(p.text_muted)));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(input).password(true).hint_text("Paste a new key").desired_width(240.0));
-                                if ui.add_enabled(!input.trim().is_empty(), egui::Button::new("Save key")).clicked() {
-                                    let trimmed = input.trim().to_string();
-                                    match prefs::set_secret(name, &trimmed) {
-                                        Ok(()) => {
-                                            *present = true;
-                                            input.clear();
-                                            app.loaded_keys.insert(name.clone(), trimmed);
-                                            app.prefs.saved_keys.insert(name.clone());
-                                            app.prefs.save();
-                                            *message = Some(format!("Key saved to {}", style::KEYRING_NAME));
-                                            app.reload_tools();
+                                    if let Some((lookup_id, _)) = test_target {
+                                        if let Some(t) = tests.get(lookup_id).and_then(|s| s.lock().ok().and_then(|g| g.clone())) {
+                                            let col = if t.starts_with("Failed") { p.risk } else { p.text_muted };
+                                            ui.label(RichText::new(t).small().color(c(col)));
                                         }
-                                        Err(e) => *message = Some(format!("Credential store error: {e}")),
                                     }
+                                    ui.add_space(style::tokens::SP1);
                                 }
-                                if *present && style::confirm_button(ui, &p, ("remove_key", name.as_str()), "Remove", &format!("Remove the key from {}? This can\u{2019}t be undone.", style::KEYRING_NAME), "Remove Key") {
-                                    match prefs::delete_secret(name) {
-                                        Ok(()) => {
-                                            *present = false;
-                                            app.loaded_keys.remove(name);
-                                            app.prefs.saved_keys.remove(name);
-                                            app.prefs.save();
-                                            app.reload_tools();
+
+                                style::section(ui, &p, "Key-free sources (test connection)");
+                                ui.label(RichText::new("One harmless test query to verify network / proxy connectivity.").small().color(c(p.text_muted)));
+                                for (id, sample) in [
+                                    ("gleif", "Bananalyst test"),
+                                    ("fr-annuaire", "383474814"),
+                                    ("no-brreg", "923609016"),
+                                    ("internetdb", "1.1.1.1"),
+                                    ("littlesis", "ExxonMobil"),
+                                    ("peeringdb", "AS13335"),
+                                    ("xposedornot", "test@example.com"),
+                                    ("malwarebazaar", "094fd325049b8a9cf6d3e5ef2a6d4cc6a567d7d49c35f8bb8dd9e3c6acf3d78d"),
+                                    ("urlhaus", "https://example.com/"),
+                                ] {
+                                    let Some(l) = app.registry.get(id) else { continue };
+                                    let sname = l.spec().name.clone();
+                                    if !q.is_empty() && !sname.to_lowercase().contains(&q) && !id.contains(&q) {
+                                        continue;
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(&sname);
+                                        render_connection_test(ui, app, ctx, tests, id, sample);
+                                        if let Some(t) = tests.get(id).and_then(|s| s.lock().ok().and_then(|g| g.clone())) {
+                                            let col = if t.starts_with("Failed") { p.risk } else { p.text_muted };
+                                            ui.label(RichText::new(t).small().color(c(col)));
                                         }
-                                        Err(e) => *message = Some(format!("Credential store error: {e}")),
-                                    }
-                                }
-                            });
-                        }
-                        ui.label(RichText::new("Test connection: one harmless query to each service.").small().color(c(p.text_muted)));
-                        for (id, sample) in [
-                            ("gleif", "Bananalyst test"),
-                            ("fr-annuaire", "383474814"),
-                            ("no-brreg", "923609016"),
-                            ("uk-companies-house", "00445790"),
-                            ("opensanctions", "Test"),
-                            ("internetdb", "1.1.1.1"),
-                            ("threatfox", "example.com"),
-                            ("malwarebazaar", "094fd325049b8a9cf6d3e5ef2a6d4cc6a567d7d49c35f8bb8dd9e3c6acf3d78d"),
-                            ("urlhaus", "https://example.com/"),
-                            ("virustotal", "1.1.1.1"),
-                            ("gfw-vessels", "9074729"),
-                            ("littlesis", "ExxonMobil"),
-                            ("peeringdb", "AS13335"),
-                            ("urlscan", "example.com"),
-                            ("xposedornot", "test@example.com"),
-                            ("occrp-aleph", "Gazprom"),
-                            ("abuseipdb", "1.1.1.1"),
-                            ("greynoise", "1.1.1.1"),
-                            ("alienvault-otx", "1.1.1.1"),
-                            ("tron-address", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),
-                            ("solana-address", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
-                        ] {
-                            let Some(l) = app.registry.get(id) else { continue };
-                            ui.horizontal(|ui| {
-                                ui.label(&l.spec().name);
-                                let slot = tests.get(id).cloned();
-                                let running = slot.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
-                                if ui.add_enabled(!running, egui::Button::new("Test connection")).clicked() {
-                                    app.ensure_key_for_lookup(id);
-                                    let Some(l) = app.registry.get(id) else { return };
-                                    let s: Slot = Arc::new(Mutex::new(None));
-                                    tests.insert(id.to_string(), s.clone());
-                                    let (net, kind) = (app.engine.net.clone(), l.spec().accepts.first().copied().unwrap_or(EntityKind::Other));
-                                    let ctx2 = ctx.clone();
-                                    std::thread::spawn(move || {
-                                        let r = l.run_one(&RunInput::new(None, kind, sample), &net);
-                                        *s.lock().expect("slot") = Some(match r {
-                                            Ok(o) => format!("OK: connected ({} results, {} responses)", o.results.len(), o.evidence.len()),
-                                            Err(e) => format!("Failed: {e}"),
-                                        });
-                                        ctx2.request_repaint();
                                     });
                                 }
-                                if running {
-                                    ui.spinner();
-                                }
-                                if let Some(t) = slot.and_then(|s| s.lock().ok().and_then(|g| g.clone())) {
-                                    ui.label(RichText::new(t).small());
-                                }
-                            });
-                        }
-                        style::section(ui, &p, "Plugins");
-                        if ui.button(format!("{} Open the Plugins screen", icon::PUZZLE_PIECE)).clicked() {
-                            app.actions.push(Action::Plugins);
+                            }
                         }
                         if let Some(m) = message {
+                            ui.add_space(style::tokens::SP2);
                             ui.label(RichText::new(m.as_str()).color(c(p.text_muted)));
                         }
                     });
@@ -2064,7 +2464,7 @@ impl Dialog {
         // Esc cancels; a click outside closes only when nothing has been typed.
         // Settings asks before Esc discards changes. The recovery key closes
         // only through "Done", after "I have stored it".
-        if modal.should_close() && !busy && !matches!(self, Dialog::Recovery { .. } | Dialog::MasterSetup { .. }) {
+        if modal.should_close() && !busy && !matches!(self, Dialog::Recovery { .. } | Dialog::MasterSetup { .. } | Dialog::ExternalChange { .. }) {
             let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let dirty = self.has_input();
             match self {
@@ -2078,6 +2478,57 @@ impl Dialog {
             }
         }
         keep
+    }
+}
+
+/// Map a stored API key name to a safe built-in lookup test query, so the
+/// "Test" button can sit right alongside each key row in Settings.
+fn key_test_target(key_name: &str) -> Option<(&'static str, &'static str)> {
+    match key_name {
+        "opensanctions" => Some(("opensanctions", "Test")),
+        "threatfox" => Some(("threatfox", "example.com")),
+        "uk_companies_house" => Some(("uk-companies-house", "00445790")),
+        "virustotal" => Some(("virustotal", "1.1.1.1")),
+        "gfw_token" => Some(("gfw-vessels", "9074729")),
+        "occrp_aleph" => Some(("occrp-aleph", "Gazprom")),
+        "abuseipdb" => Some(("abuseipdb", "1.1.1.1")),
+        "greynoise" => Some(("greynoise", "1.1.1.1")),
+        "alienvault_otx" => Some(("alienvault-otx", "1.1.1.1")),
+        "urlscan" => Some(("urlscan", "example.com")),
+        "tronscan" => Some(("tron-address", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")),
+        "solscan" => Some(("solana-address", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")),
+        _ => None,
+    }
+}
+
+fn render_connection_test(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    ctx: &egui::Context,
+    tests: &mut HashMap<String, Slot>,
+    lookup_id: &'static str,
+    sample: &'static str,
+) {
+    let slot = tests.get(lookup_id).cloned();
+    let running = slot.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
+    if ui.add_enabled(!running, egui::Button::new("Test")).clicked() {
+        app.ensure_key_for_lookup(lookup_id);
+        let Some(l) = app.registry.get(lookup_id) else { return };
+        let s: Slot = Arc::new(Mutex::new(None));
+        tests.insert(lookup_id.to_string(), s.clone());
+        let (net, kind) = (app.engine.net.clone(), l.spec().accepts.first().copied().unwrap_or(EntityKind::Other));
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let r = l.run_one(&RunInput::new(None, kind, sample), &net);
+            *s.lock().expect("slot") = Some(match r {
+                Ok(o) => format!("OK: connected ({} results, {} responses)", o.results.len(), o.evidence.len()),
+                Err(e) => format!("Failed: {e}"),
+            });
+            ctx2.request_repaint();
+        });
+    }
+    if running {
+        ui.spinner();
     }
 }
 
@@ -2096,6 +2547,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift-\u{2318}C", "Capture a web page or file"),
     ("Shift-\u{2318}P", "Plugins and tools"),
     (style::QUIET_SHORTCUT, "Quiet mode on or off"),
+    (style::SIDEBAR_SHORTCUT, "Show or hide the sidebar"),
+    ("Opt-\u{2318}I", "Show or hide the inspector"),
+    ("Shift-\u{2318}R", "Show or hide the Review Queue"),
+    ("Opt-\u{2318}+ / Opt-\u{2318}\u{2212} / Opt-\u{2318}0", "Interface text size: larger / smaller / default"),
     ("Shift-\u{2318}L", "Light or dark theme"),
     ("\u{2318}E", "Export (Evidence Bundle, STIX 2.1, GraphML, CSV)"),
     ("Shift-\u{2318}F", "Search the whole case (items, notes, evidence text, claims)"),

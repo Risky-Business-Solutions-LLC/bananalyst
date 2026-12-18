@@ -8,7 +8,7 @@
 
 Local-first desktop app for macOS, Windows & Linux · Zero accounts · Zero telemetry
 
-Built by **Risky Business Solutions** · Version **1.1.0** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
+Built by **Risky Business Solutions** · Version **1.2.0** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
 
 <br />
 

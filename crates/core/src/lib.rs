@@ -49,6 +49,7 @@ pub mod signing;
 pub mod theme;
 pub mod tools;
 pub mod tsp;
+pub mod update;
 pub mod util;
 pub mod wacz;
 pub mod web_capture;

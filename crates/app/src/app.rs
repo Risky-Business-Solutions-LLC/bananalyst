@@ -166,6 +166,7 @@ pub struct Doc {
     pub case: Case,
     pub protection: Protection,
     pub path: PathBuf,
+    pub is_sample: bool,
     pub dirty: bool,
     pub dirty_epoch: u64,
     pub saving: bool,
@@ -173,6 +174,10 @@ pub struct Doc {
     pub changed_at: Instant,
     pub chain: Result<(), String>,
     pub verified_audit_len: usize,
+    pub disk_stamp: Option<casefile::DiskStamp>,
+    pub external_conflict: bool,
+    pub lock_refreshed_at: Instant,
+    pub external_checked_at: Instant,
 }
 
 struct SaveJob {
@@ -263,10 +268,23 @@ pub enum Action {
     NewCase,
     OpenCase,
     OpenPath(PathBuf),
+    ForceOpenPath(PathBuf),
+    OpenSample(&'static str),
     Save,
+    SaveCopy,
+    RevealCase,
     CloseCase,
     RenameCase(String),
     Protect,
+    ChangeMasterPassphrase,
+    ReloadCaseFromDisk,
+    OverwriteCaseOnDisk,
+    CheckUpdates { manual: bool },
+    QuickStart,
+    ReportIssue,
+    CopySystemInfo,
+    OpenUrl(String),
+    OpenAssistantWithPrompt(String),
     PasteText,
     Capture,
     AddEntity,
@@ -402,6 +420,10 @@ pub enum Bg {
     /// The analyst's own tools that had never been inspected, with what
     /// their help says they accept.
     ToolsInspected(Vec<(String, bananalyst_core::inspect::Profile)>),
+    /// GitHub Releases version check finished.
+    UpdateChecked { manual: bool, result: Result<bananalyst_core::update::UpdateInfo, String> },
+    /// Master passphrase re-wrap finished in the background.
+    MasterPassphraseChanged(Result<(MasterKey, bool), String>),
 }
 
 /// Command-line options for demos and documentation screenshots:
@@ -426,6 +448,8 @@ pub struct DemoOpts {
     pub assistant: bool,
     /// Open the bottom panel on the Review Queue (screenshots).
     pub queue: bool,
+    /// Optional `.bcase` file passed as a positional argument on launch.
+    pub open_file: Option<PathBuf>,
 }
 
 impl DemoOpts {
@@ -463,6 +487,12 @@ impl DemoOpts {
                     i += 1;
                 }
                 "--assistant" => o.assistant = true,
+                other if !other.starts_with('-') && o.open_file.is_none() => {
+                    let p = PathBuf::from(other);
+                    if p.extension().map(|e| e.eq_ignore_ascii_case("bcase")).unwrap_or(false) || p.is_file() {
+                        o.open_file = Some(p);
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -520,15 +550,28 @@ pub struct App {
     pub loaded_keys: HashMap<String, String>,
     /// Secret key names declared by custom external plugins (lookup id -> secret names).
     pub plugin_secrets: HashMap<String, Vec<String>>,
+    /// Cached latest release check result (if a check ran this session).
+    pub latest_update: Option<bananalyst_core::update::UpdateInfo>,
+    /// True while a GitHub Releases update check is in flight.
+    pub update_checking: bool,
+    /// Deferred opt-in startup update check (runs once after launch if Quiet mode is off).
+    pub pending_startup_update_check: bool,
+    /// Last persisted window geometry to avoid redundant writes.
+    pub last_window_saved: Option<prefs::WindowBounds>,
+    /// Last time window bounds were polled.
+    pub window_checked_at: Instant,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, demo: DemoOpts) -> App {
         style::install_fonts(&cc.egui_ctx);
+        crate::open_file::set_context(cc.egui_ctx.clone());
         let mut prefs = Prefs::load();
         if let Some(d) = demo.dark {
             prefs.set_appearance(if d { prefs::Appearance::Dark } else { prefs::Appearance::Light });
         }
+        let pending_startup_update_check = prefs.check_updates_on_startup && demo.demo.is_none() && demo.screenshot.is_none();
+        let last_window_saved = prefs.window;
         let registry = Registry::builtin();
         let mut engine = Engine::new(Net::new());
         let ctx = cc.egui_ctx.clone();
@@ -575,6 +618,11 @@ impl App {
             image_preview: Mutex::new(None),
             loaded_keys: HashMap::new(),
             plugin_secrets: HashMap::new(),
+            latest_update: None,
+            update_checking: false,
+            pending_startup_update_check,
+            last_window_saved,
+            window_checked_at: Instant::now(),
         };
         app.reload_tools();
         // Check in the background that the tools found really start (a
@@ -623,7 +671,7 @@ impl App {
                 }
             }
             let path = std::env::temp_dir().join("bananalyst-demo.bcase");
-            app.install_doc(case, Protection::None, path);
+            app.install_doc(case, Protection::None, path, true);
             if let Some(v) = demo.view {
                 app.view = v;
             }
@@ -652,6 +700,12 @@ impl App {
             if demo.assistant {
                 app.inspector_tab = InspectorTab::Assistant;
             }
+        } else if let Some(path) = demo
+            .open_file
+            .clone()
+            .or_else(|| crate::open_file::take_pending().into_iter().next())
+        {
+            app.actions.push(Action::OpenPath(path));
         } else if let Some(last) = app.prefs.last_case.clone().filter(|p| p.exists()) {
             // Never read macOS Keychain / credential store at startup: master
             // passphrases and API keys are only requested lazily when an
@@ -862,22 +916,57 @@ impl App {
     /// A new case in one click: unencrypted, auto-named, ready to paste into.
     pub fn new_case(&mut self) {
         self.flush_save();
+        self.release_current_lock();
         let analyst = if self.prefs.analyst.trim().is_empty() { prefs::default_analyst() } else { self.prefs.analyst.clone() };
         let name = format!("Untitled case {}", chrono::Local::now().format("%Y-%m-%d %H.%M"));
         let dir = prefs::cases_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = prefs::unique_path(&dir, &name);
         let case = Case::new(&name, &analyst);
-        self.install_doc(case, Protection::None, path.clone());
+        self.install_doc(case, Protection::None, path.clone(), false);
         self.save();
         self.prefs.last_case = Some(path);
         self.prefs.save();
         self.renaming = Some(name);
     }
 
-    /// Open a case file: plain cases at once; protected ones with the
-    /// master key (asked for once per session) or their own passphrase.
+    /// Open one of the built-in fictional sample cases in sandbox mode (does
+    /// not touch Recent Cases or disk until the analyst chooses Save a Copy).
+    pub fn open_sample(&mut self, kind: &str) {
+        self.flush_save();
+        self.release_current_lock();
+        let analyst = if self.prefs.analyst.trim().is_empty() { "S.A.".to_string() } else { self.prefs.analyst.clone() };
+        let case = match kind {
+            "large" => bananalyst_core::sample::large(&analyst, 600),
+            "infra" => bananalyst_core::sample::infrastructure(&analyst),
+            "finance" => bananalyst_core::sample::finance(&analyst),
+            _ => bananalyst_core::sample::harbor_lane(&analyst),
+        };
+        let name = case.name.clone();
+        let path = std::env::temp_dir().join(format!("bananalyst-sample-{kind}.bcase"));
+        self.install_doc(case, Protection::None, path, true);
+        if kind == "infra" {
+            self.canvas.pending_layout = Some(LayoutKind::Hierarchical);
+        }
+        self.toast(format!("Exploring sample case \u{201c}{name}\u{201d}. Use Case > Save a Copy\u{2026} to keep your edits."), Tone::Info);
+    }
+
+    /// Open a case file: checks for a concurrent-open lock from another
+    /// Bananalyst window first unless `force` is true.
     pub fn open_path(&mut self, path: PathBuf) {
+        self.open_path_inner(path, false);
+    }
+
+    pub fn open_path_inner(&mut self, path: PathBuf, force: bool) {
+        if !force {
+            let same_open = self.doc.as_ref().map(|d| !d.is_sample && d.path == path).unwrap_or(false);
+            if !same_open {
+                if let Some(lock) = casefile::check_lock(&path, std::process::id(), casefile::LOCK_STALE_SECS) {
+                    self.dialog = Some(Dialog::CaseLocked { path, lock });
+                    return;
+                }
+            }
+        }
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) => return self.toast(format!("Could not open {}: {e}", path.display()), Tone::Problem),
@@ -908,13 +997,193 @@ impl App {
 
     fn opened(&mut self, mut case: Case, protection: Protection, path: PathBuf) {
         self.flush_save();
+        self.release_current_lock();
         case.log("case_opened", serde_json::json!({"file": path.file_name().map(|n| n.to_string_lossy().into_owned()), "encrypted": matches!(protection, Protection::Key(_))}));
         let name = case.name.clone();
-        self.install_doc(case, protection, path.clone());
+        self.install_doc(case, protection, path.clone(), false);
         self.mark_dirty();
         self.prefs.last_case = Some(path);
         self.prefs.save();
         self.toast(format!("Opened \u{201c}{name}\u{201d}"), Tone::Info);
+    }
+
+    /// Release the sidecar lock file for the currently open case, if any.
+    pub fn release_current_lock(&self) {
+        if let Some(doc) = &self.doc {
+            if !doc.is_sample {
+                casefile::release_lock(&doc.path, std::process::id());
+            }
+        }
+    }
+
+    /// Save a copy of the currently open case to a new `.bcase` path.
+    /// If saving from a sample case or an externally conflicted case, switches
+    /// the open document to the newly saved file so autosave resumes cleanly.
+    pub fn save_copy(&mut self) {
+        let Some((case_snap, protection, default_dir, default_name, switch_to_copy)) = self.doc.as_ref().map(|d| {
+            let dir = if d.is_sample {
+                prefs::cases_dir()
+            } else {
+                d.path.parent().map(PathBuf::from).unwrap_or_else(prefs::cases_dir)
+            };
+            let base = bananalyst_core::util::safe_file_name(&d.case.name);
+            let name = if d.is_sample {
+                format!("{base}.bcase")
+            } else {
+                format!("{base} (copy).bcase")
+            };
+            (d.case.save_snapshot(), d.protection.clone(), dir, name, d.is_sample || d.external_conflict)
+        }) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&default_dir);
+        let Some(dest) = rfd::FileDialog::new()
+            .set_directory(&default_dir)
+            .set_file_name(&default_name)
+            .add_filter("Bananalyst case", &["bcase"])
+            .save_file()
+        else {
+            return;
+        };
+        let res = match &protection {
+            Protection::None => casefile::save_plain(&case_snap, &dest),
+            Protection::Key(k) => casefile::save_to_path(&case_snap, k, &dest),
+        };
+        match res {
+            Ok(()) => {
+                if switch_to_copy {
+                    self.release_current_lock();
+                    if let Some(doc) = &mut self.doc {
+                        doc.path = dest.clone();
+                        doc.is_sample = false;
+                        doc.dirty = false;
+                        doc.external_conflict = false;
+                        doc.disk_stamp = casefile::disk_stamp(&dest);
+                        doc.lock_refreshed_at = Instant::now();
+                        doc.external_checked_at = Instant::now();
+                        let _ = casefile::acquire_lock(&dest, std::process::id());
+                    }
+                    self.prefs.note_opened(&dest);
+                    self.prefs.last_case = Some(dest.clone());
+                    self.prefs.save();
+                }
+                self.toast(format!("Saved copy to {}", dest.display()), Tone::Info);
+            }
+            Err(e) => self.toast(format!("Could not save copy: {e}"), Tone::Problem),
+        }
+    }
+
+    pub fn reveal_case(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        if doc.is_sample {
+            self.toast("Sample cases are not saved on disk yet. Use Case > Save a Copy\u{2026} to save one.", Tone::Info);
+            return;
+        }
+        if let Err(e) = prefs::reveal_in_file_manager(&doc.path) {
+            self.toast(e, Tone::Problem);
+        }
+    }
+
+    /// Rotate the master passphrase in the background so Argon2id never freezes
+    /// the UI thread.
+    pub fn start_change_master_passphrase(&mut self, current: String, new_pass: String, update_keychain: bool, ctx: &egui::Context) {
+        let Some(block) = prefs::load_master_block() else {
+            if let Some(d) = &mut self.dialog {
+                d.set_error("No master passphrase is configured yet.".into());
+            }
+            return;
+        };
+        self.busy = Some("Updating master passphrase\u{2026}".into());
+        let (tx, ctx2) = (self.bg_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(MasterKey, bool), String> {
+                let mk = MasterKey::unlock(&block, &current).map_err(|_| "Current passphrase or recovery key is incorrect.".to_string())?;
+                let new_mk = mk.change_passphrase(&new_pass).map_err(|e| e.to_string())?;
+                prefs::save_master_block(&new_mk.block()).map_err(|e| format!("Could not save updated master key file: {e}"))?;
+                let kc_ok = if update_keychain {
+                    prefs::set_master_passphrase(&new_pass).is_ok()
+                } else {
+                    true
+                };
+                Ok((new_mk, kc_ok))
+            })();
+            let _ = tx.send(Bg::MasterPassphraseChanged(res));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Query GitHub Releases for a newer Bananalyst version in the background.
+    pub fn start_update_check(&mut self, manual: bool, ctx: &egui::Context) {
+        if manual {
+            self.dialog = Some(Dialog::UpdateCheck { state: crate::dialogs::UpdateCheckState::Checking });
+        }
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = bananalyst_core::update::check_latest_release(&net, env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(Bg::UpdateChecked { manual, result });
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Refresh the sidecar lock heartbeat and watch for unexpected external
+    /// edits on disk so autosave never silently overwrites another copy.
+    pub fn maintain_doc_safeguards(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        if doc.is_sample {
+            return;
+        }
+        if doc.lock_refreshed_at.elapsed() >= Duration::from_secs(15) {
+            let _ = casefile::acquire_lock(&doc.path, std::process::id());
+            doc.lock_refreshed_at = Instant::now();
+        }
+        if !doc.saving && !doc.external_conflict && doc.external_checked_at.elapsed() >= Duration::from_secs(3) {
+            doc.external_checked_at = Instant::now();
+            if let (Some(expected), Some(actual)) = (doc.disk_stamp, casefile::disk_stamp(&doc.path)) {
+                if actual != expected {
+                    doc.external_conflict = true;
+                    let path = doc.path.clone();
+                    if self.dialog.is_none() {
+                        self.dialog = Some(Dialog::ExternalChange { path });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Save remembered window size, position, and maximized state across launches.
+    pub fn record_window_bounds(&mut self, ctx: &egui::Context, force: bool) {
+        if self.demo.screenshot.is_some() {
+            return;
+        }
+        if !force && self.window_checked_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.window_checked_at = Instant::now();
+        let bounds = ctx.input(|i| {
+            let vp = i.viewport();
+            let inner = vp.inner_rect?;
+            let outer = vp.outer_rect;
+            let maximized = vp.maximized.unwrap_or(false);
+            prefs::WindowBounds {
+                width: inner.width().round(),
+                height: inner.height().round(),
+                x: outer.map(|r| r.left().round()),
+                y: outer.map(|r| r.top().round()),
+                maximized,
+            }
+            .validated()
+        });
+        if let Some(b) = bounds {
+            if self.last_window_saved != Some(b) {
+                self.prefs.window = Some(b);
+                self.prefs.save();
+                self.last_window_saved = Some(b);
+            }
+        }
     }
 
     /// Open a case protected by its own passphrase (cases from Phase 1).
@@ -1005,14 +1274,14 @@ impl App {
         }
     }
 
-    fn install_doc(&mut self, case: Case, protection: Protection, path: PathBuf) {
+    fn install_doc(&mut self, case: Case, protection: Protection, path: PathBuf, is_sample: bool) {
         let chain = case.audit.verify().map_err(|e| e.to_string());
         self.apply_case_net(&case.settings);
         self.engine.net.clear_cache();
         self.engine.net.seed_cache(case.cache_snapshot());
         self.selection.clear();
         self.notes.clear();
-        if self.demo.demo.is_none() {
+        if !is_sample && self.demo.demo.is_none() {
             self.prefs.note_opened(&path);
             self.prefs.save();
         }
@@ -1026,26 +1295,43 @@ impl App {
         self.queue = queue::QueueState::default();
         self.views = views::ViewsState::default();
         self.view = View::Canvas;
-        if !case.analyst.is_empty() {
+        if !is_sample && !case.analyst.is_empty() {
             self.prefs.analyst = case.analyst.clone();
             self.prefs.save();
         }
+        let disk_stamp = if is_sample {
+            None
+        } else {
+            let _ = casefile::acquire_lock(&path, std::process::id());
+            casefile::disk_stamp(&path)
+        };
         let verified_audit_len = if chain.is_ok() { case.audit.len() } else { 0 };
+        let now = Instant::now();
         self.doc = Some(Doc {
             case,
             protection,
             path,
+            is_sample,
             dirty: false,
             dirty_epoch: 0,
             saving: false,
-            saved_at: Some(Instant::now()),
-            changed_at: Instant::now(),
+            saved_at: Some(now),
+            changed_at: now,
             chain,
             verified_audit_len,
+            disk_stamp,
+            external_conflict: false,
+            lock_refreshed_at: now,
+            external_checked_at: now,
         });
     }
 
     pub fn poll_background(&mut self) {
+        for path in crate::open_file::take_pending() {
+            if path.extension().map(|e| e.eq_ignore_ascii_case("bcase")).unwrap_or(false) {
+                self.actions.push(Action::OpenPath(path));
+            }
+        }
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
                 Bg::Opened(res) => match *res {
@@ -1073,6 +1359,7 @@ impl App {
                                         doc.dirty = false;
                                     }
                                     doc.saved_at = Some(Instant::now());
+                                    doc.disk_stamp = casefile::disk_stamp(&doc.path);
                                     if chain.is_ok() {
                                         doc.verified_audit_len = audit_len;
                                     }
@@ -1105,6 +1392,73 @@ impl App {
                     }
                 }
                 Bg::ToolsChecked => self.reload_tools(),
+                Bg::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            self.latest_update = Some(info.clone());
+                            let state = if info.is_newer {
+                                crate::dialogs::UpdateCheckState::Available(info.clone())
+                            } else {
+                                crate::dialogs::UpdateCheckState::UpToDate(info.clone())
+                            };
+                            if let Some(Dialog::UpdateCheck { state: cur }) = &mut self.dialog {
+                                *cur = state;
+                            } else if !manual && info.is_newer {
+                                self.toast(
+                                    format!("Bananalyst v{} is available (open Help > Check for Updates\u{2026}).", info.latest),
+                                    Tone::Info,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(Dialog::UpdateCheck { state: cur }) = &mut self.dialog {
+                                *cur = crate::dialogs::UpdateCheckState::Error(e);
+                            } else if manual {
+                                self.toast(e, Tone::Problem);
+                            }
+                        }
+                    }
+                }
+                Bg::MasterPassphraseChanged(res) => {
+                    self.busy = None;
+                    match res {
+                        Ok((new_mk, kc_ok)) => {
+                            self.master = Some(new_mk.clone());
+                            let mut refreshed_open = false;
+                            if let Some(doc) = &mut self.doc {
+                                if let Protection::Key(ref mut ck) = doc.protection {
+                                    if ck.refresh_master_slots(&new_mk) {
+                                        doc.case.log("master_passphrase_changed", serde_json::json!({"key_id": new_mk.id_hex()}));
+                                        refreshed_open = true;
+                                    }
+                                }
+                            }
+                            if refreshed_open {
+                                self.mark_dirty();
+                                self.save();
+                            }
+                            if matches!(self.dialog, Some(Dialog::ChangeMasterPassphrase { .. })) {
+                                self.dialog = None;
+                            }
+                            if kc_ok {
+                                self.toast("Master passphrase updated.", Tone::Info);
+                            } else {
+                                self.toast(
+                                    format!("Master passphrase updated, but could not update {} automatically.", crate::style::KEYRING_NAME),
+                                    Tone::Problem,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(d) = &mut self.dialog {
+                                d.set_error(e);
+                            } else {
+                                self.toast(e, Tone::Problem);
+                            }
+                        }
+                    }
+                }
                 Bg::ToolsInspected(found) => {
                     for (id, profile) in found {
                         self.prefs.tools_inspected.insert(id.clone());
@@ -1316,9 +1670,15 @@ impl App {
     }
 
     pub fn save(&mut self) {
-        if self.demo.demo.is_some() {
+        if self.demo.demo.is_some() || self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false) {
             if let Some(doc) = &mut self.doc {
                 doc.dirty = false;
+            }
+            return;
+        }
+        if self.doc.as_ref().map(|d| d.external_conflict).unwrap_or(false) {
+            if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
+                self.dialog = Some(Dialog::ExternalChange { path });
             }
             return;
         }
@@ -1334,6 +1694,7 @@ impl App {
             Ok(()) => {
                 doc.dirty = false;
                 doc.saved_at = Some(Instant::now());
+                doc.disk_stamp = casefile::disk_stamp(&doc.path);
                 let chain = doc.case.audit.verify_from(doc.verified_audit_len).map_err(|e| e.to_string());
                 if chain.is_ok() {
                     doc.verified_audit_len = doc.case.audit.len();
@@ -1350,16 +1711,18 @@ impl App {
     /// Save now if there are unsaved changes (blocking until any in-flight save finishes).
     pub fn flush_save(&mut self) {
         self.saver.wait_idle();
-        if self.doc.as_ref().map(|d| d.dirty).unwrap_or(false) {
+        if self.doc.as_ref().map(|d| d.dirty && !d.is_sample && !d.external_conflict).unwrap_or(false) {
             self.save();
         }
     }
 
     /// Autosave shortly after every change, off the UI thread.
     pub fn autosave(&mut self) {
-        if self.demo.demo.is_some() {
+        if self.demo.demo.is_some() || self.doc.as_ref().map(|d| d.is_sample || d.external_conflict).unwrap_or(false) {
             if let Some(doc) = &mut self.doc {
-                doc.dirty = false;
+                if doc.is_sample {
+                    doc.dirty = false;
+                }
             }
             return;
         }
@@ -1414,22 +1777,94 @@ impl App {
                 }
             }
             Action::OpenPath(p) => self.open_path(p),
+            Action::ForceOpenPath(p) => self.open_path_inner(p, true),
+            Action::OpenSample(kind) => self.open_sample(kind),
             Action::Save => {
-                self.save();
-                if self.doc.is_some() {
-                    self.toast("Saved", Tone::Info);
+                if self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false) {
+                    self.save_copy();
+                } else {
+                    self.save();
+                    if self.doc.as_ref().map(|d| !d.external_conflict).unwrap_or(false) {
+                        self.toast("Saved", Tone::Info);
+                    }
                 }
             }
+            Action::SaveCopy => self.save_copy(),
+            Action::RevealCase => self.reveal_case(),
             Action::CloseCase => {
                 self.flush_save();
+                self.release_current_lock();
+                let was_sample = self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false);
                 self.doc = None;
                 self.selection.clear();
                 self.assistant.reset_all();
-                self.prefs.last_case = None;
-                self.prefs.save();
+                if !was_sample {
+                    self.prefs.last_case = None;
+                    self.prefs.save();
+                }
             }
             Action::RenameCase(name) => self.rename_case(&name),
             Action::Protect => self.protect(),
+            Action::ChangeMasterPassphrase => {
+                if prefs::load_master_block().is_some() {
+                    self.dialog = Some(Dialog::change_master_passphrase());
+                } else {
+                    self.toast("No master passphrase is set yet. Protect a case first.", Tone::Info);
+                }
+            }
+            Action::ReloadCaseFromDisk => {
+                if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
+                    if let Some(doc) = &mut self.doc {
+                        doc.dirty = false;
+                        doc.external_conflict = false;
+                    }
+                    self.open_path_inner(path, true);
+                }
+            }
+            Action::OverwriteCaseOnDisk => {
+                let bak_msg = if let Some(path) = self.doc.as_ref().filter(|d| !d.is_sample && d.path.exists()).map(|d| d.path.clone()) {
+                    casefile::create_backup(&path)
+                        .ok()
+                        .and_then(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()))
+                } else {
+                    None
+                };
+                if let Some(doc) = &mut self.doc {
+                    doc.external_conflict = false;
+                }
+                self.save();
+                match bak_msg {
+                    Some(name) => self.toast(format!("Saved your version (external copy backed up to {name})."), Tone::Info),
+                    None => self.toast("Saved your version to disk.", Tone::Info),
+                }
+            }
+            Action::CheckUpdates { manual } => self.start_update_check(manual, ctx),
+            Action::QuickStart => self.dialog = Some(Dialog::QuickStart),
+            Action::ReportIssue => self.dialog = Some(Dialog::ReportIssue),
+            Action::CopySystemInfo => {
+                let info = prefs::system_info_summary(env!("CARGO_PKG_VERSION"), self.prefs.appearance(), self.prefs.text_size());
+                ctx.copy_text(info);
+                self.toast("Copied non-sensitive system info to clipboard", Tone::Info);
+            }
+            Action::OpenUrl(url) => {
+                if url.starts_with("https://") {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            Action::OpenAssistantWithPrompt(prompt) => {
+                if self.doc.is_none() {
+                    return;
+                }
+                self.prefs.hide_inspector = false;
+                self.inspector_tab = InspectorTab::Assistant;
+                self.assistant.mode = assistant::AssistantMode::Chat;
+                if self.case().map(|c| c.settings.ai_enabled).unwrap_or(false) {
+                    self.actions.push(Action::AiChatSend(prompt));
+                } else {
+                    self.assistant.chat_input = prompt;
+                    self.toast("AI Assistant is off for this case. Enable local AI in the Assistant panel to send your question.", Tone::Info);
+                }
+            }
             Action::PasteText if self.doc.is_some() => self.dialog = Some(Dialog::paste()),
             Action::Capture if self.doc.is_some() => self.dialog = Some(Dialog::capture(self)),
             Action::AddEntity if self.doc.is_some() => {
@@ -2465,6 +2900,14 @@ impl App {
     }
 
     fn apply_merged_case(&mut self, other: Case, path: &std::path::Path) {
+        let bak_name = if let Some(cur_path) = self.doc.as_ref().filter(|d| !d.is_sample && d.path.exists()).map(|d| d.path.clone()) {
+            self.flush_save();
+            casefile::create_backup(&cur_path)
+                .ok()
+                .and_then(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()))
+        } else {
+            None
+        };
         let file_name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "case.bcase".into());
         let mut summary_out = None;
         self.step("Merge case", |c| {
@@ -2474,9 +2917,10 @@ impl App {
         });
         if let Some(s) = summary_out {
             self.canvas.reload_positions = true;
+            let bak_suffix = bak_name.map(|b| format!(" (backup saved to {b})")).unwrap_or_default();
             self.toast(
                 format!(
-                    "Merged \u{201c}{}\u{201d}: +{} entities ({} merged), +{} links, +{} evidence, +{} claims",
+                    "Merged \u{201c}{}\u{201d}: +{} entities ({} merged), +{} links, +{} evidence, +{} claims{bak_suffix}",
                     s.source_case_name,
                     s.entities_added,
                     s.entities_deduplicated,

@@ -88,6 +88,53 @@ pub struct Prefs {
     /// Settings; secrets are only read lazily when a lookup or tool runs.
     #[serde(default)]
     pub saved_keys: std::collections::BTreeSet<String>,
+    /// Opt-in startup check against GitHub Releases (off by default for zero
+    /// background network traffic; always skipped when Quiet mode is active).
+    #[serde(default)]
+    pub check_updates_on_startup: bool,
+    /// Remembered window size, position, and maximized state across launches.
+    #[serde(default)]
+    pub window: Option<WindowBounds>,
+}
+
+/// Last window size, position, and maximized state, saved across launches.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct WindowBounds {
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowBounds {
+    /// Sanitize stored window bounds so an unplugged monitor or invalid value
+    /// never opens Bananalyst off-screen or too small to use.
+    pub fn validated(self) -> Option<WindowBounds> {
+        if !self.width.is_finite() || !self.height.is_finite() {
+            return None;
+        }
+        let width = self.width.clamp(1060.0, 7680.0);
+        let height = self.height.clamp(660.0, 4320.0);
+        let (x, y) = match (self.x, self.y) {
+            (Some(px), Some(py))
+                if px.is_finite() && py.is_finite() && (-3840.0..=7680.0).contains(&px) && (-2160.0..=4320.0).contains(&py) =>
+            {
+                (Some(px), Some(py))
+            }
+            _ => (None, None),
+        };
+        Some(WindowBounds {
+            width,
+            height,
+            x,
+            y,
+            maximized: self.maximized,
+        })
+    }
 }
 
 /// Light, dark, or whatever the system uses.
@@ -157,6 +204,58 @@ impl Prefs {
             1.0
         }
     }
+
+    pub fn valid_window(&self) -> Option<WindowBounds> {
+        self.window.and_then(WindowBounds::validated)
+    }
+}
+
+/// Reveal a case file in the operating system's native file manager without
+/// invoking a shell.
+pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("File not found on disk: {}", path.display()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Could not open Finder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path.as_os_str());
+        std::process::Command::new("explorer")
+            .arg(arg)
+            .spawn()
+            .map_err(|e| format!("Could not open File Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Could not open file manager: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Build a sanitized, non-sensitive diagnostics block for bug reports
+/// (contains zero case data, usernames, API keys, or local file paths).
+pub fn system_info_summary(version: &str, appearance: Appearance, ui_zoom: f32) -> String {
+    format!(
+        "Bananalyst: v{version}\nOS: {} ({})\nAppearance: {}\nText scale: {:.0}%\n(No case data, usernames, keys, or file paths included.)",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        appearance.label(),
+        ui_zoom * 100.0
+    )
 }
 
 /// Per-user application folder.
@@ -442,5 +541,28 @@ mod tests {
         assert_eq!(p.text_size(), 1.0);
         p.ui_zoom = 1.3;
         assert_eq!(p.text_size(), 1.3);
+    }
+
+    #[test]
+    fn update_check_defaults_off_and_window_bounds_validate() {
+        let p = Prefs::default();
+        assert!(!p.check_updates_on_startup);
+        assert!(p.valid_window().is_none());
+
+        let valid = WindowBounds { width: 1600.0, height: 950.0, x: Some(100.0), y: Some(80.0), maximized: false }
+            .validated()
+            .unwrap();
+        assert_eq!(valid.width, 1600.0);
+        assert_eq!(valid.x, Some(100.0));
+
+        let offscreen = WindowBounds { width: 800.0, height: 500.0, x: Some(50_000.0), y: Some(50.0), maximized: false }
+            .validated()
+            .unwrap();
+        assert_eq!(offscreen.width, 1060.0);
+        assert_eq!(offscreen.height, 660.0);
+        assert_eq!(offscreen.x, None);
+        assert_eq!(offscreen.y, None);
+
+        assert!(WindowBounds { width: f32::NAN, height: 900.0, x: None, y: None, maximized: false }.validated().is_none());
     }
 }

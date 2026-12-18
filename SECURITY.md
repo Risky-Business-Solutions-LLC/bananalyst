@@ -10,8 +10,8 @@ courtroom review. Security and operational security (OPSEC) bugs are treated as 
 
 | Version | Supported |
 | --- | --- |
-| `1.0.x` (`master` / latest release) | Yes |
-| `< 1.0.0` | No — please upgrade to `1.0.0` or newer |
+| `1.2.x` (`main` / latest release) | Yes |
+| `< 1.2.0` | No — please upgrade to `1.2.0` or newer |
 
 ---
 
@@ -22,7 +22,7 @@ as Quiet-mode bypasses, proxy/DNS leaks, SSRF, credential exposure, signature/au
 or malicious API/evidence parsing flaws).
 
 1. **Preferred:** Use **GitHub Private Vulnerability Reporting**
-   (<https://github.com/risky-business-solutions/bananalyst/security/advisories/new>) so we can
+   (<https://github.com/Risky-Business-Solutions-LLC/bananalyst/security/advisories/new>) so we can
    triage, reproduce and ship a verified fix before public disclosure.
 2. **Never attach real investigation data** (`.bcase` files, private watch-lists, API keys or target
    PII) to bug reports or security advisories. Use the built-in fictional demo cases (`--demo
@@ -37,9 +37,11 @@ regression test are released.
 ## Security & OPSEC Architecture
 
 ### 1. Local-First, Zero Telemetry
-* Bananalyst makes **zero background network connections** on launch, idle, case open or save.
+* Bananalyst makes **zero background network connections** on launch, idle, case open or save by default.
 * Network traffic occurs **only** when the analyst explicitly runs a lookup, invokes a tool,
-  captures a URL, requests an RFC 3161 timestamp, or triggers an AI query.
+  captures a URL, requests an RFC 3161 timestamp, triggers an AI query, or checks for updates
+  (*Help → Check for Updates…*, or the optional startup check which is off by default and always
+  skipped when Quiet mode is active).
 
 ### 2. Quiet Mode (`contacts_target` Enforcement)
 * Every built-in lookup (`LookupSpec::contacts_target`) and external plugin/CLI manifest declares

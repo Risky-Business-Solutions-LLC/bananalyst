@@ -9,6 +9,7 @@ mod dialogs;
 mod findings;
 mod inspector;
 mod layout;
+mod open_file;
 mod palette;
 mod plugins;
 mod prefs;
@@ -28,15 +29,25 @@ fn icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    open_file::install();
     let demo = app::DemoOpts::from_args();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Bananalyst")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1060.0, 660.0])
-            .with_icon(std::sync::Arc::new(icon())),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Bananalyst")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1060.0, 660.0])
+        .with_icon(std::sync::Arc::new(icon()));
+    if demo.screenshot.is_none() {
+        if let Some(w) = prefs::Prefs::load().valid_window() {
+            viewport = viewport.with_inner_size([w.width, w.height]);
+            if let (Some(x), Some(y)) = (w.x, w.y) {
+                viewport = viewport.with_position([x, y]);
+            }
+            if w.maximized {
+                viewport = viewport.with_maximized(true);
+            }
+        }
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("Bananalyst", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo)))))
 }
 

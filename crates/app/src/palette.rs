@@ -39,8 +39,13 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
     };
     cmd("New case", "\u{2318}N", Action::NewCase);
     cmd("Open case", "\u{2318}O", Action::OpenCase);
+    cmd("Explore sample case: Harbor Lane (corporate & crypto)", "", Action::OpenSample("sample"));
+    cmd("Explore sample case: Meridian Freight (finance & vessels)", "", Action::OpenSample("finance"));
+    cmd("Explore sample case: Northwind Relay (infrastructure)", "", Action::OpenSample("infra"));
     if app.doc.is_some() {
         cmd("Save", "\u{2318}S", Action::Save);
+        cmd("Save a Copy\u{2026}", "", Action::SaveCopy);
+        cmd("Reveal case file in folder", "", Action::RevealCase);
         cmd("Undo", "\u{2318}Z", Action::Undo);
         cmd("Redo", "Shift-\u{2318}Z", Action::Redo);
         cmd("Paste text and extract", "Shift-\u{2318}V", Action::PasteText);
@@ -93,6 +98,10 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
     cmd("Switch light / dark theme", "Shift-\u{2318}L", Action::ToggleTheme);
     cmd("Settings", "\u{2318},", Action::Settings);
     cmd("Plugins and tools", "Shift-\u{2318}P", Action::Plugins);
+    cmd("Quick Start Guide", "", Action::QuickStart);
+    cmd("Check for Updates\u{2026}", "", Action::CheckUpdates { manual: true });
+    cmd("Report an Issue\u{2026}", "", Action::ReportIssue);
+    cmd("Copy System Info", "", Action::CopySystemInfo);
     cmd("Keyboard shortcuts", "\u{2318}/", Action::Shortcuts);
 
     // Lookups on the current selection.
@@ -152,11 +161,12 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
             }
         }
     }
-    if !ql.is_empty() && matched.is_empty() {
+    if !ql.is_empty() && matched.is_empty() && app.doc.is_some() {
+        let ai_on = app.case().map(|c| c.settings.ai_enabled).unwrap_or(false);
         matched.push(Entry {
             label: format!("Ask the assistant: \u{201c}{}\u{201d}", shorten(q.trim(), 50)),
-            hint: "later phase".into(),
-            action: Action::Toast("The AI assistant arrives in a later phase; it is off by default.".into(), crate::app::Tone::Info),
+            hint: if ai_on { "assistant".into() } else { "assistant (off)".into() },
+            action: Action::OpenAssistantWithPrompt(q.trim().to_string()),
         });
     }
     matched

@@ -83,6 +83,47 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <true/>
   <key>NSHumanReadableCopyright</key>
   <string>Built by Risky Business Solutions LLC. GNU AGPL-3.0-or-later.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Bananalyst Case</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>AppIcon</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>org.bananalyst.case</string>
+      </array>
+    </dict>
+  </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>org.bananalyst.case</string>
+      <key>UTTypeDescription</key>
+      <string>Bananalyst Case File</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>bcase</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>application/x-bananalyst-case</string>
+        </array>
+      </dict>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

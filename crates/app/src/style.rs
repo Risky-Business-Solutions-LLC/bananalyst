@@ -73,10 +73,13 @@ pub const SIDEBAR_SHORTCUT: &str = "\u{ECA6}\u{E1C4}S";
 #[cfg(not(target_os = "macos"))]
 pub const SIDEBAR_SHORTCUT: &str = "Ctrl+Shift+S";
 
-/// Turn a key label written the macOS way ("Shift-⌘Z", "⌘N") into this
-/// platform's form (⇧⌘Z on macOS, Ctrl+Shift+Z elsewhere).
+/// Turn a key label written the macOS way ("Shift-⌘Z", "Opt-⌘I", "⌘N") into
+/// this platform's form (⇧⌘Z / ⌥⌘I on macOS, Ctrl+Shift+Z / Ctrl+Alt+I elsewhere).
 pub fn keys(label: &str) -> String {
-    label.replace("Shift-\u{2318}", SHIFT_CMD).replace("\u{2318}", CMD)
+    label
+        .replace("Shift-\u{2318}", SHIFT_CMD)
+        .replace("Opt-\u{2318}", OPT_CMD)
+        .replace("\u{2318}", CMD)
 }
 
 /// A button for an action that cannot be undone: the first click asks,

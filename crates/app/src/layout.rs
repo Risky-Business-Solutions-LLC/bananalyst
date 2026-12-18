@@ -13,6 +13,14 @@ use crate::app::{Action, App, Tone, View};
 use crate::style::{self, c, kind_icon};
 use crate::{canvas, findings, inspector, palette, queue, table, views};
 
+/// Built-in fictional demo cases offered on the Welcome screen and Help menu.
+const SAMPLE_CASES: &[(&str, &str, &str)] = &[
+    ("sample", "Harbor Lane Holdings (corporate & crypto)", "Fictional fraud investigation with Claim cards, watch-list hits, and Admiralty grading"),
+    ("finance", "Meridian Freight Ltd (finance & maritime)", "Company numbers, VAT, IBAN, SWIFT, masked Visa card, USDT Tron flows, and IMO vessels"),
+    ("infra", "Northwind Relay (infrastructure & hierarchy)", "Domains, IPs, certificates, and a directed hierarchical layout with routed links"),
+    ("large", "Large Board (600 items)", "Large synthetic graph for testing layouts, clustering, and minimap navigation"),
+];
+
 impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let has_case = self.doc.is_some();
@@ -57,9 +65,27 @@ impl App {
                 if item(ui, has_case, "Rename\u{2026}", "") {
                     self.renaming = self.case().map(|c| c.name.clone());
                 }
+                if item(ui, has_case, "Save a Copy\u{2026}", "") {
+                    acts.push(Action::SaveCopy);
+                }
+                let can_reveal = self.doc.as_ref().map(|d| !d.is_sample).unwrap_or(false);
+                let reveal_label = if cfg!(target_os = "macos") {
+                    "Reveal in Finder"
+                } else if cfg!(target_os = "windows") {
+                    "Show in Explorer"
+                } else {
+                    "Show in Folder"
+                };
+                if item(ui, can_reveal, reveal_label, "") {
+                    acts.push(Action::RevealCase);
+                }
                 let protected = self.doc.as_ref().map(|d| d.encrypted()).unwrap_or(false);
                 if item(ui, has_case && !protected, "Protect\u{2026}", "") {
                     acts.push(Action::Protect);
+                }
+                let has_master = crate::prefs::load_master_block().is_some();
+                if has_master && item(ui, true, "Change Master Passphrase\u{2026}", "") {
+                    acts.push(Action::ChangeMasterPassphrase);
                 }
                 ui.separator();
                 if item(ui, has_case, "Export\u{2026}", &style::cmd("E")) {
@@ -220,8 +246,36 @@ impl App {
                 }
             });
             ui.menu_button("Help", |ui| {
+                ui.menu_button("Explore a Sample Case", |ui| {
+                    for &(id, title, desc) in SAMPLE_CASES {
+                        if ui.button(title).on_hover_text(desc).clicked() {
+                            acts.push(Action::OpenSample(id));
+                            ui.close();
+                        }
+                    }
+                });
+                if item(ui, true, "Quick Start Guide", "") {
+                    acts.push(Action::QuickStart);
+                }
                 if item(ui, true, "Keyboard Shortcuts", &style::cmd("/")) {
                     acts.push(Action::Shortcuts);
+                }
+                ui.separator();
+                let update_label = match &self.latest_update {
+                    Some(info) if info.is_newer => format!("Check for Updates (v{} available)\u{2026}", info.latest),
+                    _ => "Check for Updates\u{2026}".to_string(),
+                };
+                if item(ui, true, &update_label, "") {
+                    acts.push(Action::CheckUpdates { manual: true });
+                }
+                if item(ui, true, "What\u{2019}s New (Release Notes)", "") {
+                    acts.push(Action::OpenUrl(bananalyst_core::update::RELEASES_URL.to_string()));
+                }
+                if item(ui, true, "Report an Issue\u{2026}", "") {
+                    acts.push(Action::ReportIssue);
+                }
+                if item(ui, true, "Copy System Info", "") {
+                    acts.push(Action::CopySystemInfo);
                 }
                 ui.separator();
                 if item(ui, true, "About Bananalyst", "") {
@@ -372,6 +426,7 @@ impl App {
         let p = self.pal;
         let Some(doc) = &self.doc else { return };
         let encrypted = doc.encrypted();
+        let is_sample = doc.is_sample;
         let file = doc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let case_name = doc.case.name.clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -396,11 +451,24 @@ impl App {
                     }
                 }
             }
-            let lock = if encrypted { format!("{} Protected", icon::LOCK) } else { format!("{} Local file", icon::LOCK_OPEN) };
+            let lock = if is_sample {
+                format!("{} Sample case", icon::SPARKLE)
+            } else if encrypted {
+                format!("{} Protected", icon::LOCK)
+            } else {
+                format!("{} Local file", icon::LOCK_OPEN)
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{lock} \u{2022} {file}")).small().color(c(p.text_muted)));
-                if !encrypted && ui.link(RichText::new("Protect\u{2026}").small()).on_hover_text("Encrypt this case with your master passphrase").clicked() {
-                    self.actions.push(Action::Protect);
+                if is_sample {
+                    ui.label(RichText::new(format!("{lock} \u{2022} unsaved")).small().color(c(p.text_muted)));
+                    if ui.link(RichText::new("Save a Copy\u{2026}").small()).on_hover_text("Save this sample case as a local .bcase file to keep edits").clicked() {
+                        self.actions.push(Action::SaveCopy);
+                    }
+                } else {
+                    ui.label(RichText::new(format!("{lock} \u{2022} {file}")).small().color(c(p.text_muted)));
+                    if !encrypted && ui.link(RichText::new("Protect\u{2026}").small()).on_hover_text("Encrypt this case with your master passphrase").clicked() {
+                        self.actions.push(Action::Protect);
+                    }
                 }
             });
 
@@ -517,8 +585,20 @@ impl App {
             let dot = |ui: &mut egui::Ui| {
                 ui.label(RichText::new("\u{00b7}").color(c(p.border_strong)));
             };
-            let saved = if doc.dirty { "Saving\u{2026}" } else { "Saved" };
-            ui.label(muted(saved.into())).on_hover_text(doc.path.display().to_string());
+            if doc.external_conflict {
+                if ui
+                    .add(style::tool_button(RichText::new(format!("{} Changed on disk", icon::WARNING)).color(c(p.risk))))
+                    .on_hover_text("This case file was modified outside Bananalyst. Click to reload, save a copy, or overwrite.")
+                    .clicked()
+                {
+                    self.dialog = Some(crate::dialogs::Dialog::ExternalChange { path: doc.path.clone() });
+                }
+            } else if doc.is_sample {
+                ui.label(muted("Sample case".into())).on_hover_text("Built-in fictional case. Use Case > Save a Copy to keep edits.");
+            } else {
+                let saved = if doc.dirty { "Saving\u{2026}" } else { "Saved" };
+                ui.label(muted(saved.into())).on_hover_text(doc.path.display().to_string());
+            }
             dot(ui);
             // Quiet mode is a safety switch: always visible here.
             if case.settings.quiet_mode {
@@ -678,6 +758,27 @@ impl App {
             {
                 self.actions.push(Action::OpenCase);
             }
+            ui.add_space(2.0);
+            let sample_btn_id = ui.make_persistent_id("welcome_sample_menu");
+            let sample_resp = ui
+                .add_sized(
+                    [w, 34.0],
+                    style::tool_button(RichText::new(format!("{}  Explore a sample case  {}", icon::SPARKLE, icon::CARET_DOWN)).size(style::text::CONTROL).color(c(p.text_muted)))
+                        .corner_radius(egui::CornerRadius::same(style::tokens::R_CARD)),
+                )
+                .on_hover_text("Open a built-in fictional investigation to try Bananalyst without touching real data");
+            if sample_resp.clicked() {
+                egui::Popup::toggle_id(ui.ctx(), sample_btn_id);
+            }
+            egui::Popup::menu(&sample_resp).id(sample_btn_id).show(|ui| {
+                ui.set_min_width(w);
+                for &(id, title, desc) in SAMPLE_CASES {
+                    if ui.button(title).on_hover_text(desc).clicked() {
+                        self.actions.push(Action::OpenSample(id));
+                        ui.close();
+                    }
+                }
+            });
             let recent = self.prefs.recent_opened(6);
             if !recent.is_empty() {
                 ui.add_space(style::tokens::SP6);
@@ -751,8 +852,16 @@ impl eframe::App for App {
         }
         self.canvas.reduce_motion = self.prefs.reduce_motion;
         self.poll_background();
+        self.maintain_doc_safeguards();
         self.refresh_watch();
         self.shortcuts(&ctx);
+        if self.pending_startup_update_check && self.frames >= 4 && self.busy.is_none() && self.dialog.is_none() {
+            self.pending_startup_update_check = false;
+            if !self.quiet() {
+                self.start_update_check(false, &ctx);
+            }
+        }
+        self.record_window_bounds(&ctx, false);
         let p = self.pal;
 
         // ⌘+ / ⌘− zoom the canvas; the interface text size has its own keys
@@ -890,7 +999,9 @@ impl eframe::App for App {
         findings::end_frame(&ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.record_window_bounds(&ctx, true);
             self.flush_save();
+            self.release_current_lock();
         }
         if self.engine.running() > 0 || self.busy.is_some() || self.canvas.animating || !self.canvas.recent.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(33));
