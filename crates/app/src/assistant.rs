@@ -95,11 +95,19 @@ impl AssistantState {
         self.saved_stress_test = false;
     }
 
-    pub fn reset_all(&mut self) {
+    /// Forget everything about the case that was open: the chat, the results
+    /// and what was picked. A request that is still running is stopped, and
+    /// its answer ignored. Returns whether there was one.
+    pub fn leave_case(&mut self) -> bool {
+        let running = self.running.is_some();
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.cancel_active();
         self.reset_results();
         self.chat_turns.clear();
         self.chat_input.clear();
-        self.clear_live();
+        self.selected_evidence = None;
+        self.selected_hypothesis = None;
+        running
     }
 
     pub fn clear_live(&mut self) {

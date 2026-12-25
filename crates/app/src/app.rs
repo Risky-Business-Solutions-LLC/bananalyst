@@ -1319,13 +1319,24 @@ impl App {
         }
     }
 
+    /// Nothing of the case that was open may show up in, or be sent with, the
+    /// next one.
+    fn put_case_away(&mut self) {
+        self.doc = None;
+        self.selection.clear();
+        self.notes.clear();
+        self.renaming = None;
+        if self.assistant.leave_case() {
+            self.toast("The assistant's answer was stopped because its case was closed.", Tone::Info);
+        }
+    }
+
     fn install_doc(&mut self, case: Case, protection: Protection, path: PathBuf, is_sample: bool) {
+        self.put_case_away();
         let chain = case.audit.verify().map_err(|e| e.to_string());
         self.apply_case_net(&case.settings);
         self.engine.net.clear_cache();
         self.engine.net.seed_cache(case.cache_snapshot());
-        self.selection.clear();
-        self.notes.clear();
         if !is_sample && self.demo.demo.is_none() {
             self.prefs.note_opened(&path);
             self.prefs.save();
@@ -1841,9 +1852,7 @@ impl App {
                 self.flush_save();
                 self.release_current_lock();
                 let was_sample = self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false);
-                self.doc = None;
-                self.selection.clear();
-                self.assistant.reset_all();
+                self.put_case_away();
                 if !was_sample {
                     self.prefs.last_case = None;
                     self.prefs.save();

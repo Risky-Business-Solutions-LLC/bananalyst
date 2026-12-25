@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use bananalyst_core::ai::{self, AiConfig, AiError, AiTransport};
 use bananalyst_core::canvas::NewItem;
 use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::casefile::{self, KdfParams, MasterKey};
@@ -10,7 +11,7 @@ use bananalyst_core::model::*;
 use eframe::egui;
 use egui_kittest::Harness;
 
-use crate::app::{App, DemoOpts, Tone};
+use crate::app::{App, Bg, DemoOpts, Tone};
 
 const TOR: &str = "socks5h://127.0.0.1:9050";
 
@@ -143,6 +144,64 @@ fn a_case_that_could_not_be_saved_is_not_shown_as_protected() {
     app.protect();
     assert!(last_toast(app).0.starts_with("Protected"));
     assert!(casefile::is_encrypted(&std::fs::read(&path).unwrap()));
+}
+
+/// The answer of an assistant that always says "Noted.", to a question about
+/// the open case.
+fn answer(app: &App, question: &str) -> ai::AiOutcome {
+    struct Noted;
+    impl AiTransport for Noted {
+        fn complete(&self, _: &AiConfig, _: &str, _: &str, _: Option<&str>) -> Result<String, AiError> {
+            Ok("Noted.".into())
+        }
+    }
+    let case = &app.doc.as_ref().unwrap().case;
+    let job = ai::build_chat_job(case, AiConfig::default(), true, question, &app.assistant.chat_history(), &[], ai::ChatSearchMode::Off, false).unwrap();
+    ai::execute_job(&job, &Noted, None).unwrap()
+}
+
+#[test]
+fn a_newly_opened_case_starts_with_an_empty_chat() {
+    let dir = Folder::new("chat");
+    let (a, b) = (dir.case("A", "Jane"), dir.case("B", "John"));
+    let mut h = window_with(&a);
+    let app = h.state_mut();
+    let ways: [(&str, &dyn Fn(&mut App)); 4] = [
+        ("another case", &|app| app.open_path(b.clone())),
+        ("a sample case", &|app| app.open_sample("finance")),
+        ("a new case", &|app| app.new_case()),
+        ("the same case from disk", &|app| app.open_path(a.clone())),
+    ];
+    for (what, open) in ways {
+        app.open_path(a.clone());
+        app.doc.as_mut().unwrap().case.set_ai_settings(true, false);
+        // One question answered, one still being answered, one being typed.
+        let first = answer(app, "Our source is INFORMANT-A");
+        app.assistant.request_seq += 1;
+        app.bg_tx.send(Bg::AiFinished { seq: app.assistant.request_seq, result: Ok(first) }).unwrap();
+        app.poll_background();
+        assert_eq!(app.assistant.chat_turns.len(), 1);
+        let late = answer(app, "What does INFORMANT-A know?");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.assistant.request_seq += 1;
+        app.assistant.running = Some("Chat".into());
+        app.assistant.active_cancel = Some(stop.clone());
+        app.assistant.chat_input = "And about INFORMANT-A".into();
+        let seq = app.assistant.request_seq;
+
+        open(app);
+        assert!(app.assistant.chat_history().is_empty() && app.assistant.chat_input.is_empty(), "{what}: the chat moved along");
+        assert!(stop.load(std::sync::atomic::Ordering::Relaxed) && app.assistant.running.is_none(), "{what}: the request went on");
+        app.bg_tx.send(Bg::AiFinished { seq, result: Ok(late) }).unwrap();
+        app.poll_background();
+        assert!(app.assistant.chat_history().is_empty(), "{what}: the late answer was shown");
+        let doc = app.doc.as_ref().unwrap();
+        let mentions = |e: &Evidence| doc.case.blobs.get(&e.sha256).is_some_and(|b| String::from_utf8_lossy(b).contains("INFORMANT-A"));
+        assert!(what.contains("same") || !doc.case.evidence.iter().any(mentions), "{what}: the late answer was stored");
+        if what == "a new case" {
+            std::fs::remove_file(&doc.path).unwrap();
+        }
+    }
 }
 
 #[test]
