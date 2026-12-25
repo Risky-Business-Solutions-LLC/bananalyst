@@ -183,6 +183,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.families.entry(FontFamily::Proportional).or_default().insert(0, F_REGULAR.into());
     fonts.families.entry(FontFamily::Monospace).or_default().insert(0, F_MONO.into());
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    // Arrows and other signs in the texts of a case, which the fonts above lack.
+    fonts.families.entry(FontFamily::Proportional).or_default().push("Hack".into());
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     for (family, face) in [("medium", F_MEDIUM), ("semibold", F_SEMIBOLD), ("bold", F_BOLD), ("italic", F_ITALIC)] {
         let mut list = vec![face.to_string()];
@@ -604,28 +606,33 @@ mod tests {
                 }
             }
         }
+        let missing: Vec<String> = without_glyph(chars.keys().copied().collect()).iter().map(|ch| format!("U+{:04X} '{ch}' at {}", *ch as u32, chars[ch])).collect();
+        assert!(missing.is_empty(), "characters the fonts cannot draw (they show as boxes):\n{}", missing.join("\n"));
+    }
+
+    /// Texts from elsewhere have them, and so does a link in the case search.
+    #[test]
+    fn arrows_and_other_signs_in_a_case_have_a_glyph() {
+        assert_eq!(without_glyph("→←↑↓⇒≈≠≤≥×÷±√∞•▸■€£¥§°©®™".chars().collect()), Vec::<char>::new());
+    }
+
+    /// Those of the characters that the fonts cannot draw.
+    fn without_glyph(chars: Vec<char>) -> Vec<char> {
         // Fonts installed on the first frame are in use from the second.
         let mut frame = 0;
         let mut h = egui_kittest::Harness::new_ui_state(
-            move |ui, missing: &mut Vec<String>| {
+            move |ui, missing: &mut Vec<char>| {
                 frame += 1;
                 if frame == 1 {
                     install_fonts(ui.ctx());
                     ui.ctx().request_repaint();
                     return;
                 }
-                *missing = ui.ctx().fonts_mut(|f| {
-                    chars
-                        .iter()
-                        .filter(|(ch, _)| !f.has_glyph(&FontId::proportional(text::BODY), **ch))
-                        .map(|(ch, at)| format!("U+{:04X} '{ch}' at {at}", *ch as u32))
-                        .collect()
-                });
+                *missing = ui.ctx().fonts_mut(|f| chars.iter().copied().filter(|ch| !f.has_glyph(&FontId::proportional(text::BODY), *ch)).collect());
             },
             Vec::new(),
         );
         h.run();
-        let missing = h.state().clone();
-        assert!(missing.is_empty(), "characters the fonts cannot draw (they show as boxes):\n{}", missing.join("\n"));
+        h.state().clone()
     }
 }
