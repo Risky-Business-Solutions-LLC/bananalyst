@@ -717,11 +717,10 @@ pub const AMOUNT_PART: &str = "amount.part";
 /// know no day: "2018".
 pub const PERIOD: &str = "period";
 
-/// The number in such a part, and the other party.
+/// The number in such a part, and the rest of it: the asset and the other party.
 fn amount_part(p: &Property) -> Option<(&str, &str)> {
-    let (number, rest) = p.value.split_once(' ').filter(|_| p.key == AMOUNT_PART)?;
-    compare_decimals(number, "0")?;
-    Some((number, rest.rsplit(' ').next()?))
+    let part = p.value.split_once(' ').filter(|_| p.key == AMOUNT_PART);
+    part.filter(|(number, _)| compare_decimals(number, "0").is_some())
 }
 
 impl Relationship {
@@ -774,7 +773,7 @@ impl Relationship {
         }
         for new in properties {
             let known = self.properties.iter_mut().find(|p| match (amount_part(p), amount_part(&new)) {
-                (Some((_, party)), Some((_, other))) => party == other,
+                (Some((_, what)), Some((_, other))) => what == other,
                 _ => p.key == new.key && p.value == new.value,
             });
             match known {

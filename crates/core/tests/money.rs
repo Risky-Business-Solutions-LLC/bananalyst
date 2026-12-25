@@ -195,12 +195,16 @@ fn a_token_that_only_calls_itself_usdt_shows_its_contract() {
 
 #[test]
 fn a_transfer_of_nothing_is_not_a_payment() {
-    let rows = [token(1, ANNA, CLARA, 0, (USDT, "USDT"))];
+    let rows = [(USDT, "USDT"), (USDC, "USDC")].map(|t| token(1, ANNA, CLARA, 0, t));
     let mut case = Case::new("Money", "S.A.");
     look_up(&mut case, "eth-address", EntityKind::EthereumAddress, ANNA, &address(ANNA, &[sent(2, DARIA, ANNA, "0")], &rows)).unwrap();
     assert_eq!(links(&case), [
         "Anna > tx1: zero_value_transfer", "Daria > tx2: zero_value_transfer", "tx1 > Clara: zero_value_transfer", "tx2 > Anna: zero_value_transfer",
     ]);
+    let anna = case.find_entity(EntityKind::EthereumAddress, ANNA).unwrap().id;
+    let link = case.relationships.iter().find(|r| r.from == anna).unwrap();
+    let parts: Vec<&str> = link.properties.iter().map(|p| p.value.as_str()).collect();
+    assert_eq!(parts, [format!("0 USDT to {CLARA}"), format!("0 USDC to {CLARA}")], "the link names both tokens");
 }
 
 #[test]
