@@ -126,7 +126,7 @@ fn no_brreg_parses_real_equinor_enhet_and_roller_fixtures() {
     assert_eq!(parse_no_orgnr("Equinor"), None);
 
     let input = RunInput::new(None, EntityKind::CompanyNumber, "923609016");
-    let ds = brreg_enhet_parse(&fixture_json("no_brreg_enhet.json"), &input);
+    let ds = brreg_enhet_parse(&fixture_json("no_brreg_enhet.json"), &input, &[]);
     assert!(has_entity(&ds, EntityKind::Organisation, "EQUINOR ASA"));
     assert!(has_entity(&ds, EntityKind::Location, "STAVANGER"));
     assert!(has_entity(&ds, EntityKind::Domain, "equinor.com"));
@@ -148,7 +148,7 @@ fn no_brreg_parses_real_equinor_enhet_and_roller_fixtures() {
     let out = NorwayBrreg::new().run_one(&input, &net).unwrap();
     assert_eq!(out.evidence.len(), 2);
     assert!(has_entity(&out.results, EntityKind::Person, "Anders Opedal"));
-    assert!(brreg_enhet_parse(&json!({}), &input).is_empty());
+    assert!(brreg_enhet_parse(&json!({}), &input, &[]).is_empty());
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn uk_companies_house_parses_company_officers_psc_and_enforces_key() {
         ]
     });
 
-    let c = uk_ch_company_parse(&company_v, &input);
+    let c = uk_ch_company_parse(&company_v, &input, &[]);
     assert!(has_entity(&c, EntityKind::Organisation, "TESCO PLC"));
     assert!(has_entity(&c, EntityKind::Location, "Welwyn Garden City"));
     let o = uk_ch_officers_parse(&off_v, "TESCO PLC");
@@ -215,7 +215,7 @@ fn uk_companies_house_parses_company_officers_psc_and_enforces_key() {
     assert!(has_prop(&p, "uk_ch.natures_of_control", "25-to-50-percent"));
 
     // Negative controls.
-    assert!(uk_ch_company_parse(&json!({}), &input).is_empty());
+    assert!(uk_ch_company_parse(&json!({}), &input, &[]).is_empty());
     assert!(uk_ch_officers_parse(&json!({}), "X").is_empty());
     assert!(uk_ch_psc_parse(&json!({}), "X").is_empty());
 }

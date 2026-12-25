@@ -137,14 +137,14 @@ fn littlesis_parses_real_exxonmobil_search_and_relationships_fixtures() {
 #[test]
 fn peeringdb_parses_real_cloudflare_asn_fixture_and_org_search() {
     let input = RunInput::new(None, EntityKind::Network, "AS13335");
-    let ds = peeringdb_net_parse(&fixture_json("peeringdb_asn.json"), &input, 5);
+    let (ds, _) = peeringdb_net_parse(&fixture_json("peeringdb_asn.json"), &input, 5);
     assert!(has_entity(&ds, EntityKind::Organisation, "Cloudflare"));
     assert!(has_entity(&ds, EntityKind::Domain, "cloudflare.com"));
     assert!(has_prop(&ds, "peeringdb.irr_as_set", "AS-CLOUDFLARE"));
     assert!(has_prop(&ds, "peeringdb.network_type", "Content"));
 
     let org_in = RunInput::new(None, EntityKind::Organisation, "Cloudflare");
-    let ds_org = peeringdb_net_parse(&fixture_json("peeringdb_asn.json"), &org_in, 5);
+    let (ds_org, _) = peeringdb_net_parse(&fixture_json("peeringdb_asn.json"), &org_in, 5);
     assert!(has_entity(&ds_org, EntityKind::Network, "AS13335"));
     // Website domain in org-search mode must link directly to `org_in` (not an unemitted full org name).
     let web_links_to_input = ds_org.iter().any(|d| match &d.item {
@@ -156,9 +156,9 @@ fn peeringdb_parses_real_cloudflare_asn_fixture_and_org_search() {
     assert!(web_links_to_input, "PeeringDB org search website must link to the queried card");
     // Hostile non-HTTP looking_glass scheme must be stripped.
     let bad_lg = json!({"data": [{"asn": 64500, "name": "TestNet", "looking_glass": "javascript:alert(1)"}]});
-    let ds_bad_lg = peeringdb_net_parse(&bad_lg, &input, 5);
+    let (ds_bad_lg, _) = peeringdb_net_parse(&bad_lg, &input, 5);
     assert!(!has_prop(&ds_bad_lg, "peeringdb.looking_glass", "javascript"));
-    assert!(peeringdb_net_parse(&json!({}), &input, 5).is_empty());
+    assert!(peeringdb_net_parse(&json!({}), &input, 5).0.is_empty());
 }
 
 #[test]

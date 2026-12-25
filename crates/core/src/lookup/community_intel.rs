@@ -23,6 +23,7 @@ use serde_json::Value;
 use super::cyber::{hash_algorithm, parse_asn};
 use super::identity::clean_http_url;
 use super::open_intel::is_valid_hostname;
+use super::names::{own_name, same_name};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -139,21 +140,27 @@ fn aleph_schema_kind(schema: &str) -> EntityKind {
     }
 }
 
+/// Records from an Aleph search. The search covers many registers and leaked
+/// documents, so every record is an item of its own, also when it carries the
+/// searched name or another record's.
 pub fn aleph_entities_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft> {
     let Some(results) = v["results"].as_array() else { return Vec::new() };
     let me = input_ref(input);
     let mut out = Vec::new();
+    let caption_of = |rec: &'_ Value| {
+        non_empty(rec, "caption").or_else(|| rec["properties"]["name"].as_array().and_then(|a| a.first()).and_then(Value::as_str)).map(str::to_string)
+    };
+    let captions: Vec<String> = results.iter().filter_map(caption_of).collect();
+    let taken: Vec<&str> = captions.iter().map(String::as_str).chain([input.value.as_str()]).collect();
 
     for rec in results.iter().take(limit.clamp(1, 15)) {
         let Some(id) = non_empty(rec, "id") else { continue };
         let schema = non_empty(rec, "schema").unwrap_or("Entity");
-        let caption = non_empty(rec, "caption")
-            .or_else(|| rec["properties"]["name"].as_array().and_then(|a| a.first()).and_then(Value::as_str))
-            .unwrap_or(id);
+        let caption = caption_of(rec).unwrap_or_else(|| id.to_string());
         let kind = aleph_schema_kind(schema);
         let props_obj = &rec["properties"];
 
-        let mut d = Draft::entity(kind, caption)
+        let mut d = Draft::entity(kind, &own_name(&caption, &format!("Aleph {}", crate::util::short_hash(id)), &taken, same_name(kind)))
             .link("aleph_match", Direction::Incoming, me.clone())
             .prop("aleph.id", id)
             .prop("aleph.schema", schema)

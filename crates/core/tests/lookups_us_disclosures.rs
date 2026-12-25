@@ -169,14 +169,14 @@ fn openfec_parses_committees_and_schedule_a_donations_offline() {
     assert!(has_entity(&ds_c, EntityKind::Person, "JANE TREASURER"));
     assert!(has_link(&ds_c, "treasurer_of"));
 
-    let ds_emp = openfec_schedule_a_parse(&sa_v, &org_in, true, 10);
+    let (ds_emp, _) = openfec_schedule_a_parse(&sa_v, &org_in, true, 10);
     assert!(has_entity(&ds_emp, EntityKind::Person, "HUANG, JEN-HSUN"));
     assert!(has_entity(&ds_emp, EntityKind::Organisation, "SENATE LEADERSHIP FUND"));
     assert!(has_link_amount(&ds_emp, "donated_to", "3300"));
 
     // Person mode.
     let per_in = RunInput::new(None, EntityKind::Person, "Jen-Hsun Huang");
-    let ds_p = openfec_schedule_a_parse(&sa_v, &per_in, false, 10);
+    let (ds_p, _) = openfec_schedule_a_parse(&sa_v, &per_in, false, 10);
     assert!(has_entity(&ds_p, EntityKind::Organisation, "SENATE LEADERSHIP FUND"));
     assert!(has_link_amount(&ds_p, "donated_to", "3300"));
 
@@ -221,7 +221,7 @@ fn senate_lda_parses_lobbying_filings_and_revolving_door_positions() {
     });
 
     let input = RunInput::new(None, EntityKind::Organisation, "NVIDIA CORPORATION");
-    let ds = senate_lda_filings_parse(&lda_v, &input, 10);
+    let (ds, _) = senate_lda_filings_parse(&lda_v, &input, 10);
     assert!(has_entity(&ds, EntityKind::Organisation, "AKIN GUMP"));
     assert!(has_link_amount(&ds, "lobbied_on_behalf_of", "1850000"));
     assert!(has_entity(&ds, EntityKind::Person, "Alex Revolving"));
@@ -241,7 +241,7 @@ fn senate_lda_parses_lobbying_filings_and_revolving_door_positions() {
 
     // Negative controls.
     assert!(SenateLda::new().run_one(&RunInput::new(None, EntityKind::Organisation, "X"), &Net::offline()).is_err());
-    assert!(senate_lda_filings_parse(&json!({}), &input, 10).is_empty());
+    assert!(senate_lda_filings_parse(&json!({}), &input, 10).0.is_empty());
 }
 
 #[test]

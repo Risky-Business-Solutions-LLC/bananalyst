@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use super::cyber::parse_asn;
 use super::identity::clean_http_url;
+use super::names::{own_name, same_name, same_organisation, settle, unsettled_note, Found};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -224,22 +225,25 @@ pub fn littlesis_search_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec
     let me = input_ref(input);
     let mut out = Vec::new();
     let mut top: Option<(u64, EntityKind, String)> = None;
+    let names: Vec<&str> = items.iter().filter_map(|i| non_empty(&i["attributes"], "name")).collect();
 
     for item in items.iter().take(limit.clamp(1, 5)) {
         let attrs = &item["attributes"];
         let Some(name) = non_empty(attrs, "name") else { continue };
         let id = item["id"].as_u64().or_else(|| attrs["id"].as_u64());
         let kind = littlesis_kind(non_empty(attrs, "primary_ext").unwrap_or("Org"));
-        let ent_ref = EntityRef::Key { kind, value: name.to_string() };
+        let mark = id.map(|i| format!("LittleSis {i}")).unwrap_or_default();
+        let own = own_name(name, &mark, &names, same_name(kind));
+        let ent_ref = EntityRef::Key { kind, value: own.clone() };
 
-        let mut d = Draft::entity(kind, name)
+        let mut d = Draft::entity(kind, &own)
             .link("possible_match", Direction::Incoming, me.clone())
             .prop("source", "LittleSis")
             .quote(&format!("LittleSis: {name}"));
         if let Some(eid) = id {
             d = d.prop("littlesis.id", &eid.to_string());
             if top.is_none() {
-                top = Some((eid, kind, name.to_string()));
+                top = Some((eid, kind, own.clone()));
             }
         }
         if let Some(blurb) = non_empty(attrs, "blurb") {
@@ -406,15 +410,67 @@ impl Default for PeeringDb {
     }
 }
 
-pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft> {
-    let Some(items) = v["data"].as_array() else { return Vec::new() };
+/// The networks one operator runs, as PeeringDB lists them.
+struct PeeringDbOperator<'a> {
+    /// Networks of one operator share its organisation number.
+    org_id: Option<u64>,
+    networks: Vec<(u64, &'a Value)>,
+}
+
+/// Networks, and a note when a search by name did not settle whose they are.
+/// The search finds every network whose name contains the searched one, so an
+/// operator is taken for the searched organisation only when a network of its
+/// carries the same name and no other operator's does.
+pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec<Draft>, Option<String>) {
     let me = input_ref(input);
     let mut out = Vec::new();
+    let mut note = None;
 
-    for rec in items.iter().take(limit.clamp(1, 5)) {
+    let mut operators: Vec<PeeringDbOperator> = Vec::new();
+    for rec in v["data"].as_array().into_iter().flatten() {
         let Some(asn) = rec["asn"].as_u64() else { continue };
+        let org_id = rec["org_id"].as_u64();
+        match operators.iter_mut().find(|o| org_id.is_some() && o.org_id == org_id) {
+            Some(o) => o.networks.push((asn, rec)),
+            None => operators.push(PeeringDbOperator { org_id, networks: vec![(asn, rec)] }),
+        }
+    }
+    let by_name = input.kind == EntityKind::Organisation && parse_asn(&input.value).is_none();
+    let mut owner: Vec<(&str, u64)> = Vec::new();
+    if by_name {
+        let is_same = |o: &PeeringDbOperator| {
+            o.networks.iter().any(|(_, rec)| ["name", "name_long", "aka"].iter().any(|k| non_empty(rec, k).is_some_and(|n| same_organisation(n, &input.value))))
+        };
+        match settle(operators, is_same) {
+            Found::One(o) => operators = vec![o],
+            Found::Unsettled { candidates, same } => {
+                let listed = candidates.len().min(limit.clamp(1, 5));
+                if listed > 0 {
+                    note = Some(unsettled_note("PeeringDB", input.value.trim(), same, listed, candidates.len()));
+                }
+                operators = candidates;
+                owner = operators.iter().map(|o| (non_empty(o.networks[0].1, "name").unwrap_or(""), o.networks[0].0)).collect();
+            }
+        }
+    }
+    let names: Vec<&str> = owner.iter().map(|o| o.0).collect();
+    let networks = operators.iter().enumerate().flat_map(|(i, o)| o.networks.iter().map(move |n| (i, n.0, n.1)));
+
+    for (i, asn, rec) in networks.take(limit.clamp(1, 5)) {
         let asn_str = format!("AS{asn}");
         let name = non_empty(rec, "name").unwrap_or(&asn_str);
+        // Not certain to be the searched organisation: an item of its own.
+        let operator = owner.get(i).map(|(operator, first_asn)| {
+            let operator = if operator.is_empty() { asn_str.as_str() } else { operator };
+            let item = own_name(operator, &format!("AS{first_asn}"), &names, same_organisation);
+            out.push(
+                Draft::entity(EntityKind::Organisation, &item)
+                    .link("possible_match", Direction::Incoming, me.clone())
+                    .prop("source", "PeeringDB")
+                    .quote(&format!("PeeringDB operator of {asn_str}: {operator}")),
+            );
+            EntityRef::Key { kind: EntityKind::Organisation, value: item }
+        });
 
         let mut props = vec![
             ("peeringdb.asn".into(), asn_str.clone()),
@@ -459,9 +515,10 @@ pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dra
             );
             EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() }
         } else {
+            let operator = operator.unwrap_or_else(|| me.clone());
             let mut net_d = Draft::entity(EntityKind::Network, &asn_str)
                 .label(&format!("{asn_str} ({name})"))
-                .link("operates_asn", Direction::Incoming, me.clone())
+                .link("operates_asn", Direction::Incoming, operator.clone())
                 .prop("network.type", "ASN")
                 .prop("source", "PeeringDB")
                 .quote(&format!("PeeringDB: {asn_str} — {name}"));
@@ -469,7 +526,7 @@ pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dra
                 net_d = net_d.prop(&k, &val);
             }
             out.push(net_d);
-            me.clone()
+            operator
         };
 
         if let Some(web) = non_empty(rec, "website").and_then(|u| clean_http_url(u, true)) {
@@ -487,7 +544,7 @@ pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dra
             }
         }
     }
-    out
+    (out, note)
 }
 
 impl Lookup for PeeringDb {
@@ -511,9 +568,9 @@ impl Lookup for PeeringDb {
         let v = parse_json(&r, "PeeringDB")?;
         let mut out = LookupOutput::default();
         let ev = out.add_evidence(RawEvidence::from_http(&format!("PeeringDB lookup for {q}"), &r));
-        for d in peeringdb_net_parse(&v, input, result_limit()) {
-            out.results.push(d.evidence(ev));
-        }
+        let (drafts, note) = peeringdb_net_parse(&v, input, result_limit());
+        out.results.extend(drafts.into_iter().map(|d| d.evidence(ev)));
+        out.notes.extend(note);
         if out.results.is_empty() {
             out.notes.push("PeeringDB returned no matching network records.".into());
         }

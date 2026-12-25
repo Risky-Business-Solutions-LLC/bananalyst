@@ -27,6 +27,7 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use super::identity::clean_http_url;
+use super::names::{number_in_name, own_name, same_organisation, same_person};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -144,16 +145,44 @@ pub fn parse_fr_siren(raw: &str) -> Option<String> {
     }
 }
 
+fn fr_director_name(dir: &Value) -> Option<String> {
+    join_non_empty(&[non_empty(dir, "prenoms"), non_empty(dir, "nom")], " ")
+}
+
+fn fr_director_birth(dir: &Value) -> Option<&str> {
+    non_empty(dir, "date_de_naissance").or_else(|| non_empty(dir, "annee_de_naissance"))
+}
+
+/// The birth date (as far as the register gives it) of the one director in the
+/// answer who carries this name. Two dates are two people.
+fn fr_director_named<'a>(results: &'a [Value], name: &str) -> Option<Option<&'a str>> {
+    let mut births: Vec<Option<&str>> = Vec::new();
+    for dir in results.iter().flat_map(|r| r["dirigeants"].as_array().into_iter().flatten()) {
+        let birth = fr_director_birth(dir);
+        if fr_director_name(dir).is_some_and(|n| same_person(&n, name)) && !births.contains(&birth) {
+            births.push(birth);
+        }
+    }
+    match births.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
 pub fn fr_annuaire_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft> {
     let Some(results) = v["results"].as_array() else { return Vec::new() };
     let me = input_ref(input);
     let mut out = Vec::new();
+    let name_of = |rec: &'_ Value| non_empty(rec, "nom_complet").or_else(|| non_empty(rec, "nom_raison_sociale")).map(str::to_string);
+    let names: Vec<String> = results.iter().filter_map(name_of).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let director = (input.kind == EntityKind::Person).then(|| fr_director_named(results, &input.value)).flatten();
 
     for rec in results.iter().take(limit.clamp(1, 5)) {
         let Some(siren) = non_empty(rec, "siren") else { continue };
-        let name = non_empty(rec, "nom_complet")
-            .or_else(|| non_empty(rec, "nom_raison_sociale"))
-            .unwrap_or(siren);
+        // Several French companies can have one name: each keeps its own item.
+        let name = own_name(&name_of(rec).unwrap_or_else(|| siren.to_string()), &format!("SIREN {siren}"), &names, same_organisation);
+        let name = name.as_str();
         let org_ref = EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() };
 
         let mut org = Draft::entity(EntityKind::Organisation, name)
@@ -194,11 +223,10 @@ pub fn fr_annuaire_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft
                 }
             }
         }
-        if input.kind == EntityKind::Person {
-            org = org.link("officer_of", Direction::Incoming, me.clone());
-        } else {
-            org = org.link("registry_match", Direction::Incoming, me.clone());
-        }
+        let directs = director.is_some_and(|birth| {
+            rec["dirigeants"].as_array().into_iter().flatten().any(|d| fr_director_birth(d) == birth && fr_director_name(d).is_some_and(|n| same_person(&n, &input.value)))
+        });
+        org = org.link(if directs { "officer_of" } else { "registry_match" }, Direction::Incoming, me.clone());
         if let Some(dc) = non_empty(rec, "date_creation") {
             org = set_occurred_at(org, dc);
         }
@@ -262,13 +290,13 @@ pub fn fr_annuaire_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft
                 }
                 out.push(d);
             } else {
-                let Some(full) = join_non_empty(&[non_empty(dir, "prenoms"), non_empty(dir, "nom")], " ") else { continue };
+                let Some(full) = fr_director_name(dir) else { continue };
                 let mut d = Draft::entity(EntityKind::Person, &full)
                     .link("officer_of", Direction::Outgoing, org_ref.clone())
                     .prop("role", role)
                     .prop("source", "France Annuaire des Entreprises")
                     .quote(&format!("{full} — {role} at {name}"));
-                if let Some(dob) = non_empty(dir, "date_de_naissance").or_else(|| non_empty(dir, "annee_de_naissance")) {
+                if let Some(dob) = fr_director_birth(dir) {
                     d = d.prop("person.birth_date", dob);
                 }
                 if let Some(nat) = non_empty(dir, "nationalite") {
@@ -291,10 +319,10 @@ impl Lookup for FranceAnnuaire {
         if q.len() < 2 {
             return Err("enter a company name, SIREN/SIRET number, or director name".into());
         }
-        let query = if input.kind == EntityKind::CompanyNumber {
-            parse_fr_siren(q).unwrap_or_else(|| q.to_string())
-        } else {
-            q.to_string()
+        let query = match (input.kind, number_in_name(q, "SIREN ")) {
+            (_, Some(siren)) => siren.to_string(),
+            (EntityKind::CompanyNumber, _) => parse_fr_siren(q).unwrap_or_else(|| q.to_string()),
+            _ => q.to_string(),
         };
         let per_page = result_limit().clamp(1, 5);
         let url = format!(
@@ -313,6 +341,8 @@ impl Lookup for FranceAnnuaire {
         }
         if out.results.is_empty() {
             out.notes.push("France Annuaire des Entreprises returned no matching records.".into());
+        } else if input.kind == EntityKind::Person && fr_director_named(v["results"].as_array().map(Vec::as_slice).unwrap_or_default(), q).is_none() {
+            out.notes.push(format!("France's register did not settle who '{q}' is (no director of exactly that name, or several with different birth dates), so no company was linked as theirs."));
         }
         Ok(out)
     }
@@ -377,10 +407,17 @@ fn brreg_format_address(addr: &Value) -> Option<String> {
     join_non_empty(&[street.as_deref(), post.as_deref(), country], ", ")
 }
 
+/// The name of an Enhet's item. `names` are the names in the same answer:
+/// entities that share one stay apart.
+fn brreg_item_name(enhet: &Value, orgnr: &str, names: &[&str]) -> String {
+    own_name(non_empty(enhet, "navn").unwrap_or(orgnr), &format!("org.nr {orgnr}"), names, same_organisation)
+}
+
 /// Parse one Enhet object from `data.brreg.no/enhetsregisteret/api/enheter`.
-pub fn brreg_enhet_parse(enhet: &Value, input: &RunInput) -> Vec<Draft> {
+pub fn brreg_enhet_parse(enhet: &Value, input: &RunInput, names: &[&str]) -> Vec<Draft> {
     let Some(orgnr) = non_empty(enhet, "organisasjonsnummer") else { return Vec::new() };
-    let name = non_empty(enhet, "navn").unwrap_or(orgnr);
+    let name = brreg_item_name(enhet, orgnr, names);
+    let name = name.as_str();
     let me = input_ref(input);
     let org_ref = EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() };
     let mut out = Vec::new();
@@ -531,7 +568,7 @@ impl Lookup for NorwayBrreg {
         let mut out = LookupOutput::default();
         let mut matched: Vec<(String, String)> = Vec::new();
 
-        if let Some(orgnr) = parse_no_orgnr(q) {
+        if let Some(orgnr) = parse_no_orgnr(number_in_name(q, "org.nr ").unwrap_or(q)) {
             let url = format!("https://data.brreg.no/enhetsregisteret/api/enheter/{orgnr}");
             let r = net.get(&self.spec.source, &url, "application/json", self.spec.min_interval).map_err(|e| e.to_string())?;
             if r.status == 404 {
@@ -544,7 +581,7 @@ impl Lookup for NorwayBrreg {
             }
             let v = parse_json(&r, "Brønnøysundregistrene")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("Brønnøysund entity {orgnr}"), &r));
-            for d in brreg_enhet_parse(&v, input) {
+            for d in brreg_enhet_parse(&v, input, &[]) {
                 out.results.push(d.evidence(ev));
             }
             if let Some(name) = non_empty(&v, "navn") {
@@ -559,13 +596,15 @@ impl Lookup for NorwayBrreg {
             }
             let v = parse_json(&r, "Brønnøysundregistrene")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("Brønnøysund search for {q}"), &r));
-            for e in v["_embedded"]["enheter"].as_array().into_iter().flatten().take(size) {
-                for d in brreg_enhet_parse(e, input) {
+            let found = || v["_embedded"]["enheter"].as_array().into_iter().flatten();
+            let names: Vec<&str> = found().filter_map(|e| non_empty(e, "navn")).collect();
+            for e in found().take(size) {
+                for d in brreg_enhet_parse(e, input, &names) {
                     out.results.push(d.evidence(ev));
                 }
-                if let (Some(orgnr), Some(name)) = (non_empty(e, "organisasjonsnummer"), non_empty(e, "navn")) {
+                if let Some(orgnr) = non_empty(e, "organisasjonsnummer") {
                     if matched.len() < 2 {
-                        matched.push((orgnr.to_string(), name.to_string()));
+                        matched.push((orgnr.to_string(), brreg_item_name(e, orgnr, &names)));
                     }
                 }
             }
@@ -672,9 +711,20 @@ fn uk_format_address(addr: &Value) -> Option<String> {
     )
 }
 
-pub fn uk_ch_company_parse(v: &Value, input: &RunInput) -> Vec<Draft> {
+fn uk_ch_name(v: &Value) -> Option<&str> {
+    non_empty(v, "company_name").or_else(|| non_empty(v, "title"))
+}
+
+/// The name of a company's item. `names` are the names in the same answer: a
+/// dissolved company can share its name with a live one, and they stay apart.
+fn uk_ch_item_name(v: &Value, num: &str, names: &[&str]) -> String {
+    own_name(uk_ch_name(v).unwrap_or(num), &format!("UK {num}"), names, same_organisation)
+}
+
+pub fn uk_ch_company_parse(v: &Value, input: &RunInput, names: &[&str]) -> Vec<Draft> {
     let Some(num) = non_empty(v, "company_number") else { return Vec::new() };
-    let name = non_empty(v, "company_name").or_else(|| non_empty(v, "title")).unwrap_or(num);
+    let name = uk_ch_item_name(v, num, names);
+    let name = name.as_str();
     let me = input_ref(input);
     let org_ref = EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() };
     let mut out = Vec::new();
@@ -845,7 +895,7 @@ impl Lookup for UkCompaniesHouse {
         let mut out = LookupOutput::default();
         let mut target_company: Option<(String, String)> = None;
 
-        if let Some(num) = parse_uk_company_number(q) {
+        if let Some(num) = parse_uk_company_number(number_in_name(q, "UK ").unwrap_or(q)) {
             let url = format!("{UK_CH_BASE}/company/{num}");
             let r = net
                 .get_with(&self.spec.source, &url, "application/json", &[("Authorization", &auth)], self.spec.min_interval)
@@ -863,7 +913,7 @@ impl Lookup for UkCompaniesHouse {
             }
             let v = parse_json(&r, "UK Companies House")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("UK Companies House profile {num}"), &r));
-            for d in uk_ch_company_parse(&v, input) {
+            for d in uk_ch_company_parse(&v, input, &[]) {
                 out.results.push(d.evidence(ev));
             }
             let cname = non_empty(&v, "company_name").unwrap_or(&num).to_string();
@@ -882,14 +932,16 @@ impl Lookup for UkCompaniesHouse {
             }
             let v = parse_json(&r, "UK Companies House search")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("UK Companies House search for {q}"), &r));
-            for item in v["items"].as_array().into_iter().flatten().take(items) {
-                for d in uk_ch_company_parse(item, input) {
+            let found = || v["items"].as_array().into_iter().flatten();
+            let names: Vec<&str> = found().filter_map(uk_ch_name).collect();
+            for item in found().take(items) {
+                for d in uk_ch_company_parse(item, input, &names) {
                     out.results.push(d.evidence(ev));
                 }
                 if target_company.is_none() {
-                    if let (Some(num), Some(title)) = (non_empty(item, "company_number"), non_empty(item, "title")) {
+                    if let Some(num) = non_empty(item, "company_number") {
                         if parse_uk_company_number(num).is_some() {
-                            target_company = Some((num.to_string(), title.to_string()));
+                            target_company = Some((num.to_string(), uk_ch_item_name(item, num, &names)));
                         }
                     }
                 }

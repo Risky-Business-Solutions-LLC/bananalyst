@@ -16,6 +16,7 @@ pub mod cyber;
 pub mod dns;
 pub mod doh;
 pub mod identity;
+pub mod names;
 pub mod offline;
 pub mod open_intel;
 pub mod rdap;
