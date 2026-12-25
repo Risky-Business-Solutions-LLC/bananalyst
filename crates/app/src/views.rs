@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::model::*;
+use bananalyst_core::report::{plain_text, table_cells};
 use bananalyst_core::util::shorten;
 use chrono::{DateTime, NaiveDate, Utc};
 use eframe::egui::{self, Align2, Pos2, RichText, Sense, Stroke, Vec2};
@@ -688,32 +689,31 @@ pub fn report(app: &mut App, ui: &mut egui::Ui) {
                 if t.trim().is_empty() {
                     ui.add_space(style::tokens::SP1);
                 } else if let Some(h) = t.strip_prefix("# ") {
-                    ui.label(RichText::new(h).font(style::bold(style::text::TITLE)));
+                    ui.label(RichText::new(plain_text(h)).font(style::bold(style::text::TITLE)));
                     ui.add_space(style::tokens::SP1);
                 } else if let Some(h) = t.strip_prefix("## ") {
                     ui.add_space(style::tokens::SP3);
-                    ui.label(RichText::new(h).font(style::headline()));
+                    ui.label(RichText::new(plain_text(h)).font(style::headline()));
                     ui.separator();
                     ui.add_space(2.0);
                 } else if let Some(h) = t.strip_prefix("### ") {
                     ui.add_space(style::tokens::SP2);
-                    ui.label(RichText::new(h).font(style::semibold(style::text::BODY)).color(c(p.text)));
+                    ui.label(RichText::new(plain_text(h)).font(style::semibold(style::text::BODY)).color(c(p.text)));
                 } else if t.starts_with("| ---") {
                 } else if t.starts_with('|') {
-                    let row = t.trim().trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>().join("  \u{2022}  ");
+                    let row = table_cells(t).join("  \u{2022}  ");
                     ui.label(RichText::new(row).font(style::mono(style::text::FOOTNOTE)).color(c(p.text_muted)));
                 } else if let Some(bullet) = t.strip_prefix("- ") {
-                    let clean = bullet.replace("**", "").replace("\\_", "_");
+                    let clean = plain_text(bullet);
                     ui.horizontal_wrapped(|ui| {
                         ui.add_space(style::tokens::SP3);
                         ui.label(RichText::new("\u{2022}").color(c(p.accent_strong)));
                         ui.label(clean);
                     });
                 } else if t.starts_with('_') && t.ends_with('_') && t.len() > 2 {
-                    let clean = t.trim_matches('_').replace("\\_", "_");
-                    ui.label(RichText::new(clean).font(style::italic(style::text::LABEL)).color(c(p.text_muted)));
+                    ui.label(RichText::new(plain_text(t)).font(style::italic(style::text::LABEL)).color(c(p.text_muted)));
                 } else {
-                    ui.label(t.replace("**", "").trim_matches('_').replace("\\_", "_"));
+                    ui.label(plain_text(t));
                 }
             }
         });

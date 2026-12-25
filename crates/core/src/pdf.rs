@@ -11,6 +11,8 @@ use std::path::Path;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
+use crate::report::{plain_text, table_cells};
+
 const PAGE_W: f32 = 595.0;
 const PAGE_H: f32 = 842.0;
 const MARGIN: f32 = 56.0;
@@ -142,8 +144,9 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
 }
 
 /// Turn Markdown into simple lines: headings bold and larger, list items and
-/// table rows as text, emphasis markers removed.
-fn layout(markdown: &str) -> Vec<Line> {
+/// table rows as text, emphasis markers removed. `wrap` breaks a text of a
+/// size into lines of a width.
+fn layout(markdown: &str, wrap: impl Fn(&str, f32, f32) -> Vec<String>) -> Vec<Line> {
     let width = PAGE_W - 2.0 * MARGIN;
     let mut out = Vec::new();
     for raw in markdown.lines() {
@@ -156,19 +159,17 @@ fn layout(markdown: &str) -> Vec<Line> {
             continue;
         }
         let (size, bold, text) = if let Some(h) = t.strip_prefix("### ") {
-            (12.0, true, h.to_string())
+            (12.0, true, plain_text(h))
         } else if let Some(h) = t.strip_prefix("## ") {
-            (14.0, true, h.to_string())
+            (14.0, true, plain_text(h))
         } else if let Some(h) = t.strip_prefix("# ") {
-            (18.0, true, h.to_string())
+            (18.0, true, plain_text(h))
         } else if t.trim_start().starts_with('|') {
-            (8.5, false, t.trim().trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>().join("  |  "))
+            (8.5, false, table_cells(t).join("  |  "))
         } else {
-            (10.0, false, t.to_string())
+            (10.0, false, plain_text(t))
         };
-        let clean = text.replace("**", "").replace('`', "").replace("\\_", "_").replace("\\*", "*");
-        let clean = clean.trim_matches('_').to_string();
-        for (i, l) in wrap(&clean, size, width).into_iter().enumerate() {
+        for (i, l) in wrap(&text, size, width).into_iter().enumerate() {
             out.push(Line { text: l, size, bold, gap_before: if i == 0 && bold { size * 0.6 } else { 0.0 } });
         }
     }
@@ -219,7 +220,7 @@ fn finish_pdf(objs: &[Vec<u8>], info_obj_num: usize) -> Vec<u8> {
 }
 
 fn render_helvetica_pdf(markdown: &str, title: &str) -> Vec<u8> {
-    let lines = layout(markdown);
+    let lines = layout(markdown, wrap);
     // Paginate.
     let mut pages: Vec<Vec<(f32, &Line)>> = vec![Vec::new()];
     let mut y = PAGE_H - MARGIN;
@@ -352,34 +353,7 @@ fn render_unicode_pdf(markdown: &str, title: &str, ttf_bytes: &[u8]) -> Option<V
     };
 
     // Layout lines with real widths.
-    let width = PAGE_W - 2.0 * MARGIN;
-    let mut lines = Vec::new();
-    for raw in markdown.lines() {
-        let t = raw.trim_end();
-        if t.trim().is_empty() {
-            lines.push(Line { text: String::new(), size: 6.0, bold: false, gap_before: 0.0 });
-            continue;
-        }
-        if t.trim_start().starts_with("| ---") {
-            continue;
-        }
-        let (size, bold, text) = if let Some(h) = t.strip_prefix("### ") {
-            (12.0, true, h.to_string())
-        } else if let Some(h) = t.strip_prefix("## ") {
-            (14.0, true, h.to_string())
-        } else if let Some(h) = t.strip_prefix("# ") {
-            (18.0, true, h.to_string())
-        } else if t.trim_start().starts_with('|') {
-            (8.5, false, t.trim().trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>().join("  |  "))
-        } else {
-            (10.0, false, t.to_string())
-        };
-        let clean = text.replace("**", "").replace('`', "").replace("\\_", "_").replace("\\*", "*");
-        let clean = clean.trim_matches('_').to_string();
-        for (i, l) in wrap_unicode(&clean, size, width).into_iter().enumerate() {
-            lines.push(Line { text: l, size, bold, gap_before: if i == 0 && bold { size * 0.6 } else { 0.0 } });
-        }
-    }
+    let lines = layout(markdown, wrap_unicode);
 
     // Paginate.
     let mut pages: Vec<Vec<(f32, &Line)>> = vec![Vec::new()];
@@ -508,6 +482,9 @@ fn render_unicode_pdf(markdown: &str, title: &str, ttf_bytes: &[u8]) -> Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::NewItem;
+    use crate::case::{Case, ItemRef};
+    use crate::model::{EntityKind, ReviewStatus};
 
     #[test]
     fn pdf_structure() {
@@ -523,6 +500,27 @@ mod tests {
         assert!(pdf[xref_at..].starts_with(b"xref"));
         let pages = text.matches("/Type /Page ").count();
         assert!(pages >= 2, "long text spans pages");
+    }
+
+    /// The report escapes what Markdown would read as a mark. The PDF has to
+    /// undo that, and only that: "john_" is another account than "john".
+    #[test]
+    fn names_are_printed_as_they_are() {
+        const NAMES: [&str; 6] = ["john_", "__init__", "a*b**", "C# [`x`] <y> | z", r"HARBOR\jane", r"\_/"];
+        let mut case = Case::new("Case_", "S.A.");
+        for name in NAMES {
+            let id = case.add_item(NewItem::new(EntityKind::Organisation, name)).unwrap();
+            case.set_review(ItemRef::Entity(id), ReviewStatus::Confirmed).unwrap();
+        }
+        let markdown = crate::report::build_markdown(&case) + "\n| Lookup | Inputs |\n| --- | --- |\n| Whois | a\\|b\\_ |\n";
+        let lines: Vec<String> = layout(&markdown, |text, _, _| vec![text.to_string()]).into_iter().map(|l| l.text).collect();
+        assert_eq!(lines[0], "Case_");
+        assert!(lines[2].starts_with("Draft report") && lines[2].ends_with("Hashes are SHA-256."), "{}", lines[2]);
+        assert!(lines.contains(&"Organisation".to_string()), "{lines:#?}");
+        for name in NAMES {
+            assert!(lines.iter().any(|l| l.starts_with(&format!("- {name} \u{2014} grade "))), "{name} in {lines:#?}");
+        }
+        assert_eq!(lines[lines.len() - 2..], ["Lookup  |  Inputs", "Whois  |  a|b_"]);
     }
 
     #[test]

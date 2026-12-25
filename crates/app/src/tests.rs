@@ -20,7 +20,7 @@ use egui_phosphor::regular as icon;
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
-use crate::app::{Action, App, Bg, CaseWork, DemoOpts, InspectorTab, Tone};
+use crate::app::{Action, App, Bg, CaseWork, DemoOpts, InspectorTab, Tone, View};
 use crate::dialogs::Dialog;
 
 const TOR: &str = "socks5h://127.0.0.1:9050";
@@ -927,4 +927,20 @@ fn the_case_search_follows_the_query_and_the_case() {
     app.mark_dirty();
     h.run_steps(2);
     h.get_by_label("0 matches. One evidence text is so long that only its first 8 MB are searched.");
+}
+
+#[test]
+fn the_report_shows_names_as_they_are() {
+    let mut h = window();
+    let app = h.state_mut();
+    add_person(app, "john_ [*]");
+    let case = &mut app.doc.as_mut().unwrap().case;
+    case.name = "Case_ #1".into();
+    let john = case.find_entity(EntityKind::Person, "john_ [*]").unwrap().id;
+    case.set_review(ItemRef::Entity(john), ReviewStatus::Confirmed).unwrap();
+    app.view = View::Report;
+    h.run_steps(2);
+    h.get_by_label_contains("john_ [*] \u{2014} grade ");
+    assert!(h.query_all_by_label("Case_ #1").any(|n| n.accesskit_node().role() == Role::Label));
+    assert_eq!(h.query_all_by_label_contains("\\").count(), 0);
 }
