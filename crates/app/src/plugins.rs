@@ -11,6 +11,7 @@ use bananalyst_core::case::Case;
 use bananalyst_core::lookup::Lookup;
 use bananalyst_core::model::*;
 use bananalyst_core::tools::{self, KeySpec, OutputSpec, ProcessOutput, ProxySpec, RunLog, TestSpec, ToolLookup, ToolManifest, TOOL_FILE, TOOL_PROTOCOL};
+use bananalyst_core::util::guarded;
 use eframe::egui::{self, RichText};
 use egui_phosphor::regular as icon;
 
@@ -463,7 +464,10 @@ pub fn spawn_inspect(program: PathBuf, binary: String, src: Option<PathBuf>, ctx
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
     std::thread::spawn(move || {
-        let r = bananalyst_core::inspect::inspect_program(&program, &binary, src.as_deref());
+        let r = guarded("Reading the help", || Ok(bananalyst_core::inspect::inspect_program(&program, &binary, src.as_deref()))).unwrap_or_else(|e| {
+            run_log().push(format!("[inspect] {binary}: {e}"));
+            Default::default()
+        });
         let found = if r.0.kinds.is_empty() { "nothing recognised".to_string() } else { r.0.kinds.iter().map(|k| k.0.label()).collect::<Vec<_>>().join(", ") };
         run_log().push(format!("[inspect] {binary} accepts: {found}"));
         *s2.lock().expect("inspect slot") = Some(r);
@@ -762,7 +766,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                     st.message = Some(format!("Installing {}\u{2026} (follow it in the Run log)", m.name));
                                     std::thread::spawn(move || {
                                         let inst = bananalyst_core::install::Installer::new(root, run_log());
-                                        let r = inst.install(&id, &bin, &spec);
+                                        let r = guarded("The installation", || inst.install(&id, &bin, &spec));
                                         *slot.lock().expect("install slot") = Some(r);
                                         ctx.request_repaint();
                                     });
@@ -795,7 +799,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                     let t = tool_lookup(m, path);
                                     let (ctx, proxy) = (ui.ctx().clone(), case_proxy.clone());
                                     std::thread::spawn(move || {
-                                        let r = t.test(proxy.as_deref()).map_err(|e| e.to_string());
+                                        let r = guarded("The test", || t.test(proxy.as_deref()).map_err(|e| e.to_string()));
                                         *slot.lock().expect("test slot") = Some(r);
                                         ctx.request_repaint();
                                     });
@@ -849,10 +853,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                         st.message = Some(format!("Installing {repo} from GitHub\u{2026} (follow it in the Run log)"));
                         std::thread::spawn(move || {
                             let installer = bananalyst_core::install::Installer::new(root.clone(), run_log());
-                            let r = installer.from_github(&url, &id).map(|(inst, name)| {
+                            let r = guarded("The installation", || {
+                                let (inst, name) = installer.from_github(&url, &id)?;
                                 run_log().push(format!("[inspect] reading the help and README of {name}"));
                                 let (profile, _) = bananalyst_core::inspect::inspect_program(&inst.program, &name, Some(&root.join(&id).join("src")));
-                                (inst, name, profile)
+                                Ok((inst, name, profile))
                             });
                             *slot.lock().expect("github slot") = Some(r);
                             ctx.request_repaint();

@@ -867,7 +867,7 @@ impl eframe::App for App {
         if self.pending_startup_update_check && self.frames >= 4 && self.busy.is_none() && self.dialog.is_none() {
             self.pending_startup_update_check = false;
             if !self.quiet() {
-                self.start_update_check(false, &ctx);
+                self.start_update_check(false);
             }
         }
         self.record_window_bounds(&ctx, false);

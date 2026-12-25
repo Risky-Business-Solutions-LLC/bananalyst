@@ -21,6 +21,7 @@ use bananalyst_core::lookup::{Engine, JobEvent, Lookup, Registry};
 use bananalyst_core::model::*;
 use bananalyst_core::net::Net;
 use bananalyst_core::theme::Palette;
+use bananalyst_core::util::guarded;
 use bananalyst_core::{bundle, plugin};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
@@ -257,8 +258,9 @@ impl SaveWorker {
         let state = in_flight.clone();
         let _ = std::thread::Builder::new().name("case-saver".into()).spawn(move || {
             while let Ok(job) = rx.recv() {
-                let result = write_to(&job.case, &job.protection, &job.path);
-                let chain = job.case.audit.verify_from(job.verified_audit_len).map_err(|e| e.to_string());
+                // The window waits for every save, so a fault must not end this thread.
+                let result = guarded("saving", || write_to(&job.case, &job.protection, &job.path));
+                let chain = guarded("checking the audit log", || job.case.audit.verify_from(job.verified_audit_len).map_err(|e| e.to_string()));
                 let audit_len = job.case.audit.len();
                 let _ = bg_tx.send(Bg::Saved {
                     opening: job.opening,
@@ -571,6 +573,7 @@ impl DemoOpts {
 pub type ImagePreviewEntry = (String, Result<(egui::TextureHandle, [usize; 2]), String>);
 
 pub struct App {
+    pub ctx: egui::Context,
     pub demo: DemoOpts,
     pub frames: u64,
     pub prefs: Prefs,
@@ -656,6 +659,7 @@ impl App {
         let saver = SaveWorker::new(bg_tx.clone(), cc.egui_ctx.clone());
         let pal = Palette::get(prefs.dark);
         let mut app = App {
+            ctx: cc.egui_ctx.clone(),
             demo: demo.clone(),
             frames: 0,
             prefs,
@@ -888,6 +892,17 @@ impl App {
                 self.registry.set_api_keys(&self.loaded_keys);
             }
         }
+    }
+
+    /// Do work in the background. Its result comes back through
+    /// [`App::poll_background`] in any case, also after a fault in the work, so
+    /// that nothing in the window waits for ever.
+    pub fn in_background<T: 'static>(&self, what: &'static str, work: impl FnOnce() -> Result<T, String> + Send + 'static, arrived: impl FnOnce(Result<T, String>) -> Bg + Send + 'static) {
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(arrived(guarded(what, work)));
+            ctx.request_repaint();
+        });
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, tone: Tone) {
@@ -1237,7 +1252,7 @@ impl App {
 
     /// Rotate the master passphrase in the background so Argon2id never freezes
     /// the UI thread.
-    pub fn start_change_master_passphrase(&mut self, current: String, new_pass: String, update_keychain: bool, ctx: &egui::Context) {
+    pub fn start_change_master_passphrase(&mut self, current: String, new_pass: String, update_keychain: bool) {
         let Some(block) = prefs::load_master_block() else {
             if let Some(d) = &mut self.dialog {
                 d.set_error("No master passphrase is configured yet.".into());
@@ -1245,26 +1260,18 @@ impl App {
             return;
         };
         self.busy = Some("Updating master passphrase\u{2026}".into());
-        let (tx, ctx2) = (self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let res = (|| -> Result<(MasterKey, bool), String> {
-                let mk = MasterKey::unlock(&block, &current).map_err(|_| "Current passphrase or recovery key is incorrect.".to_string())?;
-                let new_mk = mk.change_passphrase(&new_pass).map_err(|e| e.to_string())?;
-                prefs::save_master_block(&new_mk.block()).map_err(|e| format!("Could not save updated master key file: {e}"))?;
-                let kc_ok = if update_keychain {
-                    prefs::set_master_passphrase(&new_pass).is_ok()
-                } else {
-                    true
-                };
-                Ok((new_mk, kc_ok))
-            })();
-            let _ = tx.send(Bg::MasterPassphraseChanged(res));
-            ctx2.request_repaint();
-        });
+        let work = move || {
+            let mk = MasterKey::unlock(&block, &current).map_err(|_| "Current passphrase or recovery key is incorrect.".to_string())?;
+            let new_mk = mk.change_passphrase(&new_pass).map_err(|e| e.to_string())?;
+            prefs::save_master_block(&new_mk.block()).map_err(|e| format!("Could not save updated master key file: {e}"))?;
+            let kc_ok = !update_keychain || prefs::set_master_passphrase(&new_pass).is_ok();
+            Ok((new_mk, kc_ok))
+        };
+        self.in_background("Changing the passphrase", work, Bg::MasterPassphraseChanged);
     }
 
     /// Query GitHub Releases for a newer Bananalyst version in the background.
-    pub fn start_update_check(&mut self, manual: bool, ctx: &egui::Context) {
+    pub fn start_update_check(&mut self, manual: bool) {
         if manual {
             self.dialog = Some(Dialog::UpdateCheck { state: crate::dialogs::UpdateCheckState::Checking });
         }
@@ -1272,12 +1279,12 @@ impl App {
             return;
         }
         self.update_checking = true;
-        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = bananalyst_core::update::check_latest_release(&net, env!("CARGO_PKG_VERSION"));
-            let _ = tx.send(Bg::UpdateChecked { manual, result });
-            ctx2.request_repaint();
-        });
+        let net = self.engine.net.clone();
+        self.in_background(
+            "The update check",
+            move || bananalyst_core::update::check_latest_release(&net, env!("CARGO_PKG_VERSION")),
+            move |result| Bg::UpdateChecked { manual, result },
+        );
     }
 
     /// Refresh the sidecar lock heartbeat and watch for unexpected external
@@ -1339,19 +1346,15 @@ impl App {
 
     /// Open a case protected by its own passphrase (cases from Phase 1).
     pub fn start_open(&mut self, path: PathBuf, passphrase: String, remember: bool) {
-        let tx = self.bg_tx.clone();
         self.busy = Some("Unlocking the case\u{2026}".into());
-        std::thread::spawn(move || {
-            let r = casefile::open_path(&path, &passphrase).map(|(c, k)| (c, Protection::Key(k), path.clone())).map_err(|e| e.to_string());
-            if r.is_ok() && bananalyst_core::casefile::normalise_recovery_key(&passphrase).is_none() {
-                if remember {
-                    let _ = prefs::set_case_passphrase(&path, &passphrase);
-                } else {
-                    let _ = prefs::forget_case_passphrase(&path);
-                }
+        let work = move || {
+            let (case, key) = casefile::open_path(&path, &passphrase).map_err(|e| e.to_string())?;
+            if casefile::normalise_recovery_key(&passphrase).is_none() {
+                let _ = if remember { prefs::set_case_passphrase(&path, &passphrase) } else { prefs::forget_case_passphrase(&path) };
             }
-            let _ = tx.send(Bg::Opened(Box::new(r)));
-        });
+            Ok((case, Protection::Key(key), path))
+        };
+        self.in_background("Opening the case", work, |r| Bg::Opened(Box::new(r)));
     }
 
     /// Try unlocking the master key lazily from the OS Keychain when the
@@ -1363,11 +1366,7 @@ impl App {
         if then_open.is_some() {
             self.busy = Some("Unlocking\u{2026}".into());
         }
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let r = MasterKey::unlock(&block, &secret).map_err(|e| e.to_string());
-            let _ = tx.send(Bg::MasterUnlocked(r, then_open));
-        });
+        self.in_background("Unlocking", move || MasterKey::unlock(&block, &secret).map_err(|e| e.to_string()), move |r| Bg::MasterUnlocked(r, then_open));
         true
     }
 
@@ -1382,11 +1381,7 @@ impl App {
         if then_open.is_some() {
             self.busy = Some("Unlocking\u{2026}".into());
         }
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let r = MasterKey::unlock(&block, &secret).map_err(|e| e.to_string());
-            let _ = tx.send(Bg::MasterUnlocked(r, then_open));
-        });
+        self.in_background("Unlocking", move || MasterKey::unlock(&block, &secret).map_err(|e| e.to_string()), move |r| Bg::MasterUnlocked(r, then_open));
     }
 
     /// Protect the open case with the master passphrase (set it up first if
@@ -2187,7 +2182,7 @@ impl App {
                     None => self.toast("Saved your version to disk.", Tone::Info),
                 }
             }
-            Action::CheckUpdates { manual } => self.start_update_check(manual, ctx),
+            Action::CheckUpdates { manual } => self.start_update_check(manual),
             Action::QuickStart => self.dialog = Some(Dialog::QuickStart),
             Action::ReportIssue => self.dialog = Some(Dialog::ReportIssue),
             Action::CopySystemInfo => {
@@ -2696,7 +2691,7 @@ impl App {
                 self.assistant.selected_evidence = Some(ev_id);
                 let job = self.case().map(|c| bananalyst_core::ai::build_extract_job(c, self.prefs.ai.clone(), self.mask_cards, ev_id));
                 if let Some(j) = job {
-                    self.start_ai_job("Extracting entities & links", j, ctx);
+                    self.start_ai_job("Extracting entities & links", j);
                 }
             }
             Action::AiDraftClaims { evidence_ids, entity_ids, hypothesis_id } => {
@@ -2706,7 +2701,7 @@ impl App {
                     bananalyst_core::ai::build_claims_job(c, self.prefs.ai.clone(), self.mask_cards, &evidence_ids, &entity_ids, hypothesis_id)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Drafting cited claims", j, ctx);
+                    self.start_ai_job("Drafting cited claims", j);
                 }
             }
             Action::AiProposePlan { entity_ids, evidence_id } => {
@@ -2736,7 +2731,7 @@ impl App {
                     )
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Proposing lookup plan", j, ctx);
+                    self.start_ai_job("Proposing lookup plan", j);
                 }
             }
             Action::AiTranslate { evidence_id, target_language } => {
@@ -2747,7 +2742,7 @@ impl App {
                     bananalyst_core::ai::build_translate_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, &target_language)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Translating evidence", j, ctx);
+                    self.start_ai_job("Translating evidence", j);
                 }
             }
             Action::AiStressTestClaim(claim_id) => {
@@ -2757,7 +2752,7 @@ impl App {
                     bananalyst_core::ai::build_stress_test_claim_job(c, self.prefs.ai.clone(), self.mask_cards, claim_id)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Stress-testing claim (SIFT)", j, ctx);
+                    self.start_ai_job("Stress-testing claim (SIFT)", j);
                 }
             }
             Action::AiAppendStressTestToNotes => {
@@ -2827,7 +2822,7 @@ impl App {
                     )
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Working on request", j, ctx);
+                    self.start_ai_job("Working on request", j);
                 }
             }
             Action::AiRunSearch { user_message, queries } => {
@@ -2838,7 +2833,7 @@ impl App {
                     bananalyst_core::ai::build_analyze_search_job(c, self.prefs.ai.clone(), self.mask_cards, &user_message, queries, &sel_ents)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Searching & summarizing", j, ctx);
+                    self.start_ai_job("Searching & summarizing", j);
                 }
             }
             Action::AiQueueChatEntities(turn_idx) => {
@@ -3446,14 +3441,15 @@ impl App {
             return;
         };
         let Some(sha) = case.evidence_item(evidence_id).map(|e| e.sha256.clone()) else { return };
-        let (net, tx, opening) = (self.engine.net.clone(), self.bg_tx.clone(), self.openings);
-        std::thread::spawn(move || {
-            let result = capture::timestamp_evidence_hash(&net, &tsa_url, &sha);
-            let _ = tx.send(Bg::ForCase { opening, work: CaseWork::Timestamped { evidence_id, result } });
-        });
+        let (net, opening) = (self.engine.net.clone(), self.openings);
+        self.in_background(
+            "The time-stamp",
+            move || capture::timestamp_evidence_hash(&net, &tsa_url, &sha),
+            move |result| Bg::ForCase { opening, work: CaseWork::Timestamped { evidence_id, result } },
+        );
     }
 
-    fn start_ai_job(&mut self, label: &str, job: Result<bananalyst_core::ai::AiJob, bananalyst_core::ai::AiError>, ctx: &egui::Context) {
+    fn start_ai_job(&mut self, label: &str, job: Result<bananalyst_core::ai::AiJob, bananalyst_core::ai::AiError>) {
         let job = match job {
             Ok(j) => j,
             Err(e) => {
@@ -3499,19 +3495,16 @@ impl App {
         self.assistant.started_at = Some(Instant::now());
         self.assistant.live_phase = format!("Starting {label}...");
         self.assistant.last_error = None;
-        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        let (net, tx, ctx) = (self.engine.net.clone(), self.bg_tx.clone(), self.ctx.clone());
+        let work = move || {
             let transport = bananalyst_core::ai::HttpTransport { net: &net, cancel: Some(cancel) };
-            let tx_prog = tx.clone();
-            let ctx_prog = ctx2.clone();
-            let result = bananalyst_core::ai::execute_job_with(&job, &transport, Some(&net), api_key.as_deref(), &|progress| {
-                let _ = tx_prog.send(Bg::AiProgress { seq, progress });
-                ctx_prog.request_repaint();
+            bananalyst_core::ai::execute_job_with(&job, &transport, Some(&net), api_key.as_deref(), &|progress| {
+                let _ = tx.send(Bg::AiProgress { seq, progress });
+                ctx.request_repaint();
             })
-            .map_err(|e| e.to_string());
-            let _ = tx.send(Bg::AiFinished { seq, result });
-            ctx2.request_repaint();
-        });
+            .map_err(|e| e.to_string())
+        };
+        self.in_background("The assistant", work, move |result| Bg::AiFinished { seq, result });
     }
 
     /// Text for a report or an interoperability export: payment card numbers
@@ -3640,16 +3633,13 @@ impl App {
         let r = capture::begin_web_capture(&mut doc.case, url);
         self.mark_dirty();
         let ticket = r.map_err(|e| e.to_string())?;
-        let (net, tx, opening) = (self.engine.net.clone(), self.bg_tx.clone(), self.openings);
+        let (net, opening) = (self.engine.net.clone(), self.openings);
         self.busy = Some(format!("Capturing {}\u{2026}", ticket.url));
-        std::thread::spawn(move || {
-            let r = capture::fetch_web_capture(&net, &ticket);
-            let _ = tx.send(Bg::ForCase { opening, work: CaseWork::Captured(r) });
-        });
+        self.in_background("The capture", move || capture::fetch_web_capture(&net, &ticket), move |r| Bg::ForCase { opening, work: CaseWork::Captured(r) });
         Ok(())
     }
 
-    pub fn start_rendered_capture(&mut self, url: &str, take_screenshot: bool, sign_c2pa: bool, ctx: &egui::Context) -> Result<(), String> {
+    pub fn start_rendered_capture(&mut self, url: &str, take_screenshot: bool, sign_c2pa: bool) -> Result<(), String> {
         let browser = bananalyst_core::web_capture::resolve_browser(self.prefs.capture_browser_path.as_deref())
             .ok_or_else(|| "No Chrome, Brave, Chromium, Edge, or Vivaldi browser was found. Set a custom browser path in Settings or use Zero-script raw HTTP.".to_string())?;
         let (r, proxy_url, user_agent, analyst) = {
@@ -3685,13 +3675,13 @@ impl App {
             timeout_secs: 60,
             allow_loopback_for_tests: false,
         };
-        let (net, tx, ctx2, opening) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone(), self.openings);
+        let (net, opening) = (self.engine.net.clone(), self.openings);
         self.busy = Some(format!("Preserving {} ({})\u{2026}", ticket.url, browser.name));
-        std::thread::spawn(move || {
-            let r = bananalyst_core::web_capture::fetch_rendered_web_capture(&net, &ticket, &opts);
-            let _ = tx.send(Bg::ForCase { opening, work: CaseWork::RenderedCaptured(Box::new(r)) });
-            ctx2.request_repaint();
-        });
+        self.in_background(
+            "The capture",
+            move || bananalyst_core::web_capture::fetch_rendered_web_capture(&net, &ticket, &opts),
+            move |r| Bg::ForCase { opening, work: CaseWork::RenderedCaptured(Box::new(r)) },
+        );
         Ok(())
     }
 

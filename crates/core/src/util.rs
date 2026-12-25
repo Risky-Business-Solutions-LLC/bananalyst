@@ -108,6 +108,16 @@ pub fn sanitize_display(s: &str) -> String {
         .collect()
 }
 
+/// Do work that depends on something from outside (an answer, a file), so that
+/// a panic in it becomes an error like any other. `what` starts the message.
+pub fn guarded<T>(what: &str, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let detail = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        Err(format!("{what} stopped because of an internal error ({})", shorten(&detail, 200)))
+    })
+}
+
 /// Make a string safe for use as a single file name component.
 pub fn safe_file_name(s: &str) -> String {
     let cleaned: String = s
@@ -167,6 +177,18 @@ pub fn reject_duplicate_json_keys(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_in_guarded_work_is_an_error_like_any_other() {
+        assert_eq!(guarded("The work", || Ok(3)), Ok(3));
+        assert_eq!(guarded::<()>("The work", || Err("no answer".into())), Err("no answer".into()));
+        let fault = guarded::<()>("The work", || {
+            let nothing: Option<u8> = None;
+            nothing.expect("a made-up\n fault");
+            Ok(())
+        });
+        assert_eq!(fault, Err("The work stopped because of an internal error (a made-up fault)".into()));
+    }
     use serde_json::json;
 
     #[test]

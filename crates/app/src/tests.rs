@@ -759,3 +759,16 @@ fn renaming_a_case_while_it_is_being_saved_does_not_stop_saving() {
     hidden.sort();
     assert_eq!(hidden, [".After.bcase.lock"]);
 }
+
+#[test]
+fn a_fault_in_background_work_ends_as_an_error() {
+    let mut h = window();
+    let app = h.state_mut();
+    // What a web capture does, when reading the page stumbles over a fault.
+    app.busy = Some("Capturing\u{2026}".into());
+    let opening = app.doc.as_ref().unwrap().opening;
+    app.in_background("The capture", || panic!("a made-up fault"), move |r| Bg::ForCase { opening, work: CaseWork::Captured(r) });
+    wait_until(app, |app| app.busy.is_none());
+    let (text, tone) = last_toast(app);
+    assert!(text.contains("internal error (a made-up fault)") && tone == Tone::Problem, "{text}");
+}

@@ -10,6 +10,7 @@ use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::extract::ExtractOptions;
 use bananalyst_core::import::{self, CsvPlan};
 use bananalyst_core::model::*;
+use bananalyst_core::util::guarded;
 use bananalyst_core::{capture, tools};
 use eframe::egui::{self, RichText};
 use egui_phosphor::regular as icon;
@@ -646,7 +647,7 @@ impl Dialog {
                     }) {
                         Choice::Primary => {
                             *error = None;
-                            app.start_change_master_passphrase(current.clone(), new1.clone(), *update_keychain, ctx);
+                            app.start_change_master_passphrase(current.clone(), new1.clone(), *update_keychain);
                         }
                         Choice::Cancel => keep = false,
                         Choice::None => {}
@@ -783,7 +784,7 @@ impl Dialog {
                         Choice::Primary => {
                             let res = match *mode {
                                 CaptureMode::RawHttp => app.start_capture(url),
-                                CaptureMode::RenderedWacz => app.start_rendered_capture(url, *take_screenshot, *sign_c2pa, ctx),
+                                CaptureMode::RenderedWacz => app.start_rendered_capture(url, *take_screenshot, *sign_c2pa),
                             };
                             match res {
                                 Ok(()) => keep = false,
@@ -2263,7 +2264,7 @@ impl Dialog {
                                         });
                                         let ctx2 = ctx.clone();
                                         std::thread::spawn(move || {
-                                            let res = bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string());
+                                            let res = guarded("The test", || bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string()));
                                             *slot.lock().expect("ai probe lock") = Some(res);
                                             ctx2.request_repaint();
                                         });
@@ -2568,7 +2569,7 @@ fn render_connection_test(
         let (net, kind) = (app.engine.net.clone(), l.spec().accepts.first().copied().unwrap_or(EntityKind::Other));
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let r = l.run_one(&RunInput::new(None, kind, sample), &net);
+            let r = bananalyst_core::lookup::run_guarded(l.as_ref(), &RunInput::new(None, kind, sample), &net);
             *s.lock().expect("slot") = Some(match r {
                 Ok(o) => format!("OK: connected ({} results, {} responses)", o.results.len(), o.evidence.len()),
                 Err(e) => format!("Failed: {e}"),
