@@ -713,6 +713,10 @@ pub struct Relationship {
 /// part of its amount, and the party on the other side: "500 USDC to <address>".
 pub const AMOUNT_PART: &str = "amount.part";
 
+/// The property of a link that says when, as a year or month, for sources that
+/// know no day: "2018".
+pub const PERIOD: &str = "period";
+
 /// The number in such a part, and the other party.
 fn amount_part(p: &Property) -> Option<(&str, &str)> {
     let (number, rest) = p.value.split_once(' ').filter(|_| p.key == AMOUNT_PART)?;
@@ -754,9 +758,10 @@ impl Relationship {
     /// amount names its parts, another list may show other parts of it.
     pub fn same_fact(&self, other: &Relationship, in_transaction: bool) -> bool {
         let in_parts = |r: &Relationship| r.properties.iter().any(|p| amount_part(p).is_some());
+        let period = |r: &Relationship| r.properties.iter().find(|p| p.key == PERIOD).map(|p| p.value.clone());
         match (&self.amount, &other.amount) {
             (Some(a), Some(b)) if in_transaction => a == b || (a.asset == b.asset && (in_parts(self) || in_parts(other))),
-            (a, b) => a == b && self.occurred_at == other.occurred_at,
+            (a, b) => a == b && self.occurred_at == other.occurred_at && period(self) == period(other),
         }
     }
 

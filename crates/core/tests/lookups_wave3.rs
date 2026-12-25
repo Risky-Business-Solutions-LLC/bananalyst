@@ -4,9 +4,12 @@
 //! documented-schema payloads for key-gated community APIs, plus negative,
 //! malformed, and hostile-input controls.
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 
+use bananalyst_core::case::Case;
 use bananalyst_core::lookup::community_intel::*;
 use bananalyst_core::lookup::open_intel::*;
 use bananalyst_core::lookup::{Draft, Lookup, Registry};
@@ -113,11 +116,11 @@ fn littlesis_parses_real_exxonmobil_search_and_relationships_fixtures() {
     assert!(has_entity(&ds, EntityKind::Organisation, "ExxonMobil"));
     assert!(has_entity(&ds, EntityKind::Domain, "exxonmobil.com"));
     assert!(has_entity(&ds, EntityKind::CompanyNumber, "0000034088"));
-    let (eid, kind, name) = top.expect("top match");
-    assert_eq!(eid, 2);
-    assert_eq!(kind, EntityKind::Organisation);
+    let top = top.expect("top match");
+    assert_eq!((top.0, top.1), (2, EntityKind::Organisation));
 
-    let rels = littlesis_rels_parse(&fixture_json("littlesis_rels.json"), kind, &name, 20);
+    let (rels, more) = littlesis_rels_parse(&fixture_json("littlesis_rels.json"), &top, 20);
+    assert_eq!((rels.len(), more), (20, true));
     assert!(has_entity(&rels, EntityKind::Organisation, "National Association of Manufacturers"));
 
     // End-to-end offline seeded run (search + relationships) & negative control.
@@ -132,6 +135,64 @@ fn littlesis_parses_real_exxonmobil_search_and_relationships_fixtures() {
     assert_eq!(out.evidence.len(), 2);
     assert!(LittleSis::new().run_one(&RunInput::new(None, EntityKind::Person, "a"), &Net::offline()).is_err());
     assert!(littlesis_search_parse(&json!({}), &input, 5).0.is_empty());
+}
+
+/// The links in a case, as "from > kind > to".
+fn links(case: &Case) -> Vec<String> {
+    let name = |id| case.entity(id).unwrap().value.clone();
+    case.relationships.iter().map(|r| format!("{} > {} > {}", name(r.from), r.kind, name(r.to))).collect()
+}
+
+#[test]
+fn littlesis_reads_both_sides_of_a_relationship() {
+    let answers = [
+        ("https://littlesis.org/api/entities/search?q=ExxonMobil".to_string(), fixture_json("littlesis_search.json")),
+        ("https://littlesis.org/api/entities/2/relationships?page=1".to_string(), fixture_json("littlesis_rels.json")),
+    ];
+    let mut case = Case::new("Power map", "S.A.");
+    let notes = common::look_up(&mut case, "littlesis", EntityKind::Organisation, "ExxonMobil", &answers).unwrap();
+    let links = links(&case);
+    // Most relationships have the company as their second party.
+    for expected in [
+        "ExxonMobil > donated_to > National Association of Manufacturers",
+        "Chris Carr > position_at > ExxonMobil",
+        "Arjuna Capital > owner_of > ExxonMobil",
+        "ExxonMobil > owner_of > Pioneer Natural Resources Company",
+    ] {
+        assert!(links.iter().any(|l| l == expected), "{expected} is missing: {links:#?}");
+    }
+    assert!(notes.contains("more relationships of ExxonMobil than the 20 added here"), "{notes}");
+}
+
+#[test]
+fn littlesis_keeps_repeated_donations_and_people_of_one_name_apart() {
+    let row = |first: (u64, &str), second: (u64, &str), category: u64, amount: Option<u64>, start: Option<&str>| {
+        let url = |(id, name): (u64, &str)| format!("https://littlesis.org/{}/{id}-{}", if id < 100 { "org" } else { "person" }, name.replace(' ', "_"));
+        json!({"attributes": {"entity1_id": first.0, "entity2_id": second.0, "category_id": category, "amount": amount, "currency": amount.map(|_| "usd"), "start_date": start},
+               "entity": url(first), "related": url(second)})
+    };
+    let (company, party) = ((7, "Harbor Lane"), (8, "Harbor Party"));
+    let rows = json!({"meta": {"pageCount": 1}, "data": [
+        row(company, party, 5, Some(50000), Some("2018-00-00")),
+        row(company, party, 5, Some(50000), Some("2019-00-00")),
+        row(company, party, 5, Some(7000), Some("2019-03-02")),
+        row((101, "Jane Roe"), company, 1, None, None),
+        row((102, "Jane Roe"), company, 10, None, None),
+        row((9, "Somebody Else"), party, 5, Some(1), None),
+    ]});
+    let answers = [
+        ("https://littlesis.org/api/entities/search?q=Harbor%20Lane".to_string(), json!({"data": [{"id": 7, "attributes": {"name": "Harbor Lane", "primary_ext": "Org"}}]})),
+        ("https://littlesis.org/api/entities/7/relationships?page=1".to_string(), rows),
+    ];
+    let mut case = Case::new("Power map", "S.A.");
+    for _ in 0..2 {
+        let notes = common::look_up(&mut case, "littlesis", EntityKind::Organisation, "Harbor Lane", &answers).unwrap();
+        assert_eq!(notes, "");
+    }
+    let donations: Vec<_> = case.relationships.iter().filter_map(|r| r.amount.as_ref()).map(|a| format!("{} {}", a.value, a.asset)).collect();
+    assert_eq!(donations, ["50000 USD", "50000 USD", "7000 USD"]);
+    let links = links(&case);
+    assert_eq!(links[3..], ["Jane Roe (LittleSis 101) > position_at > Harbor Lane", "Jane Roe (LittleSis 102) > owner_of > Harbor Lane"]);
 }
 
 #[test]

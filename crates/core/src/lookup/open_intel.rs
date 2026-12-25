@@ -296,44 +296,72 @@ pub fn littlesis_search_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec
     (out, top)
 }
 
-pub fn littlesis_rels_parse(v: &Value, anchor_kind: EntityKind, anchor_name: &str, limit: usize) -> Vec<Draft> {
-    let Some(items) = v["data"].as_array() else { return Vec::new() };
-    let anchor_ref = EntityRef::Key { kind: anchor_kind, value: anchor_name.to_string() };
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    for rel in items.iter().take(limit.clamp(1, 20)) {
+/// The relationships of one LittleSis entity, and whether it has more than
+/// these. A relationship goes from its first party ("entity" in the answer) to
+/// its second ("related"), and the anchor can be either of them.
+pub fn littlesis_rels_parse(v: &Value, anchor: &(u64, EntityKind, String), limit: usize) -> (Vec<Draft>, bool) {
+    struct Party<'a> {
+        attrs: &'a Value,
+        id: u64,
+        kind: EntityKind,
+        name: String,
+        direction: Direction,
+    }
+    let (anchor_id, anchor_kind, anchor_name) = anchor;
+    let mut parties: Vec<Party> = Vec::new();
+    for rel in v["data"].as_array().into_iter().flatten() {
         let attrs = &rel["attributes"];
-        let Some(rel_url) = non_empty(rel, "related") else { continue };
-        let Some((rkind, rname)) = littlesis_rel_from_url(rel_url) else { continue };
-        let cat = attrs["category_id"].as_u64().unwrap_or(12);
-        let link = littlesis_category_link(cat);
-        if !seen.insert((rkind, rname.to_ascii_lowercase(), link)) {
-            continue;
-        }
-        let desc = non_empty(attrs, "description")
-            .or_else(|| non_empty(attrs, "description1"))
+        let (Some(first), Some(second)) = (attrs["entity1_id"].as_u64(), attrs["entity2_id"].as_u64()) else { continue };
+        let (id, url, direction) = match (first == *anchor_id, second == *anchor_id) {
+            (true, false) => (second, "related", Direction::Incoming),
+            (false, true) => (first, "entity", Direction::Outgoing),
+            _ => continue,
+        };
+        let Some((kind, name)) = non_empty(rel, url).and_then(littlesis_rel_from_url) else { continue };
+        parties.push(Party { attrs, id, kind, name, direction });
+    }
+    let limit = limit.clamp(1, 20);
+    let more = parties.len() > limit || v["meta"]["pageCount"].as_u64().is_some_and(|n| n > 1);
+    parties.truncate(limit);
+
+    // Two parties of one name stay two items.
+    let mut named: Vec<(u64, &str)> = parties.iter().map(|p| (p.id, p.name.as_str())).chain([(*anchor_id, anchor_name.as_str())]).collect();
+    named.sort();
+    named.dedup();
+    let names: Vec<&str> = named.into_iter().map(|(_, name)| name).collect();
+
+    let anchor_ref = EntityRef::Key { kind: *anchor_kind, value: anchor_name.clone() };
+    let mut out = Vec::new();
+    for p in &parties {
+        let link = littlesis_category_link(p.attrs["category_id"].as_u64().unwrap_or(12));
+        let desc = non_empty(p.attrs, "description")
+            .or_else(|| non_empty(p.attrs, "description1"))
             .unwrap_or(link);
-        let mut d = Draft::entity(rkind, &rname)
-            .link(link, Direction::Incoming, anchor_ref.clone())
+        let mut d = Draft::entity(p.kind, &own_name(&p.name, &format!("LittleSis {}", p.id), &names, same_name(p.kind)))
+            .link(link, p.direction, anchor_ref.clone())
+            .prop("littlesis.id", &p.id.to_string())
             .prop("littlesis.relationship", &crate::util::shorten(desc, 200))
             .prop("source", "LittleSis")
             .quote(&crate::util::shorten(desc, 220));
-        if let Some(sd) = non_empty(attrs, "start_date") {
-            d = set_occurred_at(d, sd);
-        }
-        if let Some(amt) = attrs["amount"].as_i64().filter(|&a| a > 0) {
-            let cur = non_empty(attrs, "currency").unwrap_or("USD");
-            if let ProposedItem::Entity { links, .. } = &mut d.item {
-                if let Some(l) = links.last_mut() {
+        let start = non_empty(p.attrs, "start_date").unwrap_or("");
+        d = set_occurred_at(d, start);
+        if let ProposedItem::Entity { links, .. } = &mut d.item {
+            if let Some(l) = links.last_mut() {
+                // "2018-06-00" is June 2018, and "2018-00-00" the year.
+                if !start.is_empty() && !is_iso_date(start) {
+                    l.properties.push((PERIOD.into(), start.trim_end_matches("-00").to_string()));
+                }
+                if let Some(amt) = p.attrs["amount"].as_i64().filter(|&a| a > 0) {
                     l.properties.push(("amount.value".into(), amt.to_string()));
-                    l.properties.push(("amount.asset".into(), cur.to_string()));
+                    l.properties.push(("amount.asset".into(), non_empty(p.attrs, "currency").unwrap_or("USD").to_ascii_uppercase()));
                 }
             }
         }
-        out.push(d);
+        if !out.contains(&d) {
+            out.push(d);
+        }
     }
-    out
+    (out, more)
 }
 
 impl Lookup for LittleSis {
@@ -358,15 +386,18 @@ impl Lookup for LittleSis {
         for d in drafts {
             out.results.push(d.evidence(ev));
         }
-        if let Some((eid, kind, name)) = top {
+        if let Some(anchor) = top {
+            let (eid, _, name) = &anchor;
             let rurl = format!("https://littlesis.org/api/entities/{eid}/relationships?page=1");
             if let Ok(rr) = net.get(&self.spec.source, &rurl, "application/json", self.spec.min_interval) {
                 if rr.status == 200 {
                     if let Ok(rv) = parse_json(&rr, "LittleSis relationships") {
                         let ev2 = out.add_evidence(RawEvidence::from_http(&format!("LittleSis relationships for {name} (#{eid})"), &rr));
-                        for d in littlesis_rels_parse(&rv, kind, &name, result_limit()) {
-                            out.results.push(d.evidence(ev2));
+                        let (drafts, more) = littlesis_rels_parse(&rv, &anchor, result_limit());
+                        if more {
+                            out.notes.push(format!("LittleSis lists more relationships of {name} than the {} added here: https://littlesis.org/entities/{eid}", drafts.len()));
                         }
+                        out.results.extend(drafts.into_iter().map(|d| d.evidence(ev2)));
                     }
                 }
             }
