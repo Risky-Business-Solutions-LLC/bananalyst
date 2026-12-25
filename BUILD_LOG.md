@@ -751,5 +751,6 @@ Old cases load unchanged. Amounts, sources and ship details that an old case alr
 * The same tests as a Windows program under Wine: **406 pass**, 0 fail. Some tests are for one system only.
 * Every fix was taken out again to see its test fail. No test covers that Windows opens no console windows for tools, nor the variables `SystemRoot` (Wine sets it anyway), `PATHEXT` and `PROCESSOR_ARCHITECTURE`.
 * With the Windows program under Wine, the app's installer installed yt-dlp from the internet, found it and ran it.
-* Not tried against the real service: the Ethereum lookups, the ship lookup (needs a token) and the cloud models (needs a key). Their tests use a stand-in server or saved answers.
+* Changed lookups tried against the real services: SEC EDGAR, GLEIF, the French and Norwegian registers, LittleSis, ProPublica, Solana and Tron.
+* Not tried there: the Ethereum lookups, the US lobbying and campaign finance registers, the lookups that need a key (OpenSanctions, OCCRP Aleph, UK Companies House, Global Fishing Watch, Solscan) and the cloud models. Their tests use a stand-in server or saved answers.
 * `cargo build --release`: 0 warnings.
