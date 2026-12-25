@@ -1541,7 +1541,11 @@ impl Dialog {
                     }
                 }
                 Dialog::Plugins(st) => {
-                    keep = plugins::show(app, ui, st);
+                    // Without this, the list would keep the height that a new window has.
+                    ui.set_max_height(ctx.content_rect().height() - 3.0 * style::tokens::SP6);
+                    // The form for a new tool can be longer than the screen. The lists scroll by themselves.
+                    let form = st.tab == 1;
+                    keep = egui::ScrollArea::new([false, form]).show(ui, |ui| plugins::show(app, ui, st)).inner;
                 }
                 Dialog::About => {
                     ui.horizontal(|ui| {

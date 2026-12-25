@@ -653,7 +653,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                     let m = &e.manifest;
                     style::inset(&p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let mut on = e.enabled;
                             if ui.checkbox(&mut on, RichText::new(&m.name).strong()).on_hover_text("Offer this tool in lookup menus").changed() {
                                 app.prefs.tool_enabled.insert(m.id.clone(), on);
@@ -719,9 +719,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                 st.message = Some(format!("Documentation address copied: {}", m.docs));
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Runs: {}", m.command_line())).small().monospace().color(c(p.text_muted)));
-                        });
+                        ui.add(egui::Label::new(RichText::new(format!("Runs: {}", m.command_line())).small().monospace().color(c(p.text_muted))).wrap());
                         if let Some(spec) = &m.key {
                             let sec_name = KeySpec::secret_name(&m.id);
                             let saved = app.prefs.saved_keys.contains(&sec_name) || app.loaded_keys.contains_key(&sec_name);

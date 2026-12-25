@@ -22,6 +22,7 @@ use egui_kittest::Harness;
 
 use crate::app::{Action, App, Bg, CaseWork, DemoOpts, InspectorTab, Tone, View};
 use crate::dialogs::Dialog;
+use crate::plugins::ToolStatus;
 
 const TOR: &str = "socks5h://127.0.0.1:9050";
 
@@ -943,4 +944,28 @@ fn the_report_shows_names_as_they_are() {
     h.get_by_label_contains("john_ [*] \u{2014} grade ");
     assert!(h.query_all_by_label("Case_ #1").any(|n| n.accesskit_node().role() == Role::Label));
     assert_eq!(h.query_all_by_label_contains("\\").count(), 0);
+}
+
+#[test]
+fn the_tools_window_fits_its_content_and_the_screen() {
+    let mut h = window();
+    let app = h.state_mut();
+    app.dialog = Some(Dialog::Plugins(Default::default()));
+    let program = "/Users/analyst/Library/Application Support/Bananalyst/tools/sherlock/venv/bin/sherlock";
+    app.tools.entries[0].status = ToolStatus::Installed(program.into());
+    app.tools.entries[0].shipped = false;
+    h.run_steps(2);
+    h.get_by_label_contains(program);
+    for tab in ["Command-line tools", "Add your own tool"] {
+        h.get_by_label(tab).click();
+        h.run_steps(2);
+        for (screen, height) in [(egui::vec2(1440.0, 900.0), 650.0..900.0), (egui::vec2(1060.0, 660.0), 500.0..660.0)] {
+            h.set_size(screen);
+            h.run_steps(4);
+            let window = h.ctx.memory(|m| m.area_rect("dialog")).unwrap();
+            assert!(height.contains(&window.height()), "{tab}: {} high on a screen of {}", window.height(), screen.y);
+            let (left, right) = (h.get_by_label("Command-line tools").rect().left() - window.left(), window.right() - h.get_by_label("Done").rect().right());
+            assert!((left - right).abs() < 2.0, "{tab}: {left} on the left, {right} on the right");
+        }
+    }
 }
