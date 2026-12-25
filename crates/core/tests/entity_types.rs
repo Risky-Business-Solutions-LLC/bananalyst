@@ -278,6 +278,34 @@ fn card_numbers_are_masked_for_reports_and_nothing_else() {
     }
 }
 
+/// One in ten German mobile numbers has the length and the check digit of a
+/// Visa card. The "+" tells them apart.
+#[test]
+fn a_phone_number_with_a_plus_is_no_card() {
+    use bananalyst_core::extract::{extract, mask_cards_in};
+    for (text, phone) in [
+        ("Call +4915123456787 tonight", "+4915123456787"),
+        ("Call +49 151 2345 6787 tonight", "+4915123456787"),
+        ("(+49-1512-3456787)", "+4915123456787"),
+        ("tel:+4366412345671", "+4366412345671"),
+        ("+4917012345675", "+4917012345675"),
+    ] {
+        let found: Vec<(EntityKind, String)> = extract(text).into_iter().map(|f| (f.found.entity_kind(), f.value)).collect();
+        assert_eq!(found, [(EntityKind::PhoneNumber, phone.to_string())], "{text}");
+        assert_eq!(mask_cards_in(text), text);
+    }
+    // Without the plus it could be a card, and it is masked to be safe. So is a
+    // number too long for a phone, and one after a "+" that stands for a space.
+    for (text, masked) in [
+        ("Paid with 4915123456787.", "Paid with 491512XXX6787."),
+        ("Paid with +4111 1111 1111 1111.", "Paid with +411111XXXXXX1111."),
+        ("https://shop.example/?q=amex+378282246310005&x=1", "https://shop.example/?q=amex+378282XXXXX0005&x=1"),
+        ("4111111111111111, 5555 5555 5555 4444", "411111XXXXXX1111, 555555XXXXXX4444"),
+    ] {
+        assert_eq!(mask_cards_in(text), masked);
+    }
+}
+
 #[test]
 fn the_case_keeps_the_full_card_number() {
     let mut c = Case::new("T", "S.A.");

@@ -496,19 +496,33 @@ pub fn mask_card(number: &str) -> String {
     format!("{}{}{}", &d[..6], "X".repeat(d.len() - 10), &d[d.len() - 4..])
 }
 
-/// Every payment card number in `text` (with or without spaces or dashes)
-/// replaced by its masked form. Other digit runs are left alone: a run is
-/// masked only if a card network's prefix, length and Luhn check all match.
+/// Whether a number is written as an international phone number: after a "+"
+/// and with at most 15 digits (E.164). One in ten German mobile numbers passes
+/// for a Visa card otherwise. A "+" right after a letter or a digit stands for
+/// a space, as in the web address "?q=card+4111...".
+fn is_international_phone(text: &str, number: regex::Match) -> bool {
+    let digits = number.as_str().bytes().filter(u8::is_ascii_digit).count();
+    let before = text[..number.start()].strip_suffix('+');
+    digits <= 15 && before.is_some_and(|b| !b.ends_with(char::is_alphanumeric))
+}
+
+/// The payment card numbers in a text, with or without spaces or dashes: digit
+/// runs for which a card network's prefix, length and Luhn check all match.
+fn cards_in(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    CARD.find_iter(text).filter(|m| card_brand(m.as_str()).is_some() && !is_international_phone(text, *m))
+}
+
+/// Every payment card number in `text` replaced by its masked form. Other digit
+/// runs are left alone.
 pub fn mask_cards_in(text: &str) -> String {
-    CARD.replace_all(text, |c: &regex::Captures| {
-        let m = &c[0];
-        if card_brand(m).is_some() {
-            mask_card(m)
-        } else {
-            m.to_string()
-        }
-    })
-    .into_owned()
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for m in cards_in(text) {
+        out.push_str(&text[done..m.start()]);
+        out.push_str(&mask_card(m.as_str()));
+        done = m.end();
+    }
+    out + &text[done..]
 }
 
 /// ISIN (ISO 6166): two letters, nine characters, a Luhn check digit over
@@ -823,8 +837,8 @@ pub fn extract_with(text: &str, opts: &ExtractOptions) -> Vec<Extracted> {
         }
     }
     // Payment cards, before phone numbers can take their digits.
-    for m in CARD.find_iter(t) {
-        if !overlaps(&claimed, m.start(), m.end()) && card_brand(m.as_str()).is_some() {
+    for m in cards_in(t) {
+        if !overlaps(&claimed, m.start(), m.end()) {
             let d: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             push(&mut found, Found::Card, d, m.start(), m.end());
             claimed.push((m.start(), m.end()));
