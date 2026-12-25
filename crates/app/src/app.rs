@@ -234,6 +234,7 @@ pub enum CaseWork {
 }
 
 struct SaveJob {
+    opening: u64,
     case: Case,
     protection: Protection,
     path: PathBuf,
@@ -260,7 +261,7 @@ impl SaveWorker {
                 let chain = job.case.audit.verify_from(job.verified_audit_len).map_err(|e| e.to_string());
                 let audit_len = job.case.audit.len();
                 let _ = bg_tx.send(Bg::Saved {
-                    path: job.path,
+                    opening: job.opening,
                     epoch: job.epoch,
                     audit_len,
                     chain,
@@ -480,7 +481,7 @@ pub enum Bg {
     AiProgress { seq: u64, progress: bananalyst_core::ai::AiProgress },
     AiFinished { seq: u64, result: Result<bananalyst_core::ai::AiOutcome, String> },
     MasterUnlocked(Result<MasterKey, String>, Option<PathBuf>),
-    Saved { path: PathBuf, epoch: u64, audit_len: usize, chain: Result<(), String>, result: Result<(), String> },
+    Saved { opening: u64, epoch: u64, audit_len: usize, chain: Result<(), String>, result: Result<(), String> },
     /// The background check of installed tools has finished.
     ToolsChecked,
     /// The analyst's own tools that had never been inspected, with what
@@ -1566,9 +1567,9 @@ impl App {
                         }
                     }
                 },
-                Bg::Saved { path, epoch, audit_len, chain, result } => {
+                Bg::Saved { opening, epoch, audit_len, chain, result } => {
                     if let Some(doc) = &mut self.doc {
-                        if doc.path == path {
+                        if doc.opening == opening {
                             doc.saving = false;
                             match result {
                                 Ok(()) => {
@@ -2055,6 +2056,7 @@ impl App {
             Some(d) if d.autosave_in() == Some(Duration::ZERO) => {
                 d.saving = true;
                 Some(SaveJob {
+                    opening: d.opening,
                     case: d.case.save_snapshot(),
                     protection: d.protection.clone(),
                     path: d.path.clone(),
@@ -2938,9 +2940,17 @@ impl App {
             return;
         }
         doc.case.rename(&name);
-        // Rename the file too, if the new name is free.
+        // Rename the file too, if the new name is free. A save that is still
+        // running would write it again under the old name.
+        self.saver.wait_idle();
         let new_path = doc.path.with_file_name(format!("{}.bcase", bananalyst_core::util::safe_file_name(&name)));
         if !new_path.exists() && doc.path.exists() && std::fs::rename(&doc.path, &new_path).is_ok() {
+            casefile::release_lock(&doc.path, std::process::id());
+            let _ = casefile::acquire_lock(&new_path, std::process::id());
+            let (old_backup, new_backup) = (casefile::backup_path(&doc.path), casefile::backup_path(&new_path));
+            if old_backup.exists() && !new_backup.exists() {
+                let _ = std::fs::rename(old_backup, new_backup);
+            }
             for c in self.closed.values_mut().filter(|c| c.path == doc.path) {
                 c.path = new_path.clone();
             }

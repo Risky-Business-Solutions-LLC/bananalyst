@@ -122,12 +122,12 @@ fn protecting_a_case_also_encrypts_its_older_backups() {
     let path = dir.case("Before", "Very Private Name");
     let mut h = window_with(&path);
     let app = h.state_mut();
-    // A backup from before the case got its present name, and one next to it.
-    casefile::create_backup(&path).unwrap();
     app.rename_case("After");
     let path = app.doc.as_ref().unwrap().path.clone();
     app.save();
+    // Its own backup, and one under the name the case had before.
     let own = casefile::create_backup(&path).unwrap();
+    std::fs::copy(&own, dir.0.join("Before.bcase.bak")).unwrap();
     // Backups of another case are none of this case's business.
     let other = dir.case("Other", "Somebody Else");
     casefile::create_backup(&other).unwrap();
@@ -730,4 +730,32 @@ fn a_dialog_with_something_in_it_stays_with_its_case() {
     h.state_mut().open_path(b);
     assert_eq!(open_case(h.state()).name, "B");
     assert!(h.state().dialog.is_none());
+}
+
+#[test]
+fn renaming_a_case_while_it_is_being_saved_does_not_stop_saving() {
+    let dir = Folder::new("rename");
+    let path = dir.case("Before", "Jane");
+    let mut h = window_with(&path);
+    let app = h.state_mut();
+    casefile::create_backup(&path).unwrap();
+    let long_ago = Instant::now() - Duration::from_secs(60);
+    let autosave = |app: &mut App, person: &str| {
+        add_person(app, person);
+        app.doc.as_mut().unwrap().changed_at = long_ago;
+        app.autosave();
+        assert!(app.doc.as_ref().unwrap().saving);
+    };
+    autosave(app, "One");
+    app.rename_case("After");
+    wait_until(app, |app| !app.doc.as_ref().unwrap().saving);
+    autosave(app, "Two");
+    wait_until(app, |app| !app.doc.as_ref().unwrap().saving);
+    let everyone: Vec<String> = ["Jane", "One", "Two"].map(String::from).into();
+    let jane = vec!["Jane".to_string()];
+    assert_eq!(dir.readable(), [("After.bcase".to_string(), everyone), ("After.bcase.bak".to_string(), jane)]);
+    // The lock file has moved along, so that the old name is free again.
+    let mut hidden: Vec<String> = std::fs::read_dir(&dir.0).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    hidden.sort();
+    assert_eq!(hidden, [".After.bcase.lock"]);
 }
