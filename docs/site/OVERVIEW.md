@@ -21,7 +21,7 @@ regulatory filings or published journalism. See the [README](../../README.md).
   validation across **50 entity types**; arrange graphs with incremental force, **Sugiyama directed
   hierarchical** (with routed S-curves and shared trunks), radial, block, circular or grid layouts;
   and place cited **Claim cards** directly alongside the entities they evaluate.
-* **49 Built-in Lookups & 17 CLI Tools**: instant offline standards decoding (VIN, IMO/MMSI, IBAN,
+* **54 Built-in Lookups & 16 CLI Tools**: instant offline standards decoding (VIN, IMO/MMSI, IBAN,
   BIC, routing codes, card BIN/Luhn, E.164 phone, ISIN, Monero) plus 48 passive lookups across DNS/
   RDAP/CT/urlscan.io/RIPEstat/PeeringDB, Shodan/AbuseIPDB/GreyNoise/OTX/NVD+EPSS+KEV/abuse.ch/
   VirusTotal, GLEIF/SEC EDGAR/UK Companies House/France Annuaire/Norway Brønnøysund/EU VIES/

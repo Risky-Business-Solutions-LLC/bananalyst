@@ -96,7 +96,7 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
   Solana, Tron, Monero, smart contracts, securities/ISIN), and physical assets (vessels, aircraft,
   vehicles/VIN, real estate). Full code table in [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md).
 
-### 53 Built-in OSINT Lookups (52 Passive + 1 Active DNS)
+### 54 Built-in OSINT Lookups (53 Passive + 1 Active DNS)
 * **Offline standards decoder (zero network, Admiralty A1)**: decodes ISO 3779 vehicle VINs, ITU-R
   M.585 maritime MMSI/IMO flag states, ISO 13616 IBANs, ISO 9362 SWIFT/BICs, US ABA / IN IFSC / UK
   sort / AU BSB routing codes, ISO/IEC 7812 card BIN/Luhn (masked PAN only in evidence), E.164 phone
@@ -126,7 +126,7 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
   flows), **Smart contracts** (Blockscout + Sourcify verified ABI/source & proxy targets), **Tron**
   (TronScan TRX & TRC-20/USDT flows), **Solana** (zero-key Public JSON-RPC + optional Solscan Pro).
 
-### 17 Command-Line Tool Manifests & Custom Plugins
+### 16 Command-Line Tool Manifests & Custom Plugins
 * Ready-made manifests and parsers in *Tools > Plugins* (`Shift+⌘P` / `Ctrl+Shift+P`) for
   **Sherlock**, **Maigret**, **holehe**, **yt-dlp** (passive metadata only), **GHunt**,
   **PhoneInfoga**, **SpiderFoot**, **theHarvester**, **subfinder**, **Amass** (passive), **httpx**,
@@ -172,13 +172,13 @@ Pre-built binaries and installers for **macOS** (`.dmg`), **Linux** (`.deb` and 
 **Windows** (`.msi` and `.zip`) are built automatically by GitHub Actions on each `v*` release tag.
 See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing, verification, and privacy details.
 
-To build from source, install **Rust 1.85+** from <https://rustup.rs> (on Linux, install standard
+To build from source, install **Rust 1.95+** from <https://rustup.rs> (on Linux, install standard
 desktop headers: `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 libxkbcommon-dev libssl-dev libdbus-1-dev`):
 
 ```sh
 cargo build --release                        # binary at target/release/bananalyst
-cargo test --workspace                       # 301 automated unit, integration & UI tests
+cargo test --workspace                       # automated unit, integration & UI tests
 ./target/release/bananalyst                  # launch Bananalyst
 ./target/release/bananalyst --demo sample    # explore the fictional Harbor Lane demo case
 ```
