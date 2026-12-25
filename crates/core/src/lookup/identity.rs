@@ -15,6 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::chain::rfc3339_from_unix;
+use super::open_intel::percent_decode_utf8;
 use super::{input_ref, parse_json, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -50,10 +51,13 @@ pub fn clean_http_url(raw: &str, allow_bare_host: bool) -> Option<String> {
     if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let candidate = if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
-        format!("http://{}", &s[7..])
-    } else if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
-        format!("https://{}", &s[8..])
+    // `get`, not an index: this is a stranger's text, and position 7 or 8 can
+    // fall in the middle of a character ("日本語サイト").
+    let after = |scheme: &str| s.get(..scheme.len()).filter(|p| p.eq_ignore_ascii_case(scheme)).map(|_| &s[scheme.len()..]);
+    let candidate = if let Some(rest) = after("http://") {
+        format!("http://{rest}")
+    } else if let Some(rest) = after("https://") {
+        format!("https://{rest}")
     } else if allow_bare_host && !s.contains(':') {
         format!("https://{s}")
     } else {
@@ -414,24 +418,6 @@ pub fn gravatar_parse(v: &Value, input: &RunInput) -> Vec<Draft> {
     out
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(val);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Parse machine-readable HKP (`op=index&options=mr`) output from an OpenPGP
 /// keyserver (`pub:<fp>:<algo>:<bits>:<created>:<expires>:<flags>` and
 /// `uid:<uid>:<created>:<expires>:<flags>`).
@@ -481,7 +467,7 @@ pub fn hkp_parse(text: &str, input: &RunInput) -> Vec<Draft> {
                 out.push(d);
             }
             Some("uid") if parts.len() >= 2 => {
-                let uid = percent_decode(parts[1].trim());
+                let uid = percent_decode_utf8(parts[1].trim());
                 if let (Some(lt), Some(gt)) = (uid.rfind('<'), uid.rfind('>')) {
                     if gt > lt + 1 {
                         let email = uid[lt + 1..gt].trim().to_ascii_lowercase();

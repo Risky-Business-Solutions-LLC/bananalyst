@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::net::{Net, DESKTOP_USER_AGENT};
-use crate::util::{rfc3339, sanitize_display, shorten};
+use crate::util::{rfc3339, sanitize_display, shorten, truncate_utf8};
 
 const BROWSER_HEADERS: &[(&str, &str)] = &[
     ("User-Agent", DESKTOP_USER_AGENT),
@@ -565,11 +565,10 @@ pub fn parse_ddg_html(html: &str, limit: usize) -> Vec<SearchHit> {
             .map(|h| clean_ddg_redirect(&decode_html_entities(&h)))
             .unwrap_or_default();
 
-        let lookahead_end = after_marker[17..]
-            .find("class=\"result__a\"")
-            .map(|i| i + 17)
-            .unwrap_or(after_marker.len().min(2000));
-        let region = &after_marker[..lookahead_end];
+        let region = match after_marker[17..].find("class=\"result__a\"") {
+            Some(i) => &after_marker[..i + 17],
+            None => truncate_utf8(after_marker, 2000),
+        };
         let snippet = region
             .find("class=\"result__snippet\"")
             .and_then(|sp| {
@@ -621,11 +620,10 @@ pub fn parse_ddg_lite(html: &str, limit: usize) -> Vec<SearchHit> {
             .map(|h| clean_ddg_redirect(&decode_html_entities(&h)))
             .unwrap_or_default();
 
-        let lookahead_end = after_marker[mlen..]
-            .find("result-link")
-            .map(|i| i + mlen)
-            .unwrap_or(after_marker.len().min(2000));
-        let region = &after_marker[..lookahead_end];
+        let region = match after_marker[mlen..].find("result-link") {
+            Some(i) => &after_marker[..i + mlen],
+            None => truncate_utf8(after_marker, 2000),
+        };
         let snippet = region
             .find("result-snippet")
             .and_then(|sp| {
@@ -824,5 +822,20 @@ mod tests {
         assert_eq!(dl.len(), 1);
         assert_eq!(dl[0].url, "https://icinova.com/about");
         assert!(dl[0].snippet.contains("leadership team"));
+    }
+
+    /// The last result is read up to 2,000 bytes ahead. That point can fall
+    /// inside a character, which must not stop the search.
+    #[test]
+    fn long_last_result_in_another_script_is_read() {
+        let text = "日本語".repeat(400);
+        for pad in ["", "x", "xx"] {
+            let page = format!(r##"<a class="result__a" href="https://example.org/jp">{pad}日本</a><a class="result__snippet" href="#">short</a><p>{text}</p>"##);
+            let hits = parse_ddg_html(&page, 5);
+            assert_eq!((hits.len(), hits[0].snippet.as_str()), (1, "short"));
+            let page = format!(r#"<a href="https://example.org/jp" class='result-link'>{pad}日本</a><td class='result-snippet'>short</td><p>{text}</p>"#);
+            let hits = parse_ddg_lite(&page, 5);
+            assert_eq!((hits.len(), hits[0].snippet.as_str()), (1, "short"));
+        }
     }
 }

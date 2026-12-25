@@ -34,7 +34,7 @@ use crate::extract::mask_cards_in;
 use crate::lookup::LookupSpec;
 use crate::model::*;
 use crate::net::Net;
-use crate::util::{sanitize_display, sha256_hex, shorten};
+use crate::util::{sanitize_display, sha256_hex, shorten, truncate_utf8};
 use crate::websearch::{self, SearchBundle, SearchHit, SearchKind, SearchQuery};
 
 /// Maximum UTF-8 bytes sent per evidence item in an AI prompt.
@@ -899,17 +899,6 @@ fn random_boundary_nonce() -> String {
     let mut b = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut b);
     hex::encode(b)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 fn wrap_untrusted(nonce: &str, tag: &str, text: &str, mask_cards: bool) -> String {

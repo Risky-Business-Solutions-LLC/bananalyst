@@ -66,8 +66,9 @@ pub fn closest(v: &Value) -> Option<(String, String, String)> {
 
 fn snapshot_draft(me: &EntityRef, which: &str, snap: &(String, String, String), ev: usize) -> Draft {
     let (url, ts, status) = snap;
+    let day: String = pretty_timestamp(ts).chars().take(10).collect();
     Draft::entity(EntityKind::Url, url)
-        .label(&format!("Wayback snapshot {}", &pretty_timestamp(ts)[..10.min(pretty_timestamp(ts).len())]))
+        .label(&format!("Wayback snapshot {day}"))
         .link(rel::ARCHIVED_AS, Direction::Incoming, me.clone())
         .prop("wayback.timestamp", &pretty_timestamp(ts))
         .prop("wayback.status", status)

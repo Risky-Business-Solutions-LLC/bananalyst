@@ -155,7 +155,9 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_utf8(s: &str) -> String {
+/// Undo percent-encoding. Works on bytes, so text with other scripts next to
+/// a `%` is kept as it is. A `%` that starts no valid pair stays a `%`.
+pub(super) fn percent_decode_utf8(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

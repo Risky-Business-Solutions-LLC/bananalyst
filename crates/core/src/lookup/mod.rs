@@ -302,6 +302,16 @@ impl Registry {
     }
 }
 
+/// Run a lookup on one input. A panic inside it (say, on an answer nobody
+/// expected) becomes an error for this input: one bad answer must never end
+/// the app, or leave a run that never finishes.
+fn run_guarded(lookup: &dyn Lookup, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lookup.run_one(input, net))).unwrap_or_else(|panic| {
+        let detail = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        Err(format!("this lookup stopped because of an internal error ({})", crate::util::shorten(&clean_single_line(&detail), 200)))
+    })
+}
+
 pub enum JobEvent {
     Finished { run_id: Id, output: LookupOutput },
     Failed { run_id: Id, message: String },
@@ -355,7 +365,7 @@ impl Engine {
                     .iter()
                     .map(|i| {
                         LIMIT.with(|l| l.set(limit));
-                        (i.value.clone(), lookup.run_one(i, &net))
+                        (i.value.clone(), run_guarded(lookup.as_ref(), i, &net))
                     })
                     .collect()
             } else {
@@ -364,7 +374,7 @@ impl Engine {
                     .par_iter()
                     .map(|i| {
                         LIMIT.with(|l| l.set(limit));
-                        (i.value.clone(), lookup.run_one(i, &net))
+                        (i.value.clone(), run_guarded(lookup.as_ref(), i, &net))
                     })
                     .collect()
             };

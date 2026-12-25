@@ -74,9 +74,22 @@ pub fn shorten(s: &str, max: usize) -> String {
     }
 }
 
+/// The start of `s`, at most `max_bytes` long, never ending in the middle of
+/// a character.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Shorten a hash for display: "9f2c…e81a".
 pub fn short_hash(h: &str) -> String {
-    if h.len() <= 12 {
+    if h.len() <= 12 || !h.is_ascii() {
         h.to_string()
     } else {
         format!("{}\u{2026}{}", &h[..4], &h[h.len() - 4..])

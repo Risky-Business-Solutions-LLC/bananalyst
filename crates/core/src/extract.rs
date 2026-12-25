@@ -515,7 +515,8 @@ pub fn mask_cards_in(text: &str) -> String {
 /// the letters written as numbers (A = 10 … Z = 35).
 pub fn isin_valid(s: &str) -> bool {
     let s = s.trim();
-    if s.len() != 12 || !s[..2].chars().all(|c| c.is_ascii_uppercase()) || !s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+    let b = s.as_bytes();
+    if b.len() != 12 || !b[..2].iter().all(u8::is_ascii_uppercase) || !b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
         return false;
     }
     let digits: String = s.chars().map(|c| if c.is_ascii_digit() { c.to_string() } else { (c as u32 - 'A' as u32 + 10).to_string() }).collect();
@@ -541,7 +542,8 @@ const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB B
 /// optional branch (3). No check digit, so it is only read next to its label.
 pub fn bic_valid(s: &str) -> bool {
     let s = s.trim();
-    (s.len() == 8 || s.len() == 11)
+    s.is_ascii()
+        && (s.len() == 8 || s.len() == 11)
         && s[..4].chars().all(|c| c.is_ascii_uppercase())
         && COUNTRIES.split(' ').any(|c| c == &s[4..6])
         && s[6..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -650,7 +652,7 @@ pub fn btc_bech32_encode_v0(program: &[u8]) -> String {
 /// Ethereum address: all-lowercase or all-uppercase hex is accepted as is;
 /// mixed case must match its EIP-55 checksum.
 pub fn eth_valid(s: &str) -> bool {
-    let hex_part = &s[2..];
+    let Some(hex_part) = s.get(2..) else { return false };
     if hex_part.len() != 40 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
         return false;
     }
