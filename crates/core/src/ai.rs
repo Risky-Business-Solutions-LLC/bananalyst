@@ -262,12 +262,14 @@ pub fn check_policy(settings: &CaseSettings, config: &AiConfig) -> Result<bool, 
     Ok(loopback)
 }
 
+/// The client for AI servers on this computer. A large model reads for minutes
+/// before its first word and may write for longer, so the limit is on silence
+/// and not on the whole answer. The analyst can cancel at any time.
 fn build_loopback_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(180)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(600)))
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent(crate::net::USER_AGENT)
@@ -690,7 +692,7 @@ pub fn probe_models(config: &AiConfig, net: &Net, api_key: Option<&str>) -> Resu
     for url in urls {
         let res = if loopback {
             let agent = build_loopback_agent();
-            let mut req = agent.get(&url).header("Accept", "application/json");
+            let mut req = agent.get(&url).config().timeout_global(Some(Duration::from_secs(60))).build().header("Accept", "application/json");
             for (k, v) in &headers {
                 req = req.header(*k, v.as_str());
             }
@@ -3468,6 +3470,15 @@ mod tests {
         let with_think = "<think>Let me consider {this brace} carefully...</think>\n```json\n{\"summary\": \"ok\", \"claims\": []}\n```";
         let v = extract_json_value(with_think).unwrap();
         assert_eq!(v["summary"], "ok");
+    }
+
+    #[test]
+    fn only_silence_ends_the_wait_for_an_answer() {
+        for agent in [build_loopback_agent(), Net::new().ai_agent()] {
+            let config = agent.config();
+            assert_eq!((config.timeouts().global, config.timeouts().recv_body), (None, None), "a slow model may write for as long as it needs");
+            assert!(config.timeout_per_read().is_some(), "a server that went silent does not hold the request forever");
+        }
     }
 
     #[test]

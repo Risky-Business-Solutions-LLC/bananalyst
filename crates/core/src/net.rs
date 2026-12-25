@@ -440,12 +440,14 @@ pub fn has_secret_header(headers: &[(&str, &str)]) -> bool {
     })
 }
 
+/// The client for AI services on the internet. A long answer may take as long
+/// as it needs, as long as something keeps arriving.
 fn build_ai_cloud_agent(proxy_url: Option<&str>, user_agent: &str) -> Result<ureq::Agent, String> {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(180)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(300)))
         .http_status_as_error(false)
         .max_redirects(0)
         .https_only(true)
@@ -637,7 +639,7 @@ impl Net {
         self.auth_agent.read().expect("auth agent lock").clone()
     }
 
-    fn ai_agent(&self) -> ureq::Agent {
+    pub(crate) fn ai_agent(&self) -> ureq::Agent {
         self.ai_agent.read().expect("ai agent lock").clone()
     }
 
