@@ -2110,14 +2110,14 @@ impl Dialog {
                                     ui.label("Outbound proxy (HTTP, HTTPS, SOCKS5, or SOCKS5h/Tor)");
                                     ui.horizontal(|ui| {
                                         ui.add(egui::TextEdit::singleline(&mut f.proxy_url).hint_text("e.g. socks5h://127.0.0.1:9050 or http://127.0.0.1:8080").desired_width(380.0));
-                                        if ui.small_button("Tor preset").on_hover_text("Route HTTP lookups, captures, and CLI tools through local Tor with remote DNS (socks5h://127.0.0.1:9050)").clicked() {
+                                        if ui.small_button("Tor preset").on_hover_text("Send lookups, captures and the tools that can use it through local Tor, with remote DNS (socks5h://127.0.0.1:9050)").clicked() {
                                             f.proxy_url = TOR_PROXY_URL.to_string();
                                         }
                                         if !f.proxy_url.is_empty() && ui.small_button("Clear").clicked() {
                                             f.proxy_url.clear();
                                         }
                                     });
-                                    ui.label(RichText::new("Use socks5h:// (not socks5://) for Tor so DNS resolves remotely without leaking locally. Proxy credentials are redacted from the audit log.").small().color(c(p.text_muted)));
+                                    ui.label(RichText::new("Use socks5h:// (not socks5://) for Tor so DNS resolves remotely without leaking locally. The DNS lookup, and tools and plugins that cannot use the proxy, are blocked in this case. Proxy credentials are redacted from the audit log.").small().color(c(p.text_muted)));
 
                                     style::section(ui, &p, "HTTP User-Agent profile");
                                     ui.horizontal_wrapped(|ui| {

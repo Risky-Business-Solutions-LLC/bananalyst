@@ -16,6 +16,8 @@ mod prefs;
 mod queue;
 mod style;
 mod table;
+#[cfg(test)]
+mod tests;
 mod views;
 
 use eframe::egui;

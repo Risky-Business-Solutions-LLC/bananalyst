@@ -53,7 +53,8 @@ Plugins load at start-up; problems with a manifest show in the sidebar under **P
 | `outputs` | no | Entity kinds it may return (informational). |
 | `contacts_target` | yes | `true` if running it sends any traffic to infrastructure the target may control or watch. **Quiet mode blocks every plugin that declares `true`.** Declare honestly: when in doubt, `true`. |
 | `contact_note` | no | Plain words on who is contacted, shown next to the lookup. |
-| `network` | no | Whether it uses the network at all (informational). |
+| `network` | no | Whether it uses the network at all. `false` promises that it never does, so it also runs in a case that has a proxy. |
+| `proxy` | no | `true` if it sends **everything** through the `proxy` given in the request (§4), DNS included. **A case that uses Tor or another proxy blocks every plugin that declares neither this nor `"network": false`.** |
 | `run.command` | yes | A program name looked up on `PATH` (e.g. `python3`), or `./relative/path` to a program **inside the plugin folder**. Other paths are refused. |
 | `run.args` | no | Arguments, as an **array**. At most 64, each at most 4096 bytes. |
 | `timeout_seconds` | no | 1–600, default 60. The process is killed when it runs over. |
@@ -84,6 +85,8 @@ The SHA-256 of the manifest file is recorded in the provenance of every item the
  "secrets":{"example_api_key":"…"},
  "limits":{"timeout_seconds":10,"max_output_bytes":1048576}}
 ```
+
+A plugin that declares `"proxy": true` also gets `"proxy":"socks5h://127.0.0.1:9050"` when the case has a proxy (`http://`, `https://`, `socks5://` or `socks5h://`, with a user name and password if it needs them). Without that field there is no proxy. With `socks5h://` the plugin must leave host names to the proxy and never look them up itself. If it cannot reach the proxy it must fail, not connect directly.
 
 ## 5. Messages (plugin → host, one JSON object per line on stdout)
 
@@ -198,6 +201,8 @@ what it prints.
   * `lines`, with `kind` (one value per line).
 * `test.input` is a harmless sample for the Test button; `test.args`
   replaces `args` for the test run when needed.
+* `offline` and `proxy` say what the tool may do in a case that uses Tor or
+  another proxy (see below). Without them it is blocked there.
 * Nothing is installed unless the analyst presses Install (see below). `install_hint` is shown with a Copy button.
 
 Each run gets its own empty working folder (deleted afterwards), a cleared
@@ -209,6 +214,30 @@ input. Username searches give **possible accounts** with their profile URL,
 marked unconfirmed. Saved output files can be imported later with
 Import > From tool output, using the same parser.
 
+
+### Cases that use Tor or another proxy (`offline`, `proxy`)
+
+A tool makes its own connections, so Bananalyst cannot see whether they go
+through the case's proxy. In a case that has one, a tool only runs when its
+manifest says one of these:
+
+```json
+"offline": true
+"proxy": {"args": ["--proxy", "{proxy}"], "env": true}
+```
+
+`offline` promises that the program never uses the network. `proxy.args` are
+put in front of the tool's other arguments, with `{proxy}` replaced by the
+address, and `proxy.env` also sets `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`
+(some tools use their option for one part of their work and these variables for
+another). Before you add this to a manifest, watch the tool's connections (for
+example with `strace -f -e trace=connect`) and check that all of them go to the
+proxy, DNS queries and update checks included. A proxy address with a user name
+and password is never given to a tool, because every program on the computer can
+read another one's arguments; use a local proxy without a password.
+
+Of the tools shipped with Bananalyst, Sherlock, Maigret and yt-dlp can use the
+proxy and ExifTool needs no network. The others are blocked in such a case.
 
 ### Installing (`install`) and identity checks (`verify`)
 

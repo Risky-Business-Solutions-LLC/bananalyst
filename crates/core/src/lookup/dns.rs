@@ -102,7 +102,16 @@ impl Lookup for DnsLookup {
         &self.spec
     }
 
-    fn run_one(&self, input: &RunInput, _net: &Net) -> Result<LookupOutput, String> {
+    fn refuses_proxy(&self, proxy: &str) -> Option<String> {
+        Some(format!(
+            "DNS asks this computer's own DNS server, which does not go through {}. Turn on \u{201c}{}\u{201d} in Settings > This Case and use that instead.",
+            crate::net::proxy_name(proxy),
+            super::doh::NAME
+        ))
+    }
+
+    fn run_one(&self, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+        super::case_proxy(self, net)?;
         let shared = self.shared()?;
         let resolver = shared.resolver.clone();
         let input_cloned = input.clone();

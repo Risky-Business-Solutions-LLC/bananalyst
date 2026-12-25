@@ -57,6 +57,12 @@ regression test are released.
   rejecting multi-proxy failover lists (e.g. `,direct://`) and command-line credential injection.
 * `socks5h://` (such as Tor at `socks5h://127.0.0.1:9050`) resolves hostnames **remotely through the
   proxy** (`RemoteDnsResolver` in Rust and `MAP * ~NOTFOUND` in Chromium) so local DNS never leaks.
+* Lookups that make their own connections cannot be forced through the proxy, so a case that has one
+  **refuses to run them** unless they are known to follow it: the DNS lookup (DNS-over-HTTPS goes
+  through the proxy), command-line tools whose manifest has neither `proxy` nor `offline`, and
+  plugins that declare neither `"proxy": true` nor `"network": false`. Of the shipped tools only
+  Sherlock, Maigret and yt-dlp (through the proxy) and ExifTool (no network) run in such a case.
+  Installing a tool is not part of a case: its download does not go through the proxy.
 * Opt-in headless browser **WACZ** capture runs in an ephemeral profile with WebRTC non-proxied UDP
   disabled and enforces **3-layer SSRF blocking** (initial URL check, pre-flight CDP
   `Fetch.requestPaused`, and post-DNS `Network.responseReceived` `remoteIPAddress`) against

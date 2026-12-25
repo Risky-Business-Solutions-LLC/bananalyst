@@ -202,6 +202,25 @@ pub trait Lookup: Send + Sync {
     fn needs_api_key(&self) -> bool {
         false
     }
+    /// Why this lookup may not run in a case whose traffic goes through
+    /// `proxy`, in words for the analyst. None when everything it sends goes
+    /// through the proxy (as with [`Net`]), or when it sends nothing at all.
+    /// A lookup that sends anything by another way must say no here and call
+    /// [`case_proxy`] before it starts.
+    fn refuses_proxy(&self, _proxy: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The proxy of the open case, if it has one. An error when this lookup
+/// cannot be sent through it: running it anyway would show the analyst's own
+/// address.
+pub fn case_proxy(lookup: &dyn Lookup, net: &Net) -> Result<Option<String>, String> {
+    let proxy = net.proxy_url();
+    match proxy.as_deref().and_then(|p| lookup.refuses_proxy(p)) {
+        Some(why) => Err(why),
+        None => Ok(proxy),
+    }
 }
 
 /// The input as an entity reference for links.

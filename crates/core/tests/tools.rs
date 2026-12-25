@@ -99,6 +99,19 @@ fn username_searches_give_possible_accounts_with_profile_urls() {
     assert!(e.iter().any(|(_, v)| v == "instagram.com:ops@harborlane.example"));
 }
 
+/// With a proxy that does not answer, Maigret 0.6.7 ends normally and says
+/// "0 accounts": the analyst must not read that as "this name is not used".
+#[test]
+fn a_search_that_reached_almost_no_site_says_so() {
+    let text = "[*] Checking username octocat on:\n[!] Too many errors of type \"Proxy\" (87.23%)\n[*] Short text report:\nSearch by username octocat returned 0 accounts.\n";
+    let spec = &shipped("maigret").output;
+    let out = tools::parse_output(spec, text.as_bytes(), &input(EntityKind::Username, "octocat"));
+    assert!(out.results.is_empty());
+    assert_eq!(out.notes, ["Many sites could not be checked, so accounts may be missing. maigret says: Too many errors of type \"Proxy\" (87.23%)"]);
+    let calm = tools::parse_output(spec, b"[!] You can run search by full list of sites with flag `-a`\n", &input(EntityKind::Username, "octocat"));
+    assert!(calm.notes.is_empty());
+}
+
 #[test]
 fn domain_tools() {
     let out = parse("theharvester", "theharvester.txt", EntityKind::Domain, "harborlane.example");
@@ -399,6 +412,8 @@ fn staged_file_blob_is_private_and_cleaned_up_after_run() {
         install: None,
         verify: None,
         key: None,
+        offline: false,
+        proxy: None,
     };
     let lookup = ToolLookup::new(manifest, script, Arc::new(RunLog::default()));
     let mut ri = RunInput::new(None, EntityKind::Document, "secret.txt");
@@ -452,6 +467,8 @@ fn secrets_echoed_by_tools_are_redacted_from_raw_evidence() {
         install: None,
         verify: None,
         key: Some(tools::KeySpec { label: "API Key".into(), env: Some("MY_SECRET_KEY".into()), ..Default::default() }),
+        offline: false,
+        proxy: None,
     };
     let secret = "super-secret-token-987654";
     let lookup = ToolLookup::new(manifest, script, Arc::new(RunLog::default())).with_key(Some(secret.into()));

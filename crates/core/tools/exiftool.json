@@ -2,7 +2,7 @@
   "protocol": "bananalyst-tool/1",
   "id": "exiftool",
   "name": "ExifTool",
-  "version": "1",
+  "version": "2",
   "description": "Reads metadata (author, software, dates, GPS) from a captured file.",
   "docs": "https://exiftool.org/",
   "install_hint": "brew install exiftool",
@@ -21,6 +21,7 @@
     "-json",
     "{input_file}"
   ],
+  "offline": true,
   "output": {
     "format": "builtin",
     "parser": "exiftool"

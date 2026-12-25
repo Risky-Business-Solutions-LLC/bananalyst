@@ -106,6 +106,16 @@ pub fn is_tor_proxy(url: &str) -> bool {
     }
 }
 
+/// What to call a proxy in a message: "Tor", or its address without the user
+/// name and password.
+pub fn proxy_name(url: &str) -> String {
+    if is_tor_proxy(url) {
+        "Tor".into()
+    } else {
+        format!("the proxy {}", redact_proxy_url(url))
+    }
+}
+
 /// Resolver that skips local DNS completely for `socks5h://` proxies (such as
 /// Tor), ensuring hostnames are resolved strictly on the proxy side.
 #[derive(Debug, Default)]

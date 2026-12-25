@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::detect;
 use crate::extract::{self, ExtractOptions};
-use crate::lookup::{input_ref, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
+use crate::lookup::{case_proxy, input_ref, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::{rel, Direction, EntityKind, EntityRef, RunInput};
 use crate::net::Net;
 use crate::util::{sha256_hex, shorten};
@@ -123,6 +123,19 @@ impl KeySpec {
     }
 }
 
+/// How to send everything a tool does through the proxy of a case.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct ProxySpec {
+    /// Put in front of the tool's other arguments, with `{proxy}` replaced by
+    /// the proxy's address (e.g. `--proxy {proxy}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Also set HTTP_PROXY, HTTPS_PROXY and ALL_PROXY, for the parts of a
+    /// tool that follow these and not its own option.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub env: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TestSpec {
     /// A harmless sample input.
@@ -186,6 +199,14 @@ pub struct ToolManifest {
     /// The API key the tool needs, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<KeySpec>,
+    /// The program never uses the network, so a case's proxy does not matter.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline: bool,
+    /// How to send it through a case's proxy. A tool that has neither this
+    /// nor `offline` is not run in a case with a proxy: it could show the
+    /// analyst's own address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySpec>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -240,6 +261,9 @@ static VERIFIED: once_cell::sync::Lazy<Mutex<std::collections::HashMap<VerifyKey
 fn yes() -> bool {
     true
 }
+fn is_false(b: &bool) -> bool {
+    !b
+}
 fn default_timeout() -> u64 {
     300
 }
@@ -261,6 +285,8 @@ pub enum ToolError {
     TooMuchOutput(u64),
     #[error("{0}")]
     Input(String),
+    #[error("{0}")]
+    Proxy(String),
 }
 
 pub const BUILTIN_PARSERS: &[&str] = &[
@@ -339,7 +365,30 @@ impl ToolManifest {
                 return bad("suggested_grade must be a letter A-F and a digit 1-6");
             }
         }
+        if let Some(p) = &self.proxy {
+            if p.args.len() > 16 || p.args.iter().any(|a| a.len() > 4096 || a.contains('\0')) {
+                return bad("proxy.args must be at most 16 arguments of at most 4096 bytes");
+            }
+            if !p.env && !p.args.iter().any(|a| a.contains("{proxy}")) {
+                return bad("proxy.args must contain {proxy}, or proxy.env must be true");
+            }
+        }
         Ok(())
+    }
+
+    /// Why the tool may not run in a case whose traffic goes through `proxy`
+    /// (see [`Lookup::refuses_proxy`]).
+    pub fn refuses_proxy(&self, proxy: &str) -> Option<String> {
+        let through = crate::net::proxy_name(proxy);
+        if self.offline {
+            None
+        } else if self.proxy.is_none() {
+            Some(format!("This case uses {through}, and {} cannot be sent through it. It would show this computer's own address, so it is blocked.", self.name))
+        } else if proxy.contains('@') {
+            Some(format!("{} is blocked: it would show the user name and password of {through} to the other programs on this computer. Use a proxy without a password, such as a local one.", self.name))
+        } else {
+            None
+        }
     }
 
     pub fn input_kinds(&self) -> Vec<EntityKind> {
@@ -698,34 +747,55 @@ impl ToolLookup {
         self
     }
 
-    /// The arguments for an input, with the key's arguments added, and the
-    /// environment that carries the key.
-    fn prepared(&self, args: &[String], input: &RunInput) -> Result<(Vec<String>, Extra), ToolError> {
-        let mut args = fill_args(args, input)?;
+    /// The arguments that send a run through the case's proxy, and the
+    /// environment that does the same. An error when the tool cannot be sent
+    /// through it, so that it never runs from the analyst's own address.
+    fn routed(&self, proxy: Option<&str>) -> Result<(Vec<String>, Extra), ToolError> {
         let mut extra = Extra::default();
+        let Some(proxy) = proxy else { return Ok((Vec::new(), extra)) };
+        if let Some(why) = self.manifest.refuses_proxy(proxy) {
+            return Err(ToolError::Proxy(why));
+        }
+        let Some(spec) = &self.manifest.proxy else { return Ok((Vec::new(), extra)) };
+        if spec.env {
+            for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                extra.env.push((var.into(), proxy.into()));
+            }
+        }
+        Ok((spec.args.iter().map(|a| a.replace("{proxy}", proxy)).collect(), extra))
+    }
+
+    /// The arguments for an input, with those for the proxy and the key
+    /// added, and the environment that carries the proxy and the key.
+    fn prepared(&self, args: &[String], input: &RunInput, proxy: Option<&str>) -> Result<(Vec<String>, Extra), ToolError> {
+        let (mut all, mut extra) = self.routed(proxy)?;
+        all.extend(fill_args(args, input)?);
         if let (Some(spec), Some(key)) = (&self.manifest.key, &self.key) {
             if let Some(e) = &spec.env {
                 extra.env.push((e.clone(), key.clone()));
             }
-            args.extend(spec.args.iter().map(|a| a.replace("{key}", key)));
+            all.extend(spec.args.iter().map(|a| a.replace("{key}", key)));
             extra.secrets.push(key.clone());
         }
-        Ok((args, extra))
+        Ok((all, extra))
     }
 
     /// Give the tool its key once (`setup_args`, e.g. `shodan init {key}`).
-    pub fn setup_key(&self) -> Result<ProcessOutput, ToolError> {
+    /// Most tools check the key online, so this follows the proxy too.
+    pub fn setup_key(&self, proxy: Option<&str>) -> Result<ProcessOutput, ToolError> {
         let (Some(spec), Some(key)) = (&self.manifest.key, &self.key) else { return Err(ToolError::Input("no API key saved".into())) };
         if spec.setup_args.is_empty() {
             return Err(ToolError::Input("this tool takes its key on every run; nothing to set up".into()));
         }
-        let args: Vec<String> = spec.setup_args.iter().map(|a| a.replace("{key}", key)).collect();
-        let extra = Extra { env: Vec::new(), secrets: vec![key.clone()] };
+        let (mut args, mut extra) = self.routed(proxy)?;
+        args.extend(spec.setup_args.iter().map(|a| a.replace("{key}", key)));
+        extra.secrets.push(key.clone());
         run_process_with(&self.program, &args, Duration::from_secs(60), 1024 * 1024, Some(&self.log), &format!("key {}", self.manifest.id), &extra)
     }
 
-    /// Run on a harmless sample input and return the raw output.
-    pub fn test(&self) -> Result<ProcessOutput, ToolError> {
+    /// Run on a harmless sample input and return the raw output. `proxy` is
+    /// that of the open case.
+    pub fn test(&self, proxy: Option<&str>) -> Result<ProcessOutput, ToolError> {
         let t = self.manifest.test.clone().ok_or_else(|| ToolError::Input("this tool has no test input".into()))?;
         let kind = self.manifest.input_kinds().first().copied().unwrap_or(EntityKind::Other);
         let mut input = RunInput::new(None, kind, t.input.clone());
@@ -744,7 +814,7 @@ impl ToolLookup {
                 }
             }
         }
-        let prepared = self.prepared(t.args.as_deref().unwrap_or(self.manifest.args_for(kind)), &input);
+        let prepared = self.prepared(t.args.as_deref().unwrap_or(self.manifest.args_for(kind)), &input, proxy);
         let r = match prepared {
             Ok((args, extra)) => run_in(&self.program, &args, Duration::from_secs(self.manifest.timeout_seconds.min(120)), self.manifest.max_output_bytes, Some(&self.log), &format!("test {}", self.manifest.id), &work, &extra),
             Err(e) => Err(e),
@@ -763,7 +833,12 @@ impl Lookup for ToolLookup {
         self.manifest.key.as_ref().map(|k| k.env.is_some() || !k.args.is_empty()).unwrap_or(false) && self.key.is_none()
     }
 
+    fn refuses_proxy(&self, proxy: &str) -> Option<String> {
+        self.manifest.refuses_proxy(proxy)
+    }
+
     fn run_one(&self, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+        let proxy = case_proxy(self, net)?;
         // A key given once with a setup command lives in the tool's own settings.
         if self.manifest.key.as_ref().map(|k| k.env.is_some() || !k.args.is_empty()).unwrap_or(false) && self.key.is_none() {
             return Err(format!("{} needs an API key: add it in Plugins and tools", self.manifest.name));
@@ -781,18 +856,10 @@ impl Lookup for ToolLookup {
                 }
             }
         }
-        let prepared = self.prepared(self.manifest.args_for(effective_input.kind), &effective_input);
+        let prepared = self.prepared(self.manifest.args_for(effective_input.kind), &effective_input, proxy.as_deref());
         let started = Utc::now();
         let run_res = match prepared {
-            Ok((args, mut extra)) => {
-                if let Some(proxy) = net.proxy_url() {
-                    for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-                        extra.env.push((var.into(), proxy.clone()));
-                    }
-                    if proxy.contains('@') {
-                        extra.secrets.push(proxy);
-                    }
-                }
+            Ok((args, extra)) => {
                 let res = run_in(&self.program, &args, Duration::from_secs(self.manifest.timeout_seconds), self.manifest.max_output_bytes, Some(&self.log), &self.manifest.id, &work, &extra);
                 res.map(|p| (p, extra))
             }
@@ -1138,6 +1205,11 @@ pub mod parsers {
         let mut seen = std::collections::HashSet::new();
         for line in text.lines() {
             let l = line.trim();
+            // Maigret still says "0 accounts" when it could not reach the
+            // sites (a proxy that does not answer): that is not a result.
+            if let Some(warning) = l.strip_prefix("[!]").map(str::trim).filter(|w| w.starts_with("Too many errors")) {
+                out.notes.push(format!("Many sites could not be checked, so accounts may be missing. {tool} says: {}", shorten(warning, 200)));
+            }
             let Some(rest) = l.strip_prefix("[+]").or_else(|| l.strip_prefix("[++]")) else { continue };
             let Some((site, url)) = rest.split_once(": ") else { continue };
             let url = url.split_whitespace().next().unwrap_or("").trim();

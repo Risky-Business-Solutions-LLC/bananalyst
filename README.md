@@ -214,7 +214,8 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
   infrastructure directly.
 * **Fail-closed Tor / SOCKS5h proxy**: per-case proxy configuration routes lookups, captures and
   passive searches through Tor (`socks5h://127.0.0.1:9050`) with remote DNS resolution and zero
-  silent direct-connection fallback.
+  silent direct-connection fallback. What cannot use the proxy is blocked in that case: the DNS
+  lookup (use DNS-over-HTTPS instead) and every tool or plugin that does not say it follows it.
 * **Credential isolation**: API keys, Ed25519 signing seeds and cached master passphrases live in
   the OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service) — never
   in `.bcase` files or `prefs.json`. Authenticated API headers enforce `https://` and zero HTTP

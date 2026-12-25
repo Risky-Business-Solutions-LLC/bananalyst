@@ -21,7 +21,7 @@ fn install_sherlock_into_its_own_environment() {
     let installed = r.expect("installed");
     let m = tools::shipped().into_iter().find(|m| m.id == "sherlock").unwrap();
     let t = ToolLookup::new(m, installed.program.clone(), log.clone());
-    let out = t.test().expect("sherlock runs");
+    let out = t.test(None).expect("sherlock runs");
     println!("exit {:?}\n{}\n{}", out.status, String::from_utf8_lossy(&out.stdout), out.stderr);
     assert_eq!(out.status, Some(0), "sherlock starts with all its dependencies");
 }
@@ -60,7 +60,7 @@ fn install_dnstwist_even_when_an_optional_part_cannot_be_built() {
     println!("notes: {:?}", installed.notes);
     assert!(tools::verify_program(&installed.program, m.verify.as_ref().unwrap()), "dnstwist starts and names itself");
     let t = ToolLookup::new(m, installed.program.clone(), log.clone());
-    let out = t.test().expect("dnstwist runs");
+    let out = t.test(None).expect("dnstwist runs");
     assert_eq!(out.status, Some(0), "{}", out.stderr);
 }
 
@@ -118,7 +118,7 @@ fn install_spiderfoot_from_github() {
     assert_eq!(name, "spiderfoot");
     let m = tools::shipped().into_iter().find(|m| m.id == "spiderfoot").unwrap();
     assert!(tools::verify_program(&installed.program, m.verify.as_ref().unwrap()));
-    let out = ToolLookup::new(m, installed.program.clone(), log.clone()).test().expect("lists its modules");
+    let out = ToolLookup::new(m, installed.program.clone(), log.clone()).test(None).expect("lists its modules");
     assert_eq!(out.status, Some(0), "{}", out.stderr);
     assert!(String::from_utf8_lossy(&out.stdout).contains("sfp_"));
     // A tiny real scan (one module: DNS resolution of example.com) read by the parser.

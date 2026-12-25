@@ -830,6 +830,11 @@ impl App {
         self.case().map(|c| c.settings.quiet_mode).unwrap_or(false)
     }
 
+    /// Why this lookup cannot run in the open case because of its proxy.
+    pub fn proxy_refusal(&self, l: &dyn Lookup) -> Option<String> {
+        self.case().and_then(|c| c.settings.proxy_url.as_deref()).and_then(|p| l.refuses_proxy(p))
+    }
+
     /// Entities among the current selection.
     pub fn selected_entities(&self) -> Vec<&Entity> {
         let Some(case) = self.case() else { return Vec::new() };
@@ -893,6 +898,7 @@ impl App {
                     group: canvas::source_group(&s.source),
                     accepts: s.accepts.clone(),
                     contacts_target: s.contacts_target,
+                    proxy_refusal: self.proxy_refusal(l.as_ref()),
                     auto_run,
                     skip_email_auto_run,
                     needs_key,
@@ -1997,7 +2003,7 @@ impl App {
                     let quiet = self.quiet();
                     self.suitable_lookups(&ents)
                         .iter()
-                        .filter(|l| !(quiet && l.spec().contacts_target) && self.lookup_auto_run(l.spec()) && !self.lookup_needs_key(l.as_ref()))
+                        .filter(|l| !(quiet && l.spec().contacts_target) && self.proxy_refusal(l.as_ref()).is_none() && self.lookup_auto_run(l.spec()) && !self.lookup_needs_key(l.as_ref()))
                         .map(|l| l.spec().id.clone())
                         .collect()
                 };
@@ -2808,6 +2814,9 @@ impl App {
     pub fn run_lookup(&mut self, id: &str, items: &[ItemRef]) {
         self.ensure_key_for_lookup(id);
         let Some(lookup) = self.registry.get(id) else { return };
+        if let Some(why) = self.proxy_refusal(lookup.as_ref()) {
+            return self.toast(why, Tone::Problem);
+        }
         let Some(doc) = &mut self.doc else { return };
         let inputs: Vec<RunInput> = items
             .iter()

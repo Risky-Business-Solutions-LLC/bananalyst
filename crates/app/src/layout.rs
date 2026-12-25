@@ -539,8 +539,11 @@ impl App {
                     continue;
                 }
                 let h = health.iter().find(|(k, _)| *k == &s.source || k.starts_with(&format!("{}:", s.source))).map(|(_, h)| h.clone());
+                let refusal = self.proxy_refusal(l.as_ref());
                 let (text, color) = if case.settings.quiet_mode && s.contacts_target {
                     ("blocked (Quiet mode)".to_string(), p.text_muted)
+                } else if refusal.is_some() {
+                    ("blocked (proxy)".to_string(), p.text_muted)
                 } else {
                     match h {
                         Some(SourceHealth::Ok) => ("ok".into(), p.text),
@@ -554,7 +557,7 @@ impl App {
                     ui.label(RichText::new(text).color(c(color)));
                 })
                 .response
-                .on_hover_text(&s.contact_note);
+                .on_hover_text(refusal.as_deref().unwrap_or(&s.contact_note));
             }
             let enabled = self.tools.enabled_count();
             ui.horizontal(|ui| {

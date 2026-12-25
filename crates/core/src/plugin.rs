@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::lookup::{Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
+use crate::lookup::{case_proxy, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::{Direction, EntityKind, EntityRef, ProposedItem, ProposedLink, RunInput};
 use crate::net::Net;
 use crate::util::sha256_hex;
@@ -51,8 +51,14 @@ pub struct Manifest {
     pub contacts_target: bool,
     #[serde(default)]
     pub contact_note: String,
+    /// Whether it uses the network at all. `false` is a promise that it does
+    /// not, so a case's proxy does not matter to it.
     #[serde(default)]
-    pub network: bool,
+    pub network: Option<bool>,
+    /// It sends everything through the `proxy` in the request, when there is
+    /// one. A plugin that promises neither is not run in a case with a proxy.
+    #[serde(default)]
+    pub proxy: bool,
     pub run: RunSpec,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
@@ -90,6 +96,8 @@ pub enum PluginError {
     Protocol(String),
     #[error("the plugin reported an error: {0}")]
     Reported(String),
+    #[error("{0}")]
+    Proxy(String),
 }
 
 impl Manifest {
@@ -210,9 +218,13 @@ impl PluginLookup {
         }
     }
 
-    /// Run the plugin process on some inputs.
-    pub fn execute(&self, run_id: &str, inputs: &[RunInput]) -> Result<LookupOutput, PluginError> {
-        let request = json!({
+    /// Run the plugin process on some inputs. `proxy` is that of the open
+    /// case: a plugin that does not say it follows it is refused.
+    pub fn execute(&self, run_id: &str, inputs: &[RunInput], proxy: Option<&str>) -> Result<LookupOutput, PluginError> {
+        if let Some(why) = proxy.and_then(|p| self.refuses_proxy(p)) {
+            return Err(PluginError::Proxy(why));
+        }
+        let mut request = json!({
             "type": "run",
             "protocol": PROTOCOL,
             "run_id": run_id,
@@ -221,6 +233,9 @@ impl PluginLookup {
             "secrets": self.secrets,
             "limits": {"timeout_seconds": self.manifest.timeout_seconds, "max_output_bytes": self.manifest.max_output_bytes},
         });
+        if let Some(p) = proxy {
+            request["proxy"] = json!(p);
+        }
         let mut cmd = Command::new(self.program()?);
         cmd.args(&self.manifest.run.args)
             .current_dir(&self.dir)
@@ -449,8 +464,20 @@ impl Lookup for PluginLookup {
     fn spec(&self) -> &LookupSpec {
         &self.spec
     }
-    fn run_one(&self, input: &RunInput, _net: &Net) -> Result<LookupOutput, String> {
-        self.execute(&crate::model::new_id().to_string(), std::slice::from_ref(input)).map_err(|e| e.to_string())
+    fn refuses_proxy(&self, proxy: &str) -> Option<String> {
+        if self.manifest.proxy || self.manifest.network == Some(false) {
+            return None;
+        }
+        Some(format!(
+            "This case uses {}, and the plugin {} does not say that it follows it. It could show this computer's own address, so it is blocked.",
+            crate::net::proxy_name(proxy),
+            self.manifest.name
+        ))
+    }
+
+    fn run_one(&self, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+        let proxy = case_proxy(self, net)?;
+        self.execute(&crate::model::new_id().to_string(), std::slice::from_ref(input), proxy.as_deref()).map_err(|e| e.to_string())
     }
 }
 

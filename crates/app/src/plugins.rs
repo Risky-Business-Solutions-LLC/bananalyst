@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use bananalyst_core::case::Case;
 use bananalyst_core::lookup::Lookup;
 use bananalyst_core::model::*;
-use bananalyst_core::tools::{self, KeySpec, OutputSpec, ProcessOutput, RunLog, TestSpec, ToolLookup, ToolManifest, TOOL_FILE, TOOL_PROTOCOL};
+use bananalyst_core::tools::{self, KeySpec, OutputSpec, ProcessOutput, ProxySpec, RunLog, TestSpec, ToolLookup, ToolManifest, TOOL_FILE, TOOL_PROTOCOL};
 use eframe::egui::{self, RichText};
 use egui_phosphor::regular as icon;
 
@@ -107,8 +107,9 @@ pub fn tool_lookup(m: &ToolManifest, program: &std::path::Path) -> ToolLookup {
 }
 
 /// Save a tool's API key in the Keychain and, when the tool stores keys
-/// itself (`shodan init KEY`), give it the key once in the background.
-pub fn save_key(m: &ToolManifest, program: Option<PathBuf>, key: &str, ctx: egui::Context) -> Result<String, String> {
+/// itself (`shodan init KEY`), give it the key once in the background,
+/// through the open case's `proxy` if it has one.
+pub fn save_key(m: &ToolManifest, program: Option<PathBuf>, key: &str, proxy: Option<String>, ctx: egui::Context) -> Result<String, String> {
     let key = key.trim().to_string();
     prefs::set_secret(&KeySpec::secret_name(&m.id), &key)?;
     let Some(spec) = &m.key else { return Ok("Key saved in the Keychain.".into()) };
@@ -119,7 +120,7 @@ pub fn save_key(m: &ToolManifest, program: Option<PathBuf>, key: &str, ctx: egui
     let t = ToolLookup::new(m.clone(), program, run_log()).with_key(Some(key));
     let name = m.name.clone();
     std::thread::spawn(move || {
-        match t.setup_key() {
+        match t.setup_key(proxy.as_deref()) {
             Ok(o) if o.status == Some(0) => run_log().push(format!("[key] {name} accepted the key")),
             Ok(o) => run_log().push(format!("[key] {name} did not accept the key (exit status {}): {}", o.status.unwrap_or(-1), o.stderr.trim())),
             Err(e) => run_log().push(format!("[key] {name}: {e}")),
@@ -239,7 +240,16 @@ pub struct NewTool {
     /// The API key it needs, if any, and the key typed in the form.
     pub key: Option<KeySpec>,
     pub key_value: String,
+    /// What it does in a case with a proxy: an index into [`PROXY_USES`].
+    pub proxy_use: usize,
+    /// The arguments that send it through the proxy (containing {proxy}).
+    pub proxy_args: String,
+    /// Whether the proxy variables are set too (see [`ProxySpec::env`]).
+    pub proxy_env: bool,
 }
+
+/// How a tool of the analyst's own behaves in a case with a proxy.
+const PROXY_USES: [&str; 3] = ["Do not run it", "Run it: it never uses the network", "Run it with these arguments"];
 
 impl Default for NewTool {
     fn default() -> Self {
@@ -258,6 +268,9 @@ impl Default for NewTool {
             fields: Vec::new(),
             key: None,
             key_value: String::new(),
+            proxy_use: 0,
+            proxy_args: "--proxy {proxy}".into(),
+            proxy_env: true,
         }
     }
 }
@@ -334,6 +347,9 @@ impl NewTool {
             fields,
             key: m.key.clone(),
             key_value: String::new(),
+            proxy_use: if m.offline { 1 } else { m.proxy.as_ref().map(|_| 2).unwrap_or(0) },
+            proxy_args: m.proxy.as_ref().map(|p| p.args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| "--proxy {proxy}".into()),
+            proxy_env: m.proxy.as_ref().map(|p| p.env).unwrap_or(true),
         }
     }
 
@@ -404,6 +420,10 @@ impl NewTool {
             }
             k
         });
+        let proxy = (self.proxy_use == 2).then(|| ProxySpec { args: split_command(&self.proxy_args), env: self.proxy_env });
+        if proxy.as_ref().is_some_and(|p| !p.args.is_empty() && !p.args.iter().any(|a| a.contains("{proxy}"))) {
+            return Err("the arguments for the proxy need {proxy} where its address goes".into());
+        }
         let cmd: Vec<String> = self.inputs.iter().map(|(k, a)| format!("{}: {binary} {a}", k.label())).collect();
         let m = ToolManifest {
             protocol: TOOL_PROTOCOL.into(),
@@ -430,6 +450,8 @@ impl NewTool {
             install: self.install.clone(),
             verify: None,
             key,
+            offline: self.proxy_use == 1,
+            proxy,
         };
         m.validate().map_err(|e| e.to_string())?;
         Ok((m, custom))
@@ -511,6 +533,7 @@ pub fn store_manifest(m: &ToolManifest) -> Result<(), String> {
 /// The Plugins screen. Returns false when it should close.
 pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
     let p = app.pal;
+    let case_proxy = app.engine.net.proxy_url();
     let mut keep = true;
     let mut reload = false;
     ui.horizontal(|ui| {
@@ -668,6 +691,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                         } else {
                             ui.label(RichText::new(m.spec().contact_note).small().color(c(p.text_muted)));
                         }
+                        if let Some(why) = case_proxy.as_deref().and_then(|x| m.refuses_proxy(x)) {
+                            ui.label(RichText::new(format!("{} {why}", icon::SHIELD_CHECK)).small().color(c(p.text)));
+                        }
                         ui.horizontal_wrapped(|ui| {
                             if !m.install_hint.is_empty() {
                                 ui.label(RichText::new(&m.install_hint).font(style::mono(style::text::FOOTNOTE)));
@@ -698,7 +724,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                         _ => None,
                                     };
                                     let val = typed.trim().to_string();
-                                    st.message = Some(match save_key(m, program, &val, ui.ctx().clone()) {
+                                    st.message = Some(match save_key(m, program, &val, case_proxy.clone(), ui.ctx().clone()) {
                                         Ok(msg) => {
                                             app.loaded_keys.insert(sec_name.clone(), val);
                                             app.prefs.saved_keys.insert(sec_name.clone());
@@ -767,9 +793,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                     st.tests.insert(m.id.clone(), slot.clone());
                                     st.shown_test = Some(m.id.clone());
                                     let t = tool_lookup(m, path);
-                                    let ctx = ui.ctx().clone();
+                                    let (ctx, proxy) = (ui.ctx().clone(), case_proxy.clone());
                                     std::thread::spawn(move || {
-                                        let r = t.test().map_err(|e| e.to_string());
+                                        let r = t.test(proxy.as_deref()).map_err(|e| e.to_string());
                                         *slot.lock().expect("test slot") = Some(r);
                                         ctx.request_repaint();
                                     });
@@ -933,6 +959,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                 ui.label("");
                 ui.checkbox(&mut f.contacts_target, "It contacts the target directly (blocked in Quiet mode)");
                 ui.end_row();
+                ui.label("In a case with a proxy").on_hover_text("A tool that does not use the case's proxy or Tor shows this computer's own address.");
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("nt_proxy").width(230.0).selected_text(PROXY_USES[f.proxy_use]).show_ui(ui, |ui| {
+                        for (i, n) in PROXY_USES.iter().enumerate() {
+                            ui.selectable_value(&mut f.proxy_use, i, *n);
+                        }
+                    });
+                    if f.proxy_use == 2 {
+                        ui.add(egui::TextEdit::singleline(&mut f.proxy_args).hint_text("e.g. --proxy {proxy}").desired_width(200.0).font(egui::TextStyle::Monospace))
+                            .on_hover_text("Leave this empty if the tool follows the HTTP_PROXY and ALL_PROXY variables on its own.");
+                    }
+                });
+                ui.end_row();
             });
             if f.format == 4 {
                 style::section(ui, &p, "Output fields");
@@ -1077,7 +1116,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                                 if !st.form.key_value.trim().is_empty() {
                                     let program = custom.clone().or_else(|| tools::find_program(&m.binary, None));
                                     msg.push(' ');
-                                    msg.push_str(&save_key(&m, program, &st.form.key_value, ui.ctx().clone()).unwrap_or_else(|e| format!("Could not save the key: {e}")));
+                                    msg.push_str(&save_key(&m, program, &st.form.key_value, case_proxy.clone(), ui.ctx().clone()).unwrap_or_else(|e| format!("Could not save the key: {e}")));
                                 }
                                 st.message = Some(msg);
                                 st.form = NewTool::default();
@@ -1163,6 +1202,26 @@ mod tests {
         assert_eq!(m.args, vec!["-d", "{input}"]);
         f.inputs[0].1 = "--nothing".into();
         assert!(f.manifest().is_err(), "the arguments need {{input}}");
+    }
+
+    #[test]
+    fn a_tool_of_ones_own_is_kept_away_from_a_proxy_unless_the_form_says_otherwise() {
+        let tor = "socks5h://127.0.0.1:9050";
+        let mut f = NewTool { name: "My Tool".into(), program: "mytool".into(), ..Default::default() };
+        assert!(f.manifest().unwrap().0.refuses_proxy(tor).is_some());
+        for (choice, args) in [(1, ""), (2, "--proxy \"{proxy}\""), (2, "")] {
+            (f.proxy_use, f.proxy_args) = (choice, args.into());
+            let m = f.manifest().unwrap().0;
+            assert_eq!(m.refuses_proxy(tor), None);
+            // Editing the tool keeps the choice.
+            let again = NewTool::from_manifest(&m, None).manifest().unwrap().0;
+            assert_eq!((again.offline, &again.proxy), (m.offline, &m.proxy));
+        }
+        (f.proxy_use, f.proxy_args) = (2, "--use-tor".into());
+        assert!(f.manifest().is_err(), "the arguments must say where the address goes");
+        // Maigret is told only once: saving a changed copy must not add the variables.
+        let maigret = tools::shipped().into_iter().find(|m| m.id == "maigret").unwrap();
+        assert_eq!(NewTool::from_manifest(&maigret, None).manifest().unwrap().0.proxy, maigret.proxy);
     }
 
     #[test]
