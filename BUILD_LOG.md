@@ -713,7 +713,7 @@ Prepared Bananalyst **1.0.0** on `milestone-5-release-prep` (and clean zero-priv
 
 ## Unreleased — 2026-12-25: fixes from a code review of v1.2.0
 
-A review of the whole code found 16 problems by running it and five more by reading. This section covers all of them, and the ones that came up on the way.
+A review of the code found 16 problems by running it and five more by reading. This section covers all of them, and the ones that came up on the way.
 
 | Problem | Cause | What changed |
 | --- | --- | --- |
