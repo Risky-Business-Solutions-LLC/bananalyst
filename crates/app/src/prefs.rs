@@ -370,6 +370,10 @@ impl Prefs {
     }
 
     pub fn save(&self) {
+        // Tests share one home folder with the documentation screenshots.
+        if cfg!(test) {
+            return;
+        }
         if let Some(d) = app_dir() {
             let _ = std::fs::create_dir_all(&d);
             let _ = std::fs::write(d.join("prefs.json"), serde_json::to_vec_pretty(self).unwrap_or_default());

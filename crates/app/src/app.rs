@@ -1255,11 +1255,50 @@ impl App {
         if doc.encrypted() {
             return self.toast("This case is already protected.", Tone::Info);
         }
-        doc.protection = Protection::Key(CaseKey::for_master(&mk));
+        if doc.external_conflict {
+            self.dialog = Some(Dialog::ExternalChange { path: doc.path.clone() });
+            return;
+        }
+        let key = CaseKey::for_master(&mk);
+        doc.protection = Protection::Key(key.clone());
         doc.case.log("case_protected", serde_json::json!({"cipher": "XChaCha20-Poly1305", "key": "master passphrase"}));
+        if doc.is_sample {
+            return self.toast("The copy you save of this sample case will be encrypted with your master passphrase.", Tone::Info);
+        }
         self.mark_dirty();
-        self.save();
-        self.toast("Protected: this case is now encrypted with your master passphrase.", Tone::Info);
+        let written = self.write_case();
+        let Some(doc) = &mut self.doc else { return };
+        if let Err(e) = written {
+            // The file is still the readable one, so the case must not look protected.
+            doc.protection = Protection::None;
+            doc.case.log("case_protection_failed", serde_json::json!({"error": e}));
+            self.mark_dirty();
+            return self.toast(format!("Not protected: the case could not be saved ({e}). Its file can still be read without a passphrase."), Tone::Problem);
+        }
+        let (mut done, mut readable) = (Vec::new(), Vec::new());
+        for (bak, result) in casefile::protect_backups(&doc.path, doc.case.id, &key) {
+            let name = bak.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match result {
+                Ok(()) => done.push(name),
+                Err(e) => readable.push(format!("\u{201c}{name}\u{201d} ({e})")),
+            }
+        }
+        if !done.is_empty() {
+            doc.case.log("backups_protected", serde_json::json!({"files": done}));
+            self.mark_dirty();
+        }
+        if !readable.is_empty() {
+            return self.toast(
+                format!("This case is now encrypted, but an older backup next to it can still be read without a passphrase: {}. Delete it if you do not need it.", readable.join(", ")),
+                Tone::Problem,
+            );
+        }
+        let what = match done.len() {
+            0 => "this case is".to_string(),
+            1 => "this case and its backup are".to_string(),
+            n => format!("this case and its {n} backups are"),
+        };
+        self.toast(format!("Protected: {what} now encrypted with your master passphrase."), Tone::Info);
     }
 
     /// Set up the master passphrase for the first time. Returns the recovery key.
@@ -1688,30 +1727,31 @@ impl App {
             }
             return;
         }
-        // Wait for any in-flight background autosave so files are never raced.
+        if let Err(e) = self.write_case() {
+            self.toast(format!("Could not save: {e}"), Tone::Problem);
+        }
+    }
+
+    /// Write the open case to its file, waiting for a background save that is
+    /// still running so that the two never race.
+    fn write_case(&mut self) -> Result<(), String> {
         self.saver.wait_idle();
-        let Some(doc) = &mut self.doc else { return };
+        let Some(doc) = &mut self.doc else { return Ok(()) };
         doc.saving = false;
-        let r = match &doc.protection {
+        match &doc.protection {
             Protection::None => casefile::save_plain(&doc.case, &doc.path),
             Protection::Key(k) => casefile::save_to_path(&doc.case, k, &doc.path),
-        };
-        match r {
-            Ok(()) => {
-                doc.dirty = false;
-                doc.saved_at = Some(Instant::now());
-                doc.disk_stamp = casefile::disk_stamp(&doc.path);
-                let chain = doc.case.audit.verify_from(doc.verified_audit_len).map_err(|e| e.to_string());
-                if chain.is_ok() {
-                    doc.verified_audit_len = doc.case.audit.len();
-                }
-                doc.chain = chain;
-            }
-            Err(e) => {
-                let msg = format!("Could not save: {e}");
-                self.toast(msg, Tone::Problem);
-            }
         }
+        .map_err(|e| e.to_string())?;
+        doc.dirty = false;
+        doc.saved_at = Some(Instant::now());
+        doc.disk_stamp = casefile::disk_stamp(&doc.path);
+        let chain = doc.case.audit.verify_from(doc.verified_audit_len).map_err(|e| e.to_string());
+        if chain.is_ok() {
+            doc.verified_audit_len = doc.case.audit.len();
+        }
+        doc.chain = chain;
+        Ok(())
     }
 
     /// Save now if there are unsaved changes (blocking until any in-flight save finishes).
