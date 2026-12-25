@@ -199,7 +199,7 @@ impl Case {
     /// Merge one or more duplicate entities into `keep_id`, preserving all
     /// provenance, properties, aliases, notes, bookmarks, claim citations, and
     /// relationships (rewiring endpoints, dropping newly formed self-loops,
-    /// and deduplicating identical parallel links).
+    /// and combining links that state the same fact).
     pub fn merge_entities(&mut self, keep_id: Id, merge_ids: &[Id]) -> Result<usize, CaseError> {
         if self.entity(keep_id).is_none() {
             return Err(CaseError::NotFound("entity".into()));
@@ -251,42 +251,45 @@ impl Case {
             }
         }
 
-        // 2. Rewire relationships, drop self-loops, and deduplicate identical `(from, to, kind)`.
-        let mut rewired: Vec<Relationship> = Vec::with_capacity(self.relationships.len());
-        let mut seen: HashMap<(Id, Id, String), usize> = HashMap::new();
+        // 2. Rewire relationships and drop self-loops. Links that state the
+        // same fact become one; a payment of another sum or day stays.
+        let mut kept: Vec<Relationship> = Vec::with_capacity(self.relationships.len());
+        let mut parallel: HashMap<(Id, Id, Option<Id>, String), Vec<usize>> = HashMap::new();
+        let (mut combined, mut dropped) = (Vec::new(), Vec::new());
         for mut r in std::mem::take(&mut self.relationships) {
-            if merge_set.contains(&r.from) {
-                r.from = keep_id;
-            }
-            if merge_set.contains(&r.to) {
-                r.to = keep_id;
+            // What two addresses moved in one transaction are two facts, also
+            // when the addresses become one item.
+            let address = if self.is_transaction(r.to) { Some(r.from) } else { self.is_transaction(r.from).then_some(r.to) };
+            for end in [&mut r.from, &mut r.to] {
+                if merge_set.contains(end) {
+                    *end = keep_id;
+                }
             }
             if r.from == r.to {
+                dropped.push(r.id);
                 continue;
             }
-            let key = (r.from, r.to, r.kind.clone());
-            if let Some(&idx) = seen.get(&key) {
-                let existing = &mut rewired[idx];
-                for prov in r.provenance {
-                    if !existing.provenance.iter().any(|p| p.id == prov.id) {
-                        existing.provenance.push(prov);
-                    }
+            if r.from != keep_id && r.to != keep_id {
+                kept.push(r);
+                continue;
+            }
+            let rejected = |r: &Relationship| r.review.status == ReviewStatus::Rejected;
+            let others = parallel.entry((r.from, r.to, address, r.kind.clone())).or_default();
+            let same = others.iter().copied().find(|&i| {
+                rejected(&kept[i]) == rejected(&r) && kept[i].same_fact(&r, address.is_some())
+            });
+            match same {
+                Some(i) => {
+                    combined.push(json!({"relationship_id": r.id, "into": kept[i].id}));
+                    kept[i].absorb(r);
                 }
-                if !r.notes.trim().is_empty() && !existing.notes.contains(r.notes.trim()) {
-                    if !existing.notes.trim().is_empty() {
-                        existing.notes.push_str("\n\n");
-                    }
-                    existing.notes.push_str(r.notes.trim());
+                None => {
+                    others.push(kept.len());
+                    kept.push(r);
                 }
-                if existing.weight.is_none() {
-                    existing.weight = r.weight;
-                }
-            } else {
-                seen.insert(key, rewired.len());
-                rewired.push(r);
             }
         }
-        self.relationships = rewired;
+        self.relationships = kept;
 
         // 3. Update groups and claim citations.
         for g in &mut self.groups {
@@ -325,7 +328,7 @@ impl Case {
         let count = absorbed.len();
         self.entities.retain(|e| !merge_set.contains(&e.id));
         self.rebuild_index();
-        self.log("entities_merged", json!({"keep_id": keep_id, "merged": merged_audit}));
+        self.log("entities_merged", json!({"keep_id": keep_id, "merged": merged_audit, "links_combined": combined, "links_dropped": dropped}));
         Ok(count)
     }
 

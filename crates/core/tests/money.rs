@@ -4,7 +4,7 @@
 
 mod common;
 
-use bananalyst_core::case::Case;
+use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::lookup::{Draft, LookupOutput, Registry};
 use bananalyst_core::model::*;
 use common::look_up;
@@ -332,6 +332,43 @@ fn merging_two_cases_counts_every_payment_once() {
     assert_eq!(donations(&mine), ["1000 on 2026-01-05", "250000 on 2026-02-05"]);
 }
 
+#[test]
+fn merging_two_items_keeps_every_payment() {
+    let mut case = Case::new("Money", "S.A.");
+    donation(&mut case, "Anna Donor", Some("1000"), Some("2026-01-05"));
+    donation(&mut case, "A. Donor", Some("250000"), Some("2026-03-09"));
+    donation(&mut case, "A. Donor", Some("1000"), Some("2026-01-05"));
+    donation(&mut case, "Somebody Else", Some("50"), Some("2026-01-05"));
+    // The analyst has worked on the second record of the first donation.
+    let twice = case.relationships[2].id;
+    case.set_notes(ItemRef::Relationship(twice), "Seen on the bank statement").unwrap();
+    case.set_review(ItemRef::Relationship(twice), ReviewStatus::Confirmed).unwrap();
+    case.set_grading(ItemRef::Relationship(twice), Grading::new(Reliability::A, Credibility::Confirmed)).unwrap();
+
+    let person = |name: &str| case.find_entity(EntityKind::Person, name).unwrap().id;
+    let (keep, other) = (person("Anna Donor"), person("A. Donor"));
+    case.merge_entities(keep, &[other]).unwrap();
+    assert_eq!(donations(&case), ["1000 on 2026-01-05", "250000 on 2026-03-09", "50 on 2026-01-05"]);
+    let first = &case.relationships[0];
+    assert_eq!(first.notes, "Seen on the bank statement");
+    assert!(first.review.status.is_confirmed());
+    assert_eq!((first.grading.reliability, first.graded_by.as_deref()), (Reliability::A, Some("S.A.")));
+    assert_eq!(first.provenance.len(), 2, "both records are kept as sources");
+}
+
+#[test]
+fn a_rejected_link_does_not_hide_a_good_one_when_items_are_merged() {
+    let mut case = Case::new("Money", "S.A.");
+    donation(&mut case, "Anna Donor", Some("1000"), Some("2026-01-05"));
+    donation(&mut case, "A. Donor", Some("1000"), Some("2026-01-05"));
+    case.set_review(ItemRef::Relationship(case.relationships[0].id), ReviewStatus::Rejected).unwrap();
+    let person = |name: &str| case.find_entity(EntityKind::Person, name).unwrap().id;
+    let (keep, other) = (person("Anna Donor"), person("A. Donor"));
+    case.merge_entities(keep, &[other]).unwrap();
+    let statuses: Vec<_> = case.relationships.iter().map(|r| r.review.status).collect();
+    assert_eq!(statuses, [ReviewStatus::Rejected, ReviewStatus::Unreviewed]);
+}
+
 const COLD: &str = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
 const WARM: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
 
@@ -355,4 +392,40 @@ fn a_payment_that_gets_confirmed_stays_one_payment() {
     }
     assert_eq!(paid_in_bitcoin(&case), ["0.5", "0.3"]);
     assert!(case.relationships.iter().filter(|r| r.kind == rel::SENT_FUNDS).all(|r| r.occurred_at.is_some()));
+}
+
+#[test]
+fn two_addresses_that_become_one_item_keep_what_each_paid() {
+    for (cold, warm, expected) in [(50_000_000, 30_000_000, ["0.5", "0.3"]), (50_000_000, 50_000_000, ["0.5", "0.5"])] {
+        let mut case = Case::new("Money", "S.A.");
+        let payment = spend(cold, warm, true);
+        look_up(&mut case, "btc-tx", EntityKind::Transaction, &"ab".repeat(32), std::slice::from_ref(&payment)).unwrap();
+        let address = |a: &str| case.find_entity(EntityKind::BitcoinAddress, a).unwrap().id;
+        let (keep, other) = (address(COLD), address(WARM));
+        case.merge_entities(keep, &[other]).unwrap();
+        assert_eq!(paid_in_bitcoin(&case), expected);
+
+        // Also when the case is then merged into another one, twice.
+        let mut mine = Case::new("Mine", "T.E.");
+        mine.merge_case(&case, "money.bcase").unwrap();
+        assert_eq!(paid_in_bitcoin(&mine), expected);
+        case.name = "Money, later".into();
+        mine.merge_case(&case, "money2.bcase").unwrap();
+        assert_eq!(paid_in_bitcoin(&mine), expected);
+    }
+}
+
+#[test]
+fn looking_again_at_a_transaction_of_merged_addresses_changes_no_amount() {
+    let mut whole = sent(1, DARIA, USDC, "0");
+    whole["token_transfers"] = json!([token(1, BORIS, ANNA, 50_000_000, (USDC, "USDC")), token(1, CLARA, ANNA, 100_000_000, (USDC, "USDC"))]);
+    let answer = [(blockscout(&format!("transactions/{}", tx(1))), whole)];
+    let mut case = Case::new("Money", "S.A.");
+    look_up(&mut case, "eth-tx", EntityKind::Transaction, &tx(1), &answer).unwrap();
+    let address = |a: &str| case.find_entity(EntityKind::EthereumAddress, a).unwrap().id;
+    let (keep, other) = (address(CLARA), address(BORIS));
+    case.merge_entities(keep, &[other]).unwrap();
+    look_up(&mut case, "eth-tx", EntityKind::Transaction, &tx(1), &answer).unwrap();
+    let from_clara: Vec<String> = links(&case).into_iter().filter(|l| l.starts_with("Clara")).collect();
+    assert_eq!(from_clara, ["Clara > tx1: sent_funds 100 USDC", "Clara > tx1: sent_funds 50 USDC"]);
 }
