@@ -549,9 +549,9 @@ pub struct Net {
     agent: RwLock<ureq::Agent>,
     auth_agent: RwLock<ureq::Agent>,
     ai_agent: RwLock<ureq::Agent>,
-    limiter: RateLimiter,
+    limiter: Arc<RateLimiter>,
     cache: Mutex<HashMap<String, CachedResponse>>,
-    health: Mutex<HashMap<String, SourceHealth>>,
+    health: Arc<Mutex<HashMap<String, SourceHealth>>>,
     /// When false, nothing is sent over the network (used by tests).
     online: bool,
     /// DNS-over-HTTPS resolver for the open case.
@@ -571,14 +571,26 @@ impl Net {
             agent: RwLock::new(agent),
             auth_agent: RwLock::new(auth_agent),
             ai_agent: RwLock::new(ai_agent),
-            limiter: RateLimiter::default(),
+            limiter: Arc::default(),
             cache: Mutex::new(HashMap::new()),
-            health: Mutex::new(HashMap::new()),
+            health: Arc::default(),
             online: true,
             doh: Mutex::new(crate::lookup::doh::DEFAULT_RESOLVER.to_string()),
             proxy_url: Mutex::new(None),
             proxy_fault: Mutex::new(None),
         })
+    }
+
+    /// A client for the case that is opened next. Work that is still running
+    /// or waiting keeps this one, with the proxy of the case it belongs to.
+    /// The pauses between requests to a source and what is known about the
+    /// state of the sources are shared.
+    pub fn for_next_case(&self) -> Arc<Net> {
+        let mut next = Arc::try_unwrap(Net::new()).ok().expect("fresh Arc");
+        next.limiter = self.limiter.clone();
+        next.health = self.health.clone();
+        next.online = self.online;
+        Arc::new(next)
     }
 
     /// Reconfigure the active HTTP client for a case's outbound proxy and
@@ -991,6 +1003,28 @@ mod tests {
         let other = Instant::now();
         rl.wait("y", Duration::from_millis(40));
         assert!(other.elapsed() < Duration::from_millis(30));
+    }
+
+    #[test]
+    fn the_next_case_gets_a_client_of_its_own() {
+        const TOR: &str = "socks5h://127.0.0.1:9050";
+        let first = Net::offline();
+        first.configure(Some(TOR), USER_AGENT).unwrap();
+        first.set_doh_url("https://doh.example/dns-query");
+        let cached = CachedResponse { status: 200, headers: vec![], body: b"{}".to_vec(), final_url: "https://a.example/".into(), retrieved_at: Utc::now() };
+        first.seed_cache(HashMap::from([("GET https://a.example/".to_string(), cached)]));
+        let get = |net: &Net| net.get("a", "https://a.example/", "*/*", Duration::ZERO).map(|r| r.from_cache);
+
+        let next = first.for_next_case();
+        assert_eq!((next.proxy_url(), next.doh_url()), (None, crate::lookup::doh::DEFAULT_RESOLVER.to_string()));
+        assert!(get(&next).is_err() && get(&first).unwrap(), "answers stay with their case");
+        next.configure(None, USER_AGENT).unwrap();
+        assert_eq!(first.proxy_url().as_deref(), Some(TOR), "work of the first case keeps its proxy");
+        // The pause between requests to one source counts across cases.
+        first.limiter.wait("a", Duration::from_millis(80));
+        let start = Instant::now();
+        next.limiter.wait("a", Duration::ZERO);
+        assert!(start.elapsed() >= Duration::from_millis(60));
     }
 
     #[test]

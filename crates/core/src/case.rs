@@ -1738,11 +1738,20 @@ impl Case {
     }
 
     pub fn fail_run(&mut self, run_id: Id, message: &str) {
-        if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
-            run.status = RunStatus::Failed { message: message.to_string() };
-            run.finished_at = Some(Utc::now());
-        }
+        let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) else { return };
+        run.status = RunStatus::Failed { message: message.to_string() };
+        run.finished_at = Some(Utc::now());
         self.log_system("lookup_failed", json!({"run_id": run_id, "error": message}));
+    }
+
+    /// Lookups that had not finished when the case was closed will never do
+    /// so, except those in `still_running`: mark them, instead of showing them
+    /// as running for ever.
+    pub fn end_lost_runs(&mut self, still_running: &std::collections::HashSet<Id>) {
+        let lost: Vec<Id> = self.runs.iter().filter(|r| r.status == RunStatus::Running && !still_running.contains(&r.id)).map(|r| r.id).collect();
+        for id in lost {
+            self.fail_run(id, "the case was closed before this lookup finished. Run it again to get its results");
+        }
     }
 
     fn run_provenance(&self, idx: usize) -> Provenance {

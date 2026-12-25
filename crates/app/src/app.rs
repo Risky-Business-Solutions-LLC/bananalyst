@@ -163,6 +163,8 @@ pub enum Protection {
 }
 
 pub struct Doc {
+    /// Which opening of a case this is. Work in the background belongs to one.
+    pub opening: u64,
     pub case: Case,
     pub protection: Protection,
     pub path: PathBuf,
@@ -178,6 +180,22 @@ pub struct Doc {
     pub external_conflict: bool,
     pub lock_refreshed_at: Instant,
     pub external_checked_at: Instant,
+}
+
+/// A case that was open before, for work that was started in it.
+pub struct ClosedCase {
+    id: Id,
+    path: PathBuf,
+    name: String,
+    /// Lookups that had not finished yet.
+    runs: HashSet<Id>,
+}
+
+/// What came out of work that was started for one case.
+pub enum CaseWork {
+    Captured(Result<CaptureOutput, String>),
+    RenderedCaptured(Box<Result<bananalyst_core::web_capture::RenderedCaptureOutput, String>>),
+    Timestamped { evidence_id: Id, result: Result<(TimestampToken, Vec<u8>), String> },
 }
 
 struct SaveJob {
@@ -408,9 +426,7 @@ pub enum Action {
 
 pub enum Bg {
     Opened(Box<Result<(Case, Protection, PathBuf), String>>),
-    Captured(Result<CaptureOutput, String>),
-    RenderedCaptured(Box<Result<bananalyst_core::web_capture::RenderedCaptureOutput, String>>),
-    Timestamped { evidence_id: Id, result: Result<(TimestampToken, Vec<u8>), String> },
+    ForCase { opening: u64, work: CaseWork },
     AiProgress { seq: u64, progress: bananalyst_core::ai::AiProgress },
     AiFinished { seq: u64, result: Result<bananalyst_core::ai::AiOutcome, String> },
     MasterUnlocked(Result<MasterKey, String>, Option<PathBuf>),
@@ -512,6 +528,14 @@ pub struct App {
     pub engine: Engine,
     pub tools: plugins::ToolSet,
     pub doc: Option<Doc>,
+    /// The number of the latest opening of a case.
+    pub openings: u64,
+    /// Cases closed since the app started, by opening.
+    pub closed: HashMap<u64, ClosedCase>,
+    /// Results for cases that are closed at the moment. They are added when
+    /// the case is opened again, never to another one.
+    pub late_work: Vec<(u64, CaseWork)>,
+    pub late_runs: Vec<JobEvent>,
     pub view: View,
     pub selection: Vec<ItemRef>,
     pub inspector_tab: InspectorTab,
@@ -588,6 +612,10 @@ impl App {
             engine,
             tools: plugins::ToolSet::default(),
             doc: None,
+            openings: 0,
+            closed: HashMap::new(),
+            late_work: Vec::new(),
+            late_runs: Vec::new(),
             view: View::Canvas,
             selection: Vec::new(),
             inspector_tab: InspectorTab::Inspector,
@@ -1011,6 +1039,49 @@ impl App {
         self.prefs.last_case = Some(path);
         self.prefs.save();
         self.toast(format!("Opened \u{201c}{name}\u{201d}"), Tone::Info);
+        self.take_late_results();
+    }
+
+    /// Whether work that was started in this opening of a case belongs to the
+    /// case that is open now: the same opening, or the same file opened again.
+    fn is_for_open_case(&self, opening: u64) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        doc.opening == opening || self.closed.get(&opening).is_some_and(|c| c.id == doc.case.id && c.path == doc.path)
+    }
+
+    /// Add what has finished for this case since it was closed.
+    fn take_late_results(&mut self) {
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_work).into_iter().partition(|(opening, _)| self.is_for_open_case(*opening));
+        self.late_work = others;
+        for (_, work) in mine {
+            self.add_work(work);
+        }
+        // In this order, so that a lookup that finishes right now is seen.
+        let going = self.engine.running_ids();
+        self.take_lookup_results();
+        if let Some(doc) = &mut self.doc {
+            doc.case.end_lost_runs(&going);
+        }
+    }
+
+    /// Work that was started for a case is done: add it to that case, or keep
+    /// it until the case is opened again.
+    fn finish_work(&mut self, opening: u64, work: CaseWork) {
+        if self.is_for_open_case(opening) {
+            return self.add_work(work);
+        }
+        let what = match &work {
+            CaseWork::Captured(_) | CaseWork::RenderedCaptured(_) => "web capture",
+            CaseWork::Timestamped { .. } => "time-stamp",
+        };
+        match self.closed.get(&opening) {
+            Some(c) => {
+                let text = format!("The {what} for \u{201c}{}\u{201d} has finished. It will be added when you open that case again.", c.name);
+                self.late_work.push((opening, work));
+                self.toast(text, Tone::Info);
+            }
+            None => self.toast(format!("The {what} was not kept, because it was for a sample case that is closed now."), Tone::Info),
+        }
     }
 
     /// Release the sidecar lock file for the currently open case, if any.
@@ -1320,9 +1391,19 @@ impl App {
     }
 
     /// Nothing of the case that was open may show up in, or be sent with, the
-    /// next one.
+    /// next one. Lookups and captures that are still running go on, with the
+    /// proxy of their own case, and wait for it to be opened again.
     fn put_case_away(&mut self) {
-        self.doc = None;
+        if let Some(doc) = self.doc.take().filter(|d| !d.is_sample) {
+            let going = self.engine.running_ids();
+            let runs: HashSet<Id> = doc.case.runs.iter().map(|r| r.id).filter(|id| going.contains(id)).collect();
+            if !runs.is_empty() {
+                let (lookups, its) = if runs.len() == 1 { ("1 lookup is".to_string(), "Its") } else { (format!("{} lookups are", runs.len()), "Their") };
+                self.toast(format!("{lookups} still running for \u{201c}{}\u{201d}. {its} results will be added when you open that case again.", doc.case.name), Tone::Info);
+            }
+            self.closed.insert(doc.opening, ClosedCase { id: doc.case.id, path: doc.path, name: doc.case.name, runs });
+        }
+        self.engine.net = self.engine.net.for_next_case();
         self.selection.clear();
         self.notes.clear();
         self.renaming = None;
@@ -1335,7 +1416,6 @@ impl App {
         self.put_case_away();
         let chain = case.audit.verify().map_err(|e| e.to_string());
         self.apply_case_net(&case.settings);
-        self.engine.net.clear_cache();
         self.engine.net.seed_cache(case.cache_snapshot());
         if !is_sample && self.demo.demo.is_none() {
             self.prefs.note_opened(&path);
@@ -1363,7 +1443,9 @@ impl App {
         };
         let verified_audit_len = if chain.is_ok() { case.audit.len() } else { 0 };
         let now = Instant::now();
+        self.openings += 1;
         self.doc = Some(Doc {
+            opening: self.openings,
             case,
             protection,
             path,
@@ -1536,78 +1618,12 @@ impl App {
                     self.prefs.save();
                     self.reload_tools();
                 }
-                Bg::Captured(r) => {
-                    self.busy = None;
-                    match r {
-                        Ok(out) => {
-                            if let Some(doc) = &mut self.doc {
-                                let status = out.status;
-                                let stamped = out.timestamp.is_some();
-                                let tsa_err = out.timestamp_error.clone();
-                                let id = capture::finish_web_capture(&mut doc.case, out);
-                                self.selection = vec![ItemRef::Evidence(id)];
-                                let mut msg = format!("Captured (HTTP {status}), hashed{}", if stamped { " and time-stamped" } else { "" });
-                                if let Some(e) = tsa_err {
-                                    msg.push_str(&format!(". Time-stamp failed: {e}"));
-                                }
-                                self.mark_dirty();
-                                self.toast(msg, Tone::Info);
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(doc) = &mut self.doc {
-                                doc.case.log("capture_failed", serde_json::json!({"error": e}));
-                            }
-                            self.mark_dirty();
-                            self.toast(format!("Capture failed: {e}"), Tone::Problem);
-                        }
+                Bg::ForCase { opening, work } => {
+                    if !matches!(work, CaseWork::Timestamped { .. }) {
+                        self.busy = None;
                     }
+                    self.finish_work(opening, work);
                 }
-                Bg::RenderedCaptured(r) => {
-                    self.busy = None;
-                    match *r {
-                        Ok(out) => {
-                            if let Some(doc) = &mut self.doc {
-                                let res = capture::finish_rendered_web_capture(&mut doc.case, out);
-                                let focus_id = res.screenshot_id.unwrap_or(res.wacz_id);
-                                self.selection = vec![ItemRef::Evidence(focus_id)];
-                                self.inspector_tab = InspectorTab::Inspector;
-                                let mut parts = vec!["WACZ archive".to_string()];
-                                if res.screenshot_id.is_some() {
-                                    parts.push(if res.screenshot_c2pa_signed {
-                                        "C2PA-signed PNG screenshot".into()
-                                    } else {
-                                        "PNG screenshot".into()
-                                    });
-                                }
-                                parts.push("page text".into());
-                                let mut msg = format!("Preserved {}", parts.join(", "));
-                                if !res.warnings.is_empty() {
-                                    msg.push_str(&format!(" ({})", res.warnings.join("; ")));
-                                }
-                                self.mark_dirty();
-                                self.toast(msg, Tone::Info);
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(doc) = &mut self.doc {
-                                doc.case.log("rendered_capture_failed", serde_json::json!({"error": e}));
-                            }
-                            self.mark_dirty();
-                            self.toast(format!("Rendered capture failed: {e}"), Tone::Problem);
-                        }
-                    }
-                }
-                Bg::Timestamped { evidence_id, result } => match result {
-                    Ok((token, der)) => {
-                        if let Some(doc) = &mut self.doc {
-                            doc.case.attach_timestamp(evidence_id, token, der);
-                            self.mark_dirty();
-                            self.toast("RFC 3161 time-stamp token recorded", Tone::Info);
-                        }
-                    }
-                    Err(e) => self.toast(format!("Time-stamp failed: {e}"), Tone::Problem),
-                },
                 Bg::AiProgress { seq, progress } => {
                     if seq == self.assistant.request_seq {
                         self.assistant.push_progress(progress);
@@ -1682,36 +1698,94 @@ impl App {
                 }
             }
         }
-        let events = self.engine.poll();
+        self.take_lookup_results();
+    }
+
+    /// Store finished work in the open case.
+    fn add_work(&mut self, work: CaseWork) {
+        let Some(doc) = &mut self.doc else { return };
+        let (text, tone) = match work {
+            CaseWork::Captured(Ok(out)) => {
+                let mut text = format!("Captured (HTTP {}), hashed{}", out.status, if out.timestamp.is_some() { " and time-stamped" } else { "" });
+                if let Some(e) = &out.timestamp_error {
+                    text.push_str(&format!(". Time-stamp failed: {e}"));
+                }
+                let id = capture::finish_web_capture(&mut doc.case, out);
+                self.selection = vec![ItemRef::Evidence(id)];
+                (text, Tone::Info)
+            }
+            CaseWork::Captured(Err(e)) => {
+                doc.case.log("capture_failed", serde_json::json!({"error": e}));
+                (format!("Capture failed: {e}"), Tone::Problem)
+            }
+            CaseWork::RenderedCaptured(out) => match *out {
+                Ok(out) => {
+                    let res = capture::finish_rendered_web_capture(&mut doc.case, out);
+                    self.selection = vec![ItemRef::Evidence(res.screenshot_id.unwrap_or(res.wacz_id))];
+                    self.inspector_tab = InspectorTab::Inspector;
+                    let mut parts = vec!["WACZ archive"];
+                    if res.screenshot_id.is_some() {
+                        parts.push(if res.screenshot_c2pa_signed { "C2PA-signed PNG screenshot" } else { "PNG screenshot" });
+                    }
+                    parts.push("page text");
+                    let mut text = format!("Preserved {}", parts.join(", "));
+                    if !res.warnings.is_empty() {
+                        text.push_str(&format!(" ({})", res.warnings.join("; ")));
+                    }
+                    (text, Tone::Info)
+                }
+                Err(e) => {
+                    doc.case.log("rendered_capture_failed", serde_json::json!({"error": e}));
+                    (format!("Rendered capture failed: {e}"), Tone::Problem)
+                }
+            },
+            CaseWork::Timestamped { evidence_id, result: Ok((token, der)) } => {
+                doc.case.attach_timestamp(evidence_id, token, der);
+                ("RFC 3161 time-stamp token recorded".to_string(), Tone::Info)
+            }
+            CaseWork::Timestamped { result: Err(e), .. } => return self.toast(format!("Time-stamp failed: {e}"), Tone::Problem),
+        };
+        self.mark_dirty();
+        self.toast(text, tone);
+    }
+
+    /// Add the results of finished lookups to the open case. Those of a case
+    /// that is closed wait until it is opened again.
+    fn take_lookup_results(&mut self) {
+        let mut events = std::mem::take(&mut self.late_runs);
+        events.extend(self.engine.poll());
         if events.is_empty() {
             return;
         }
+        let (mine, others): (Vec<_>, Vec<_>) =
+            events.into_iter().partition(|ev| self.case().and_then(|c| c.run(ev.run_id())).is_some_and(|r| r.status == RunStatus::Running));
+        self.late_runs = others;
+        self.late_runs.retain(|ev| self.closed.values().any(|c| c.runs.contains(&ev.run_id())));
+        let Some(doc) = self.doc.as_mut().filter(|_| !mine.is_empty()) else { return };
         let mut added: Vec<Id> = Vec::new();
         let mut messages: Vec<(String, Tone)> = Vec::new();
-        if let Some(doc) = &mut self.doc {
-            for ev in events {
-                match ev {
-                    JobEvent::Finished { run_id, output } => {
-                        if doc.case.complete_run(run_id, output).is_ok() && doc.case.settings.results_mode == ResultsMode::Canvas {
-                            if let Ok(new) = doc.case.apply_run_to_canvas(run_id) {
-                                let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
-                                let groups = doc.case.groups.iter().filter(|g| g.run_id == Some(run_id)).count();
-                                let undo_hint = crate::style::cmd("Z");
-                                let msg = if groups > 0 {
-                                    format!("{title}: {} new items ({groups} folded into a group). {undo_hint} undoes.", new.len())
-                                } else {
-                                    format!("{title}: {} new items on the canvas. {undo_hint} undoes.", new.len())
-                                };
-                                messages.push((msg, Tone::Info));
-                                added.extend(new);
-                            }
+        for ev in mine {
+            match ev {
+                JobEvent::Finished { run_id, output } => {
+                    if doc.case.complete_run(run_id, output).is_ok() && doc.case.settings.results_mode == ResultsMode::Canvas {
+                        if let Ok(new) = doc.case.apply_run_to_canvas(run_id) {
+                            let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
+                            let groups = doc.case.groups.iter().filter(|g| g.run_id == Some(run_id)).count();
+                            let undo_hint = crate::style::cmd("Z");
+                            let msg = if groups > 0 {
+                                format!("{title}: {} new items ({groups} folded into a group). {undo_hint} undoes.", new.len())
+                            } else {
+                                format!("{title}: {} new items on the canvas. {undo_hint} undoes.", new.len())
+                            };
+                            messages.push((msg, Tone::Info));
+                            added.extend(new);
                         }
                     }
-                    JobEvent::Failed { run_id, message } => {
-                        doc.case.fail_run(run_id, &message);
-                        let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
-                        messages.push((format!("{title} failed: {}", bananalyst_core::util::shorten(&message, 160)), Tone::Problem));
-                    }
+                }
+                JobEvent::Failed { run_id, message } => {
+                    doc.case.fail_run(run_id, &message);
+                    let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
+                    messages.push((format!("{title} failed: {}", bananalyst_core::util::shorten(&message, 160)), Tone::Problem));
                 }
             }
         }
@@ -2650,6 +2724,9 @@ impl App {
         // Rename the file too, if the new name is free.
         let new_path = doc.path.with_file_name(format!("{}.bcase", bananalyst_core::util::safe_file_name(&name)));
         if !new_path.exists() && doc.path.exists() && std::fs::rename(&doc.path, &new_path).is_ok() {
+            for c in self.closed.values_mut().filter(|c| c.path == doc.path) {
+                c.path = new_path.clone();
+            }
             doc.path = new_path.clone();
             self.prefs.last_case = Some(new_path);
             self.prefs.save();
@@ -3139,10 +3216,10 @@ impl App {
             return;
         };
         let Some(sha) = case.evidence_item(evidence_id).map(|e| e.sha256.clone()) else { return };
-        let (net, tx) = (self.engine.net.clone(), self.bg_tx.clone());
+        let (net, tx, opening) = (self.engine.net.clone(), self.bg_tx.clone(), self.openings);
         std::thread::spawn(move || {
             let result = capture::timestamp_evidence_hash(&net, &tsa_url, &sha);
-            let _ = tx.send(Bg::Timestamped { evidence_id, result });
+            let _ = tx.send(Bg::ForCase { opening, work: CaseWork::Timestamped { evidence_id, result } });
         });
     }
 
@@ -3333,11 +3410,11 @@ impl App {
         let r = capture::begin_web_capture(&mut doc.case, url);
         self.mark_dirty();
         let ticket = r.map_err(|e| e.to_string())?;
-        let (net, tx) = (self.engine.net.clone(), self.bg_tx.clone());
+        let (net, tx, opening) = (self.engine.net.clone(), self.bg_tx.clone(), self.openings);
         self.busy = Some(format!("Capturing {}\u{2026}", ticket.url));
         std::thread::spawn(move || {
             let r = capture::fetch_web_capture(&net, &ticket);
-            let _ = tx.send(Bg::Captured(r));
+            let _ = tx.send(Bg::ForCase { opening, work: CaseWork::Captured(r) });
         });
         Ok(())
     }
@@ -3378,11 +3455,11 @@ impl App {
             timeout_secs: 60,
             allow_loopback_for_tests: false,
         };
-        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
+        let (net, tx, ctx2, opening) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone(), self.openings);
         self.busy = Some(format!("Preserving {} ({})\u{2026}", ticket.url, browser.name));
         std::thread::spawn(move || {
             let r = bananalyst_core::web_capture::fetch_rendered_web_capture(&net, &ticket, &opts);
-            let _ = tx.send(Bg::RenderedCaptured(Box::new(r)));
+            let _ = tx.send(Bg::ForCase { opening, work: CaseWork::RenderedCaptured(Box::new(r)) });
             ctx2.request_repaint();
         });
         Ok(())

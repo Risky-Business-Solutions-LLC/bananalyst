@@ -1,13 +1,19 @@
 //! Checks on the whole app window: what the analyst sees and what ends up in
 //! the case file, not only what one function returns.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bananalyst_core::ai::{self, AiConfig, AiError, AiTransport};
 use bananalyst_core::canvas::NewItem;
 use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::casefile::{self, KdfParams, MasterKey};
+use bananalyst_core::lookup::{Lookup, LookupOutput, LookupSpec};
 use bananalyst_core::model::*;
+use bananalyst_core::net::Net;
 use eframe::egui;
 use egui_kittest::Harness;
 
@@ -182,7 +188,7 @@ fn a_newly_opened_case_starts_with_an_empty_chat() {
         app.poll_background();
         assert_eq!(app.assistant.chat_turns.len(), 1);
         let late = answer(app, "What does INFORMANT-A know?");
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         app.assistant.request_seq += 1;
         app.assistant.running = Some("Chat".into());
         app.assistant.active_cancel = Some(stop.clone());
@@ -202,6 +208,126 @@ fn a_newly_opened_case_starts_with_an_empty_chat() {
             std::fs::remove_file(&doc.path).unwrap();
         }
     }
+}
+
+/// Let background work arrive until `done`.
+fn wait_until(app: &mut App, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(app) {
+        assert!(Instant::now() < deadline, "the background work never finished");
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll_background();
+    }
+    app.poll_background();
+}
+
+/// The address of a web page that answers only after it is told to.
+fn slow_page(body: &'static str) -> (String, Sender<()>) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/page", server.local_addr().unwrap());
+    let (go, wait) = channel();
+    std::thread::spawn(move || {
+        let (mut s, _) = server.accept().unwrap();
+        let _ = s.read(&mut [0; 4096]);
+        let _ = wait.recv();
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    (url, go)
+}
+
+#[test]
+fn a_capture_is_added_to_the_case_it_was_started_for() {
+    let dir = Folder::new("late-capture");
+    let (a, b) = (dir.case("A", "Jane"), dir.case("B", "John"));
+    let mut h = window_with(&a);
+    let app = h.state_mut();
+    let evidence = |app: &App| app.doc.as_ref().unwrap().case.evidence.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
+    let (url, go) = slow_page("<p>for case A</p>");
+    app.start_capture(&url).unwrap();
+    app.open_path(b.clone());
+    let audit = app.doc.as_ref().unwrap().case.audit.len();
+    go.send(()).unwrap();
+    wait_until(app, |app| app.busy.is_none());
+    assert!(evidence(app).is_empty(), "stored in the case that happened to be open");
+    assert_eq!(app.doc.as_ref().unwrap().case.audit.len(), audit);
+    assert!(last_toast(app).0.contains("\u{201c}A\u{201d}"), "{:?}", last_toast(app));
+
+    app.open_path(a.clone());
+    assert_eq!(evidence(app), [format!("Capture of {url}")]);
+    // Once is enough, and it is part of the file.
+    app.save();
+    app.open_path(b);
+    app.open_path(a);
+    assert_eq!(evidence(app).len(), 1);
+
+    // A capture that ends while its case is open again belongs to it too,
+    // also when the case has another name by then.
+    let (url, go) = slow_page("<p>also for case A</p>");
+    app.start_capture(&url).unwrap();
+    app.open_sample("finance");
+    let sample = evidence(app).len();
+    app.open_path(dir.0.join("A.bcase"));
+    app.rename_case("A renamed");
+    go.send(()).unwrap();
+    wait_until(app, |app| app.busy.is_none());
+    assert_eq!(evidence(app).len(), 2);
+    app.open_sample("finance");
+    assert_eq!(evidence(app).len(), sample);
+}
+
+/// A lookup that waits until it is told to go on, then says which proxy it
+/// would use.
+struct Held(LookupSpec, Mutex<Receiver<()>>);
+
+impl Lookup for Held {
+    fn spec(&self) -> &LookupSpec {
+        &self.0
+    }
+    fn run_one(&self, _: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+        let _ = self.1.lock().unwrap().recv();
+        Ok(LookupOutput { notes: vec![format!("proxy: {:?}", net.proxy_url())], ..Default::default() })
+    }
+}
+
+#[test]
+fn a_lookup_of_a_closed_case_keeps_its_proxy_and_waits_for_the_case() {
+    let dir = Folder::new("late-lookup");
+    let (a, b) = (dir.case("A", "Jane"), dir.case("B", "John"));
+    let mut h = window_with(&a);
+    let app = h.state_mut();
+    let mut spec = app.registry.all()[0].spec().clone();
+    spec.id = "held".into();
+    spec.name = "Held lookup".into();
+    spec.accepts = vec![EntityKind::Person];
+    let (go, wait) = channel();
+    app.registry.add(Arc::new(Held(spec, Mutex::new(wait))));
+    let settings = {
+        let case = &mut app.doc.as_mut().unwrap().case;
+        case.set_network_opsec(Some(TOR), UserAgentProfile::Bananalyst).unwrap();
+        case.settings.clone()
+    };
+    app.apply_case_net(&settings);
+    let jane = ItemRef::Entity(app.doc.as_ref().unwrap().case.entities[0].id);
+    app.run_lookup("held", &[jane]);
+    let status = |app: &App| app.doc.as_ref().unwrap().case.runs.iter().map(|r| (r.status.clone(), r.notes.clone())).collect::<Vec<_>>();
+
+    // Case B has no proxy. The lookup of case A must not notice.
+    app.open_path(b);
+    assert_eq!(app.engine.net.proxy_url(), None);
+    let audit = app.doc.as_ref().unwrap().case.audit.len();
+    go.send(()).unwrap();
+    wait_until(app, |app| app.engine.running() == 0);
+    assert!(status(app).is_empty() && app.doc.as_ref().unwrap().case.audit.len() == audit);
+    app.open_path(a.clone());
+    assert_eq!(status(app), [(RunStatus::Finished, vec![format!("proxy: {:?}", Some(TOR))])]);
+
+    // One that never finishes, because the app ended, is not running for ever.
+    app.run_lookup("held", &[jane]);
+    app.save();
+    let mut h = window_with(&a);
+    let app = h.state_mut();
+    let (last, _) = status(app).pop().unwrap();
+    assert!(matches!(&last, RunStatus::Failed { message } if message.contains("Run it again")), "{last:?}");
 }
 
 #[test]
