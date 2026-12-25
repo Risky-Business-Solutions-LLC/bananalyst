@@ -2240,7 +2240,7 @@ impl Dialog {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Model name");
-                                    ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-2.5-flash, claude-sonnet-4-20250514").desired_width(260.0));
+                                    ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-3.5-flash-lite, claude-sonnet-5-6").desired_width(260.0));
                                     let probing = ai_probe.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
                                     if ui.add_enabled(!probing, egui::Button::new("Test & detect models")).clicked() {
                                         let slot = Arc::new(Mutex::new(None));

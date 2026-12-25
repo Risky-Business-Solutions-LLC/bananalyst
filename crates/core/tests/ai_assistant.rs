@@ -1193,10 +1193,12 @@ fn an_answer_that_breaks_off_is_no_empty_result() {
     }
 }
 
-/// A stand-in for an AI server on this computer: its address, and the path and
-/// body of each request it got. Each path has its own answer.
+/// The path and body of each request an AI server got.
 type Requests = std::sync::Arc<Mutex<Vec<(String, serde_json::Value)>>>;
-fn ai_server(answers: Vec<(&'static str, String)>) -> (String, Requests) {
+
+/// A stand-in for an AI server on this computer, which answers each request
+/// with a status and a text: its address, and what it was asked.
+fn ai_server(answer: impl Fn(&str, &serde_json::Value) -> (u16, String) + Send + 'static) -> (String, Requests) {
     use std::io::{BufRead, BufReader, Read, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
@@ -1210,11 +1212,10 @@ fn ai_server(answers: Vec<(&'static str, String)>) -> (String, Requests) {
             let mut body = vec![0; length.unwrap_or(0)];
             reader.read_exact(&mut body).unwrap();
             let path = head[0].split(' ').nth(1).unwrap_or("").to_string();
-            let answer = answers.iter().find(|(p, _)| *p == path).map(|(_, answer)| answer.as_str());
-            let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
-            let answer = answer.unwrap_or("{}");
-            seen.lock().unwrap().push((path, serde_json::from_slice(&body).unwrap_or_default()));
-            let _ = write!(reader.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            let (status, answer) = answer(&path, &body);
+            seen.lock().unwrap().push((path, body));
+            let _ = write!(reader.get_mut(), "HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
         }
     });
     (url, requests)
@@ -1225,10 +1226,12 @@ fn ai_server(answers: Vec<(&'static str, String)>) -> (String, Requests) {
 fn ollama_gets_enough_context_for_a_long_text() {
     let net = bananalyst_core::net::Net::new();
     let context = |running: Option<&str>, prompt_bytes: usize| {
-        let chat = "{\"message\":{\"content\":\"{\\\"entities\\\":\"}}\n{\"message\":{\"content\":\"[]}\"},\"done\":true}\n".to_string();
-        let mut answers = vec![("/api/chat", chat)];
-        answers.extend(running.map(|r| ("/api/ps", r.to_string())));
-        let (base_url, requests) = ai_server(answers);
+        let running = running.map(str::to_string);
+        let (base_url, requests) = ai_server(move |path, _| match (path, &running) {
+            ("/api/chat", _) => (200, "{\"message\":{\"content\":\"{\\\"entities\\\":\"}}\n{\"message\":{\"content\":\"[]}\"},\"done\":true}\n".into()),
+            ("/api/ps", Some(running)) => (200, running.clone()),
+            _ => (404, "{}".into()),
+        });
         let config = AiConfig { base_url, model: "llama3.2".into(), ..AiConfig::default() };
         let transport = ai::HttpTransport { net: &net, cancel: None };
         assert_eq!(transport.complete(&config, "", &"x".repeat(prompt_bytes), None).unwrap(), r#"{"entities":[]}"#);
@@ -1246,4 +1249,36 @@ fn ollama_gets_enough_context_for_a_long_text() {
     assert_eq!(context(Some(&loaded("llama3.2:1b", 32768)), part), Some(16384), "this is another model");
     assert_eq!(context(None, 2000), None, "the usual size is enough");
     assert_eq!(context(Some(&loaded("llama3.2:latest", 32768)), 2000), Some(32768), "a short question does not load it again either");
+}
+
+/// Newer cloud models refuse a request that sets a temperature, and spend a
+/// part of the answer's length on thinking.
+#[test]
+fn newer_cloud_models_are_asked_in_a_way_they_accept() {
+    let net = bananalyst_core::net::Net::new();
+    let claude = (AiBackend::Anthropic, "/v1/messages", r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"[1]"}}"#);
+    let openai = (AiBackend::CustomOpenAi, "/v1/chat/completions", r#"{"choices":[{"delta":{"content":"[1]"}}]}"#);
+    for (backend, path, line) in [claude, openai] {
+        let ask = |answer: fn(&serde_json::Value) -> Option<(u16, &'static str)>| {
+            let (base_url, requests) = ai_server(move |_, body| match answer(body) {
+                Some((status, text)) => (status, text.to_string()),
+                None => (200, format!("event: x\ndata: {line}\n\n")),
+            });
+            let config = AiConfig { backend, base_url, model: "a-model".into() };
+            let answer = ai::HttpTransport { net: &net, cancel: None }.complete(&config, "", "Hello", Some("key"));
+            let requests = std::mem::take(&mut *requests.lock().unwrap());
+            assert!(requests.iter().all(|(p, _)| p == path), "{requests:?}");
+            let temperatures: Vec<Option<f64>> = requests.iter().map(|(_, body)| body["temperature"].as_f64()).collect();
+            (answer, temperatures, requests[0].1["max_tokens"].as_u64())
+        };
+        let (answer, temperatures, longest) = ask(|_| None);
+        assert_eq!((answer.unwrap().as_str(), temperatures), ("[1]", vec![Some(0.1)]), "{path}: accepted as before");
+        assert!(longest.is_none_or(|tokens| tokens as usize > ai::MAX_AI_EVIDENCE_BYTES), "{path}: the translation of a full part fits");
+        let (answer, temperatures, _) = ask(|body| body.get("temperature").map(|_| (400, "`temperature` is not supported with this model.")));
+        assert_eq!((answer.unwrap().as_str(), temperatures), ("[1]", vec![Some(0.1), None]), "{path}: asked again without it");
+        let (answer, temperatures, _) = ask(|_| Some((400, "No credit left.")));
+        assert!(answer.unwrap_err().to_string().contains("No credit left.") && temperatures.len() == 1, "{path}: another refusal is final");
+        let (answer, _, _) = ask(|_| Some((200, "data: {\"delta\":{\"stop_reason\":\"refusal\"},\"choices\":[{\"finish_reason\":\"refusal\"}]}\n")));
+        assert!(answer.unwrap_err().to_string().contains("ended without an answer (refusal)"), "{path}");
+    }
 }

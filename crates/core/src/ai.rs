@@ -47,6 +47,9 @@ pub const MAX_AI_TOTAL_BYTES: usize = 48 * 1024;
 const MAX_AI_EVIDENCE_ITEMS: usize = 6;
 /// With less room than this left in a prompt, a text is left out of it.
 const MIN_AI_EVIDENCE_BYTES: usize = 512;
+/// The longest answer to accept from Claude, in tokens: room for the thinking
+/// of newer models and for the translation of a full part.
+const ANTHROPIC_MAX_TOKENS: usize = 32_000;
 /// Maximum bytes stored in an `EvidenceKind::AiOutput` forensic record.
 pub const MAX_AI_AUDIT_BLOB_BYTES: usize = 256 * 1024;
 
@@ -115,9 +118,9 @@ impl AiBackend {
             AiBackend::Ollama => "llama3.2",
             AiBackend::LmStudio => "local-model",
             AiBackend::LlamaCpp => "local-model",
-            AiBackend::OpenAi => "gpt-4o-mini",
-            AiBackend::Anthropic => "claude-sonnet-4-20250514",
-            AiBackend::Gemini => "gemini-2.5-flash",
+            AiBackend::OpenAi => "gpt-6-luna",
+            AiBackend::Anthropic => "claude-sonnet-5-6",
+            AiBackend::Gemini => "gemini-3.5-flash-lite",
             AiBackend::CustomOpenAi => "",
         }
     }
@@ -456,6 +459,44 @@ impl HttpTransport<'_> {
     }
 }
 
+impl HttpTransport<'_> {
+    /// Send one streaming request: the HTTP status and the whole answer. Each
+    /// line of a successful answer goes to `on_line` as it arrives.
+    fn post_stream(&self, url: &str, headers: &[(&str, String)], payload: &Value, on_line: &mut dyn FnMut(&str)) -> Result<(u16, String), AiError> {
+        let body = serde_json::to_vec(payload).expect("json");
+        if !is_loopback_url(url).map_err(AiError::InvalidEndpoint)? {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            return self.net.ai_post_stream(url, &headers, &body, self.cancel.as_deref(), on_line).map_err(|e| AiError::Transport(e.to_string()));
+        }
+        let agent = build_loopback_agent();
+        let mut req = agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json");
+        for (k, v) in headers {
+            req = req.header(*k, v.as_str());
+        }
+        let mut resp = req.send(&body[..]).map_err(|e| AiError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let mut reader = BufReader::new(resp.body_mut().as_reader().take(4 * 1024 * 1024));
+        let mut all = String::new();
+        let mut line = String::new();
+        loop {
+            if self.is_cancelled() {
+                return Err(AiError::Transport("cancelled".into()));
+            }
+            line.clear();
+            if reader.read_line(&mut line).map_err(|e| AiError::Transport(e.to_string()))? == 0 {
+                return Ok((status, all));
+            }
+            if (200..=299).contains(&status) {
+                on_line(&line);
+            }
+            all.push_str(&line);
+        }
+    }
+}
+
 impl AiTransport for HttpTransport<'_> {
     fn complete(&self, config: &AiConfig, system: &str, user: &str, api_key: Option<&str>) -> Result<String, AiError> {
         self.complete_streaming(config, system, user, api_key, true, &|_| {})
@@ -496,12 +537,12 @@ impl AiTransport for HttpTransport<'_> {
         }
 
         // OpenAI-compatible & Anthropic SSE streaming path.
-        let (url, body, headers): (String, Vec<u8>, Vec<(&str, String)>) = match config.backend {
+        let (url, mut payload, headers): (String, Value, Vec<(&str, String)>) = match config.backend {
             AiBackend::Anthropic => {
                 let u = normalize_v1_url(&config.base_url, "/messages");
                 let payload = json!({
                     "model": config.model.trim(),
-                    "max_tokens": 2048,
+                    "max_tokens": ANTHROPIC_MAX_TOKENS,
                     "temperature": 0.1,
                     "stream": true,
                     "system": system,
@@ -511,7 +552,7 @@ impl AiTransport for HttpTransport<'_> {
                 if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
                     hdrs.push(("x-api-key", k.to_string()));
                 }
-                (u, serde_json::to_vec(&payload).expect("json"), hdrs)
+                (u, payload, hdrs)
             }
             _ => {
                 let u = normalize_v1_url(&config.base_url, "/chat/completions");
@@ -528,7 +569,7 @@ impl AiTransport for HttpTransport<'_> {
                 if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
                     hdrs.push(("Authorization", format!("Bearer {k}")));
                 }
-                (u, serde_json::to_vec(&payload).expect("json"), hdrs)
+                (u, payload, hdrs)
             }
         };
 
@@ -539,6 +580,7 @@ impl AiTransport for HttpTransport<'_> {
         });
 
         let mut streamed_content = String::new();
+        let mut stop_reason = String::new();
         let is_anthropic = config.backend == AiBackend::Anthropic;
         let mut handle_line = |line: &str| {
             let trimmed = line.trim();
@@ -547,6 +589,10 @@ impl AiTransport for HttpTransport<'_> {
                 return;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+            let reason = if is_anthropic { v.pointer("/delta/stop_reason") } else { v.pointer("/choices/0/finish_reason") };
+            if let Some(reason) = reason.and_then(Value::as_str) {
+                stop_reason = reason.to_string();
+            }
             if is_anthropic {
                 if v.get("type").and_then(Value::as_str) == Some("content_block_delta") {
                     if let Some(delta) = v.get("delta") {
@@ -585,47 +631,22 @@ impl AiTransport for HttpTransport<'_> {
             }
         };
 
-        let (status, raw_all) = if loopback {
-            let agent = build_loopback_agent();
-            let mut req = agent
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream, application/json");
-            for (k, v) in &headers {
-                req = req.header(*k, v.as_str());
-            }
-            let mut resp = req.send(&body[..]).map_err(|e| AiError::Transport(e.to_string()))?;
-            let st = resp.status().as_u16();
-            let mut reader = BufReader::new(resp.body_mut().as_reader().take(4 * 1024 * 1024));
-            let mut all = String::new();
-            let mut line = String::new();
-            loop {
-                if self.is_cancelled() {
-                    return Err(AiError::Transport("cancelled".into()));
-                }
-                line.clear();
-                let n = reader.read_line(&mut line).map_err(|e| AiError::Transport(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                if (200..=299).contains(&st) {
-                    handle_line(&line);
-                }
-                all.push_str(&line);
-            }
-            (st, all)
-        } else {
-            let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            self.net
-                .ai_post_stream(&url, &hdr_refs, &body, self.cancel.as_deref(), &mut handle_line)
-                .map_err(|e| AiError::Transport(e.to_string()))?
-        };
+        let (mut status, mut raw_all) = self.post_stream(&url, &headers, &payload, &mut handle_line)?;
+        // Newer cloud models refuse any temperature but their own. Older and
+        // local ones quote more reliably with a low one, so it is sent first.
+        if status == 400 && raw_all.to_ascii_lowercase().contains("temperature") {
+            payload.as_object_mut().expect("object").remove("temperature");
+            (status, raw_all) = self.post_stream(&url, &headers, &payload, &mut handle_line)?;
+        }
 
         if !(200..=299).contains(&status) {
             return Err(AiError::Transport(format!("HTTP {status}: {}", shorten(&sanitize_display(&raw_all), 240))));
         }
         if !streamed_content.trim().is_empty() {
             return Ok(streamed_content);
+        }
+        if !stop_reason.is_empty() {
+            return Err(AiError::Parse(format!("the model ended without an answer ({})", sanitize_display(&stop_reason))));
         }
         // Fallback if server returned non-streamed JSON despite `stream: true`.
         let v: Value = serde_json::from_str(&raw_all).map_err(|e| AiError::Parse(format!("invalid API JSON: {e}")))?;

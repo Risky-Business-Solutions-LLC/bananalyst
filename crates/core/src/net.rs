@@ -917,7 +917,9 @@ impl Net {
             if n == 0 {
                 break;
             }
-            on_line(&line);
+            if (200..=299).contains(&status) {
+                on_line(&line);
+            }
             all.push_str(&line);
         }
         Ok((status, all))
