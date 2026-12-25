@@ -51,8 +51,8 @@ telemetry, and no network traffic except the lookups, tools and captures you exp
 ## First five minutes
 
 1. **Open the app and click New case.** No sign-up, no password, no setup wizard. Your case is saved
-   in `~/Documents/Bananalyst Cases/` (or `%USERPROFILE%\Documents\Bananalyst Cases` on Windows) and
-   autosaves as you work (`Saved` in the status bar).
+   in the folder `Bananalyst Cases` in your Documents and autosaves as you work (`Saved` in the
+   status bar).
 2. **Paste anything onto the canvas (`⌘V` / `Ctrl+V`).** An email, domain, wallet, IBAN, VIN, IMO
    vessel number, company number, `@handle` or an entire paragraph: indicators are extracted with
    checksum validation where standards define one, and added in a tidy grid.
