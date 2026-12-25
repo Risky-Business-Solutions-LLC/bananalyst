@@ -22,6 +22,7 @@ pub mod open_intel;
 pub mod rdap;
 pub mod sources;
 pub mod threat_intel;
+mod transfers;
 pub mod tron_sol;
 pub mod us_disclosures;
 pub mod wayback;

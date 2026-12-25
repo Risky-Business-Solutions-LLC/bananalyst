@@ -122,9 +122,9 @@ using an **Argon2id**-wrapped master passphrase and a one-time recovery key.
   lookups* OPSEC toggle), **XposedOrNot** data breaches, **NHTSA vPIC** (VINs), **ADSBdb**
   (aircraft), **Global Fishing Watch** (maritime vessels, flags & owners), and **OpenStreetMap
   Nominatim** geocoding.
-* **Blockchain**: **Bitcoin** (`mempool.space`), **Ethereum** (Blockscout), **Smart contracts**
-  (Blockscout + Sourcify verified ABI/source & proxy targets), **Tron** (TronScan TRX & TRC-20/USDT
-  flows), **Solana** (zero-key Public JSON-RPC + optional Solscan Pro).
+* **Blockchain**: **Bitcoin** (`mempool.space`), **Ethereum** (Blockscout ETH & ERC-20/USDT/USDC
+  flows), **Smart contracts** (Blockscout + Sourcify verified ABI/source & proxy targets), **Tron**
+  (TronScan TRX & TRC-20/USDT flows), **Solana** (zero-key Public JSON-RPC + optional Solscan Pro).
 
 ### 17 Command-Line Tool Manifests & Custom Plugins
 * Ready-made manifests and parsers in *Tools > Plugins* (`Shift+⌘P` / `Ctrl+Shift+P`) for

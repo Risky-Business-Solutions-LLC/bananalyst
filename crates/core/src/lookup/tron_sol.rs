@@ -8,9 +8,10 @@
 //! * **Solscan**: the account's SOL balance and its transfers (SOL and SPL
 //!   tokens). Solscan's API needs a key (sent in the `token` header).
 //!
-//! Each transfer becomes a Transaction item linked to the addresses on both
-//! sides with its amount, so it appears in Money Flow like Bitcoin and
-//! Ethereum flows.
+//! Each transaction becomes an item linked to the addresses on both sides
+//! with the amounts it moved, so it appears in Money Flow like Bitcoin and
+//! Ethereum flows. The lists have one row for each transfer; the transfers of
+//! one transaction are added up (see [`super::transfers`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,13 +19,21 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::chain::{flow, rfc3339_from_unix, short, with_props};
+use super::chain::{rfc3339_from_unix, short};
+use super::transfers::{by_transaction, leave_out_cut_transaction, token_amount, token_name, Moved, Transfer};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::Net;
 
 const TRONSCAN: &str = "https://apilist.tronscanapi.com/api";
 const SOLSCAN: &str = "https://pro-api.solscan.io/v2.0";
+
+/// TRC-20 contracts that go by their plain name.
+const TRON_TOKENS: [(&str, &str); 3] = [
+    ("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "USDT"),
+    ("TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8", "USDC"),
+    ("TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR", "WTRX"),
+];
 
 /// An integer amount in a token's smallest unit, as a decimal string.
 pub fn scaled(raw: &str, decimals: u32) -> String {
@@ -45,7 +54,7 @@ fn ms_to_rfc3339(ms: i64) -> Option<String> {
     rfc3339_from_unix(ms / 1000)
 }
 
-fn json_str(v: &Value) -> Option<String> {
+pub(crate) fn json_str(v: &Value) -> Option<String> {
     v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())).or_else(|| v.as_i64().map(|n| n.to_string()))
 }
 
@@ -74,9 +83,8 @@ pub fn tron_account_props(a: &Value) -> Vec<(String, String)> {
         .into_iter()
         .flatten()
         .filter_map(|b| {
-            let abbr = b["tokenAbbr"].as_str()?;
-            let dec = b["tokenDecimal"].as_u64().unwrap_or(0) as u32;
-            Some(format!("{} {abbr}", scaled(&json_str(&b["balance"])?, dec)))
+            let (amount, token) = tron_token(b, &b["balance"], b["tokenId"].as_str())?;
+            Some(format!("{amount} {token}"))
         })
         .collect();
     if !tokens.is_empty() {
@@ -85,40 +93,60 @@ pub fn tron_account_props(a: &Value) -> Vec<(String, String)> {
     p
 }
 
-/// One Tron transfer as drafts: the transaction and both addresses, linked
-/// with the amount. `from_tag` / `to_tag` label exchange and other tagged
-/// addresses.
-#[allow(clippy::too_many_arguments)]
-fn tron_transfer(hash: &str, from: &str, to: &str, amount: &str, asset: &str, when: Option<String>, status: Option<&str>, from_tag: Option<String>, to_tag: Option<String>) -> Vec<Draft> {
-    let mut t = Draft::entity(EntityKind::Transaction, hash).label(&format!("TRON {asset} tx {}", short(hash))).prop("chain", "tron").prop("value", &format!("{amount} {asset}"));
-    if let Some(w) = &when {
+/// An amount of a TRC-20 token (described by `info`) and the token's name.
+fn tron_token(info: &Value, raw: &Value, contract: Option<&str>) -> Option<(String, String)> {
+    let decimals = info["tokenDecimal"].as_u64().and_then(|d| d.try_into().ok());
+    token_amount(raw, decimals, token_name(info["tokenAbbr"].as_str(), contract.unwrap_or_default(), &TRON_TOKENS))
+}
+
+/// Whether a transaction failed, so that nothing moved. Transfers of TRX have
+/// said "DEFAULT" too, and Tron itself writes "SUCESS" in places.
+fn tron_failed(x: &Value) -> bool {
+    let failed = |key: &str| x[key].as_str().is_some_and(|s| !matches!(s, "" | "SUCCESS" | "SUCESS" | "DEFAULT"));
+    failed("finalResult") || failed("contractRet") || x["revert"].as_bool() == Some(true)
+}
+
+/// One Tron transaction as drafts: the transaction and the addresses on both
+/// sides, linked with the amounts. `names` holds TronScan's public tags
+/// (exchanges and others) for some of the addresses.
+fn tron_tx_drafts(hash: &str, moved: &Moved, when: Option<&str>, status: Option<&str>, names: &[(String, String)]) -> Vec<Draft> {
+    let asset = moved.only_asset().map(|a| format!("{a} ")).unwrap_or_default();
+    let mut t = moved.describe(Draft::entity(EntityKind::Transaction, hash).label(&format!("TRON {asset}tx {}", short(hash))).prop("chain", "tron"));
+    if let Some(w) = when {
         t = t.prop("time", w);
     }
     if let Some(s) = status {
         t = t.prop("status", s);
     }
-    let tref = EntityRef::Key { kind: EntityKind::Transaction, value: hash.to_string() };
-    let side = |addr: &str, dir: Direction, label: Option<String>| {
-        let mut d = Draft::entity(EntityKind::TronAddress, addr).prop("chain", "tron");
-        if let Some(l) = &label {
-            d = d.label(&format!("{l} ({})", short(addr))).prop("tron.tag", &format!("{l} (TronScan public tag)"));
+    let sides = moved.sides(EntityKind::TronAddress, "tron", hash, when).into_iter().map(|d| {
+        let ProposedItem::Entity { value, .. } = &d.item else { return d };
+        match names.iter().find(|(address, _)| address == value).cloned() {
+            Some((address, name)) => d.label(&format!("{name} ({})", short(&address))).prop("tron.tag", &format!("{name} (TronScan public tag)")),
+            None => d,
         }
-        with_props(d.link(rel::SENT_FUNDS, dir, tref.clone()), flow(asset, amount, when.as_deref()))
-    };
-    vec![t, side(from, Direction::Outgoing, from_tag), side(to, Direction::Incoming, to_tag)]
+    });
+    std::iter::once(t).chain(sides).collect()
 }
 
 /// TRC-20 token transfers (`/api/token_trc20/transfers`).
 pub fn tron_trc20_drafts(v: &Value) -> Vec<Draft> {
     let mut out = Vec::new();
-    for x in v["token_transfers"].as_array().into_iter().flatten() {
-        let (Some(hash), Some(from), Some(to)) = (x["transaction_id"].as_str(), x["from_address"].as_str(), x["to_address"].as_str()) else { continue };
-        let info = &x["tokenInfo"];
-        let asset = info["tokenAbbr"].as_str().unwrap_or("TRC20").to_string();
-        let dec = info["tokenDecimal"].as_u64().unwrap_or(0) as u32;
-        let amount = scaled(&json_str(&x["quant"]).unwrap_or_default(), dec);
-        let when = x["block_ts"].as_i64().and_then(ms_to_rfc3339);
-        out.extend(tron_transfer(hash, from, to, &amount, &asset, when, x["finalResult"].as_str(), tag(x, "from_address_tag"), tag(x, "to_address_tag")));
+    let rows = v["token_transfers"].as_array().into_iter().flatten();
+    for (hash, rows) in by_transaction(rows, |x| x["transaction_id"].as_str().map(str::to_string)) {
+        let transfers = rows.iter().filter_map(|x| {
+            let contract = x["contract_address"].as_str().or_else(|| x["tokenInfo"]["tokenId"].as_str());
+            let (amount, asset) = tron_token(&x["tokenInfo"], &x["quant"], contract)?;
+            Some(Transfer { from: x["from_address"].as_str()?.into(), to: x["to_address"].as_str()?.into(), amount, asset })
+        });
+        let moved = Moved::new(transfers, tron_failed(rows[0]));
+        let mut names = Vec::new();
+        for x in &rows {
+            for (address, key) in [("from_address", "from_address_tag"), ("to_address", "to_address_tag")] {
+                names.extend(x[address].as_str().map(str::to_string).zip(tag(x, key)));
+            }
+        }
+        let when = rows[0]["block_ts"].as_i64().and_then(ms_to_rfc3339);
+        out.extend(tron_tx_drafts(&hash, &moved, when.as_deref(), rows[0]["finalResult"].as_str(), &names));
     }
     out
 }
@@ -132,10 +160,11 @@ pub fn tron_trx_drafts(v: &Value) -> Vec<Draft> {
             continue;
         }
         let (Some(hash), Some(from), Some(to)) = (x["hash"].as_str(), x["ownerAddress"].as_str(), x["toAddress"].as_str()) else { continue };
-        let amount = scaled(&json_str(&x["amount"]).unwrap_or_default(), 6);
+        let Some((amount, asset)) = token_amount(&x["amount"], Some(6), "TRX".into()) else { continue };
+        let moved = Moved::new([Transfer { from: from.into(), to: to.into(), amount, asset }], tron_failed(x));
         let when = x["timestamp"].as_i64().and_then(ms_to_rfc3339);
-        let to_tag = x["toAddressTag"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
-        out.extend(tron_transfer(hash, from, to, &amount, "TRX", when, x["contractRet"].as_str(), None, to_tag));
+        let names: Vec<(String, String)> = x["toAddressTag"].as_str().filter(|t| !t.is_empty()).map(|t| (to.to_string(), t.to_string())).into_iter().collect();
+        out.extend(tron_tx_drafts(hash, &moved, when.as_deref(), x["contractRet"].as_str(), &names));
     }
     out
 }
@@ -201,7 +230,11 @@ impl Lookup for TronScan {
         let mut out = LookupOutput::default();
         let (a, ev) = self.get(net, &format!("{TRONSCAN}/account?address={v}"), &mut out, &format!("Tron account {v}"))?;
         out.results.push(Draft::properties(input_ref(input), tron_account_props(&a)).evidence(ev));
-        let (t, ev) = self.get(net, &format!("{TRONSCAN}/token_trc20/transfers?limit={limit}&start=0&relatedAddress={v}"), &mut out, &format!("TRC-20 transfers of {v}"))?;
+        let (mut t, ev) = self.get(net, &format!("{TRONSCAN}/token_trc20/transfers?limit={limit}&start=0&relatedAddress={v}"), &mut out, &format!("TRC-20 transfers of {v}"))?;
+        let total = t["total"].as_u64();
+        if let Some(rows) = t["token_transfers"].as_array_mut().filter(|r| total.is_none_or(|n| n > r.len() as u64)) {
+            out.notes.extend(leave_out_cut_transaction(rows, |x| x["transaction_id"].as_str().map(str::to_string)));
+        }
         out.results.extend(tron_trc20_drafts(&t).into_iter().map(|d| d.evidence(ev)));
         let (x, ev) = self.get(net, &format!("{TRONSCAN}/transaction?sort=-timestamp&limit={limit}&start=0&address={v}"), &mut out, &format!("TRX transactions of {v}"))?;
         out.results.extend(tron_trx_drafts(&x).into_iter().map(|d| d.evidence(ev)));
@@ -212,7 +245,8 @@ impl Lookup for TronScan {
 /// The symbol for well-known Solana token mints; otherwise a shortened mint.
 pub fn sol_asset(mint: &str) -> String {
     match mint {
-        "So11111111111111111111111111111111111111111" | "So11111111111111111111111111111111111111112" => "SOL".into(),
+        "So11111111111111111111111111111111111111111" => "SOL".into(),
+        "So11111111111111111111111111111111111111112" => "WSOL".into(),
         "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" => "USDT".into(),
         "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" => "USDC".into(),
         m => format!("token {}", short(m)),
@@ -238,25 +272,28 @@ pub fn sol_account_props(v: &Value) -> Vec<(String, String)> {
 /// Transfers of a Solana address (`/v2.0/account/transfer`).
 pub fn sol_transfer_drafts(v: &Value) -> Vec<Draft> {
     let mut out = Vec::new();
-    for x in v["data"].as_array().into_iter().flatten() {
-        let (Some(sig), Some(from), Some(to)) = (x["trans_id"].as_str(), x["from_address"].as_str(), x["to_address"].as_str()) else { continue };
-        let asset = sol_asset(x["token_address"].as_str().unwrap_or(""));
-        let dec = x["token_decimals"].as_u64().unwrap_or(9) as u32;
-        let amount = scaled(&json_str(&x["amount"]).unwrap_or_default(), dec);
-        let when = x["block_time"].as_i64().and_then(rfc3339_from_unix);
-        let mut t = Draft::entity(EntityKind::Transaction, sig).label(&format!("SOL {asset} tx {}", short(sig))).prop("chain", "solana").prop("value", &format!("{amount} {asset}"));
+    let rows = v["data"].as_array().into_iter().flatten();
+    for (sig, rows) in by_transaction(rows, |x| x["trans_id"].as_str().map(str::to_string)) {
+        let transfers = rows.iter().filter_map(|x| {
+            let decimals = x["token_decimals"].as_u64().unwrap_or(9).try_into().ok();
+            let (amount, asset) = token_amount(&x["amount"], decimals, sol_asset(x["token_address"].as_str().unwrap_or("")))?;
+            Some(Transfer { from: x["from_address"].as_str()?.into(), to: x["to_address"].as_str()?.into(), amount, asset })
+        });
+        let moved = Moved::new(transfers, false);
+        let asset = moved.only_asset().map(|a| format!("{a} ")).unwrap_or_default();
+        let mut t = moved.describe(Draft::entity(EntityKind::Transaction, &sig).label(&format!("SOL {asset}tx {}", short(&sig))).prop("chain", "solana"));
+        let when = rows[0]["block_time"].as_i64().and_then(rfc3339_from_unix);
         if let Some(w) = &when {
             t = t.prop("time", w);
         }
-        if let Some(a) = x["activity_type"].as_str() {
+        let mut activities: Vec<&str> = rows.iter().filter_map(|x| x["activity_type"].as_str()).collect();
+        activities.sort();
+        activities.dedup();
+        for a in activities {
             t = t.prop("sol.activity", a);
         }
-        let tref = EntityRef::Key { kind: EntityKind::Transaction, value: sig.to_string() };
         out.push(t);
-        for (addr, dir) in [(from, Direction::Outgoing), (to, Direction::Incoming)] {
-            let d = Draft::entity(EntityKind::SolanaAddress, addr).prop("chain", "solana").link(rel::SENT_FUNDS, dir, tref.clone());
-            out.push(with_props(d, flow(&asset, &amount, when.as_deref())));
-        }
+        out.extend(moved.sides(EntityKind::SolanaAddress, "solana", &sig, when.as_deref()));
     }
     out
 }
@@ -327,7 +364,10 @@ impl Lookup for Solscan {
         let mut out = LookupOutput::default();
         let (a, ev) = self.get(net, &key, &format!("{SOLSCAN}/account/detail?address={v}"), &mut out, &format!("Solana account {v}"))?;
         out.results.push(Draft::properties(input_ref(input), sol_account_props(&a)).evidence(ev));
-        let (t, ev) = self.get(net, &key, &format!("{SOLSCAN}/account/transfer?address={v}&page=1&page_size={size}"), &mut out, &format!("Solana transfers of {v}"))?;
+        let (mut t, ev) = self.get(net, &key, &format!("{SOLSCAN}/account/transfer?address={v}&page=1&page_size={size}"), &mut out, &format!("Solana transfers of {v}"))?;
+        if let Some(rows) = t["data"].as_array_mut().filter(|r| r.len() >= size) {
+            out.notes.extend(leave_out_cut_transaction(rows, |x| x["trans_id"].as_str().map(str::to_string)));
+        }
         out.results.extend(sol_transfer_drafts(&t).into_iter().map(|d| d.evidence(ev)));
         Ok(out)
     }

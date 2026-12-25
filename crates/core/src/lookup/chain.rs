@@ -7,14 +7,19 @@
 //!   `status.block_time` (Unix time).
 //! * Ethereum, Blockscout API v2 (eth.blockscout.com):
 //!   `GET /api/v2/addresses/<address>`, `GET /api/v2/addresses/<address>/transactions`
-//!   (pages through `next_page_params`), and `GET /api/v2/transactions/<hash>`,
-//!   with `from.hash`, `to.hash`, `value` (wei) and `timestamp`.
+//!   and `/token-transfers` (both page through `next_page_params`), and
+//!   `GET /api/v2/transactions/<hash>`, with `from.hash`, `to.hash`, `value`
+//!   (wei), `status` and `timestamp`. The list of transactions does not show
+//!   the tokens they moved. A single transaction does, up to its first few
+//!   (`token_transfers_overflow`); `/transactions/<hash>/token-transfers` has all.
 //!
 //! A transaction is an item of its own: funds go from each sending address
 //! to the transaction and from it to each receiving address, with the amount
-//! (a decimal string, never a float) and the time on the link. Tracing
-//! follows those links forward (where the funds went) or backward (where
-//! they came from) for up to two hops. For Bitcoin, the addresses spent
+//! (a decimal string, never a float) and the time on the link. A failed
+//! transaction, or one that only calls a contract, moved nothing and gets
+//! links that say so, without an amount. Tracing follows the funds forward
+//! (where they went) or backward (where they came from) for up to two hops,
+//! ether as well as ERC-20 tokens. For Bitcoin, the addresses spent
 //! together as inputs of one transaction are linked as "common input": the
 //! common-input-ownership heuristic, which suggests (does not prove) one
 //! owner. The services are contacted, never the target.
@@ -24,12 +29,25 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::transfers::{by_transaction, is_nobody, leave_out_cut_transaction, token_amount, token_name, Moved, Transfer};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::Net;
 
 const MEMPOOL: &str = "https://mempool.space/api";
 const BLOCKSCOUT: &str = "https://eth.blockscout.com/api/v2";
+
+/// ERC-20 contracts that go by their plain name.
+const ETH_TOKENS: [(&str, &str); 5] = [
+    ("0xdac17f958d2ee523a2206206994597c13d831ec7", "USDT"),
+    ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "USDC"),
+    ("0x6b175474e89094c44da98b954eedeac495271d0f", "DAI"),
+    ("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "WETH"),
+    ("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", "WBTC"),
+];
+
+/// How many of the addresses found in the first hop are followed further.
+const FOLLOWED: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
@@ -55,10 +73,10 @@ impl Chain {
             Op::BtcTransaction => ("btc-tx", "Bitcoin transaction", "Inputs and outputs of a Bitcoin transaction, with amounts; inputs spent together are linked (common-input heuristic).", EntityKind::Transaction, false),
             Op::BtcForward => ("btc-trace-forward", "Trace Bitcoin forward (2 hops)", "Where funds from this Bitcoin address went, two hops deep.", EntityKind::BitcoinAddress, false),
             Op::BtcBackward => ("btc-trace-backward", "Trace Bitcoin backward (2 hops)", "Where this Bitcoin address's funds came from, two hops back.", EntityKind::BitcoinAddress, false),
-            Op::EthAddress => ("eth-address", "Ethereum address transactions", "Balance and transactions of an Ethereum address.", EntityKind::EthereumAddress, true),
-            Op::EthTransaction => ("eth-tx", "Ethereum transaction", "Sender, receiver and value of an Ethereum transaction.", EntityKind::Transaction, true),
-            Op::EthForward => ("eth-trace-forward", "Trace Ethereum forward (2 hops)", "Where funds from this Ethereum address went, two hops deep.", EntityKind::EthereumAddress, true),
-            Op::EthBackward => ("eth-trace-backward", "Trace Ethereum backward (2 hops)", "Where this Ethereum address's funds came from, two hops back.", EntityKind::EthereumAddress, true),
+            Op::EthAddress => ("eth-address", "Ethereum address transactions", "Balance, transactions and token transfers (USDT, USDC and others) of an Ethereum address.", EntityKind::EthereumAddress, true),
+            Op::EthTransaction => ("eth-tx", "Ethereum transaction", "Sender, receiver and value of an Ethereum transaction, and the tokens it moved.", EntityKind::Transaction, true),
+            Op::EthForward => ("eth-trace-forward", "Trace Ethereum forward (2 hops)", "Where ether and tokens (USDT, USDC and others) from this Ethereum address went, two hops deep.", EntityKind::EthereumAddress, true),
+            Op::EthBackward => ("eth-trace-backward", "Trace Ethereum backward (2 hops)", "Where this Ethereum address's ether and tokens (USDT, USDC and others) came from, two hops back.", EntityKind::EthereumAddress, true),
         };
         let (source, note, docs) = if eth {
             ("blockscout", "Contacts the public Blockscout explorer API, not the target.", "https://docs.blockscout.com/devs/apis/rest")
@@ -210,16 +228,45 @@ pub fn btc_tx_drafts(tx: &Value) -> Vec<Draft> {
     out
 }
 
-/// Drafts for one Ethereum transaction (Blockscout v2 transaction object).
-pub fn eth_tx_drafts(tx: &Value) -> Vec<Draft> {
-    let mut out = Vec::new();
-    let Some(hash) = tx["hash"].as_str() else { return out };
-    let when = tx["timestamp"].as_str().map(str::to_string);
-    let value = wei_to_eth(tx["value"].as_str().unwrap_or("0"));
-    let mut t = Draft::entity(EntityKind::Transaction, hash).label(&format!("ETH tx {}", short(hash))).prop("chain", "ethereum").prop("value", &format!("{value} ETH"));
-    if let Some(w) = &when {
-        t = t.prop("time", w);
+/// One ERC-20 transfer (a Blockscout token transfer object). None for an NFT,
+/// which has a number instead of an amount.
+fn eth_transfer(x: &Value) -> Option<Transfer> {
+    let (token, total) = (&x["token"], &x["total"]);
+    if !total["token_id"].is_null() {
+        return None;
     }
+    let address = |side: &str| x[side]["hash"].as_str().map(str::to_ascii_lowercase);
+    let contract = token["address_hash"].as_str().or_else(|| token["address"].as_str())?.to_ascii_lowercase();
+    let decimals = total["decimals"].as_str().or_else(|| token["decimals"].as_str()).and_then(|d| d.parse().ok());
+    let (amount, asset) = token_amount(&total["value"], decimals, token_name(token["symbol"].as_str(), &contract, &ETH_TOKENS))?;
+    Some(Transfer { from: address("from")?, to: address("to")?, amount, asset })
+}
+
+fn eth_tx_item(hash: &str, when: Option<&str>, moved: &Moved) -> Draft {
+    let t = moved.describe(Draft::entity(EntityKind::Transaction, hash).label(&format!("ETH tx {}", short(hash))).prop("chain", "ethereum"));
+    match when {
+        Some(w) => t.prop("time", w),
+        None => t,
+    }
+}
+
+/// Drafts for one Ethereum transaction (Blockscout v2 transaction object):
+/// the ether it carried and, where the object lists them, the tokens it moved.
+pub fn eth_tx_drafts(tx: &Value) -> Vec<Draft> {
+    let Some(hash) = tx["hash"].as_str().map(str::to_ascii_lowercase) else { return Vec::new() };
+    let when = tx["timestamp"].as_str();
+    let failed = tx["status"].as_str() == Some("error");
+    let value = wei_to_eth(tx["value"].as_str().unwrap_or("0"));
+    // Without a receiver it creates a contract, which then gets the ether.
+    let receiver = if tx["to"].is_object() { &tx["to"] } else { &tx["created_contract"] };
+    let address = |party: &Value| party["hash"].as_str().map(str::to_ascii_lowercase);
+    let (from, to) = (address(&tx["from"]), address(receiver));
+
+    let ether = from.clone().filter(|_| value != "0").map(|from| Transfer { from, to: to.clone().unwrap_or_default(), amount: value.clone(), asset: "ETH".into() });
+    let tokens = tx["token_transfers"].as_array().into_iter().flatten().filter_map(eth_transfer);
+    let moved = Moved::new(ether.into_iter().chain(tokens), failed);
+
+    let mut t = eth_tx_item(&hash, when, &moved);
     for k in ["status", "method", "block_number", "block"] {
         if let Some(s) = tx[k].as_str() {
             t = t.prop(k, s);
@@ -227,17 +274,55 @@ pub fn eth_tx_drafts(tx: &Value) -> Vec<Draft> {
             t = t.prop(k, &n.to_string());
         }
     }
-    out.push(t);
-    let tref = EntityRef::Key { kind: EntityKind::Transaction, value: hash.to_ascii_lowercase() };
-    if let Some(from) = tx["from"]["hash"].as_str() {
-        let d = Draft::entity(EntityKind::EthereumAddress, from).prop("chain", "ethereum").link(rel::SENT_FUNDS, Direction::Outgoing, tref.clone());
-        out.push(with_props(d, flow("ETH", &value, when.as_deref())));
+    if let Some(reason) = tx["result"].as_str().filter(|_| failed) {
+        t = t.prop("result", reason);
     }
-    if let Some(to) = tx["to"]["hash"].as_str() {
-        let d = Draft::entity(EntityKind::EthereumAddress, to).prop("chain", "ethereum").link(rel::SENT_FUNDS, Direction::Incoming, tref);
-        out.push(with_props(d, flow("ETH", &value, when.as_deref())));
+    let mut out = vec![t];
+    out.extend(moved.sides(EntityKind::EthereumAddress, "ethereum", &hash, when));
+    if value == "0" {
+        // It carried no ether. Every token transfer is such a call of the token's contract.
+        let kind = if receiver["is_contract"].as_bool() == Some(false) { rel::ZERO_VALUE_TRANSFER } else { rel::CONTRACT_CALL };
+        let time = when.map(|w| ("occurred_at".to_string(), w.to_string()));
+        for (who, direction) in [(from, Direction::Outgoing), (to, Direction::Incoming)] {
+            let Some(who) = who else { continue };
+            let tref = EntityRef::Key { kind: EntityKind::Transaction, value: hash.clone() };
+            let d = Draft::entity(EntityKind::EthereumAddress, &who).prop("chain", "ethereum").link(kind, direction, tref);
+            out.push(with_props(d, time.clone().into_iter().collect()));
+        }
     }
     out
+}
+
+/// One transaction as drafts, with the addresses on its other side.
+struct Move {
+    when: String,
+    drafts: Vec<Draft>,
+    others: Vec<String>,
+}
+
+/// The ERC-20 transfers in rows of a Blockscout list, transaction by
+/// transaction. Each row comes with the evidence it was read from. `other` is
+/// the side ("from" or "to") that a trace goes on to.
+fn eth_token_moves(rows: &[(Value, usize)], other: &str) -> Vec<Move> {
+    let mut moves = Vec::new();
+    for (hash, rows) in by_transaction(rows, |(x, _)| x["transaction_hash"].as_str().map(str::to_ascii_lowercase)) {
+        let (first, _) = rows[0];
+        let when = first["timestamp"].as_str();
+        let moved = Moved::new(rows.iter().filter_map(|(x, _)| eth_transfer(x)), false);
+        let mut t = eth_tx_item(&hash, when, &moved);
+        if let Some(m) = first["method"].as_str() {
+            t = t.prop("method", m);
+        }
+        let mut evidence: Vec<usize> = rows.iter().map(|(_, ev)| *ev).collect();
+        evidence.dedup();
+        let sides = moved.sides(EntityKind::EthereumAddress, "ethereum", &hash, when);
+        moves.push(Move {
+            when: when.unwrap_or_default().to_string(),
+            drafts: std::iter::once(t).chain(sides).map(|d| evidence.iter().fold(d, |d, ev| d.evidence(*ev))).collect(),
+            others: rows.iter().filter_map(|(x, _)| x[other]["hash"].as_str().map(str::to_ascii_lowercase)).collect(),
+        });
+    }
+    moves
 }
 
 fn is_eth_address(s: &str) -> bool {
@@ -280,56 +365,103 @@ impl Chain {
         Ok(txs)
     }
 
-    fn eth_txs(&self, net: &Net, addr: &str, limit: usize, out: &mut LookupOutput) -> Result<Vec<(Value, usize)>, String> {
-        let mut txs = Vec::new();
-        let base = format!("{BLOCKSCOUT}/addresses/{addr}/transactions");
-        let mut url = base.clone();
+    /// Up to `limit` rows of a Blockscout list, newest first, each with its
+    /// evidence, and whether the list goes on.
+    fn eth_rows(&self, net: &Net, base: &str, title: &str, limit: usize, out: &mut LookupOutput) -> Result<(Vec<(Value, usize)>, bool), String> {
+        let mut rows = Vec::new();
+        let mut url = base.to_string();
+        let mut more = false;
         for _ in 0..20 {
-            let (v, ev) = self.get(net, &url, out, &format!("Transactions of {addr}"))?;
+            let (v, ev) = self.get(net, &url, out, title)?;
             let items = v["items"].as_array().cloned().unwrap_or_default();
-            let n = items.len();
-            txs.extend(items.into_iter().map(|t| (t, ev)));
-            if txs.len() >= limit || n == 0 {
-                break;
-            }
-            let Some(next) = v["next_page_params"].as_object() else { break };
+            let next = v["next_page_params"].as_object().filter(|_| !items.is_empty());
+            rows.extend(items.into_iter().map(|t| (t, ev)));
+            more = next.is_some();
+            let Some(next) = next.filter(|_| rows.len() < limit) else { break };
             let q: Vec<String> = next.iter().map(|(k, v)| format!("{}={}", crate::net::encode_component(k), crate::net::encode_component(&v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))).collect();
-            url = format!("{base}?{}", q.join("&"));
+            url = format!("{base}{}{}", if base.contains('?') { "&" } else { "?" }, q.join("&"));
         }
-        txs.truncate(limit);
-        Ok(txs)
+        more |= rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, more))
+    }
+
+    fn eth_txs(&self, net: &Net, addr: &str, limit: usize, out: &mut LookupOutput) -> Result<Vec<(Value, usize)>, String> {
+        let base = format!("{BLOCKSCOUT}/addresses/{addr}/transactions");
+        Ok(self.eth_rows(net, &base, &format!("Transactions of {addr}"), limit, out)?.0)
+    }
+
+    /// The newest ERC-20 transfers of an address or a transaction (`of` is its
+    /// path). When they cannot be read, what the lookup has read before is
+    /// still good, so that becomes a note.
+    fn eth_tokens(&self, net: &Net, of: &str, title: &str, limit: usize, out: &mut LookupOutput) -> Vec<(Value, usize)> {
+        let base = format!("{BLOCKSCOUT}/{of}/token-transfers?type=ERC-20");
+        match self.eth_rows(net, &base, title, limit, out) {
+            Ok((mut rows, more)) => {
+                if more {
+                    out.notes.extend(leave_out_cut_transaction(&mut rows, |(x, _)| x["transaction_hash"].as_str().map(str::to_string)));
+                }
+                rows
+            }
+            Err(e) => {
+                out.notes.push(format!("Token transfers (USDT, USDC and others) are missing, because they could not be read: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// What an address sent (`forward`) or received, newest first.
+    fn btc_moves(&self, net: &Net, addr: &str, forward: bool, limit: usize, out: &mut LookupOutput) -> Result<Vec<Move>, String> {
+        let mut moves = Vec::new();
+        for (tx, ev) in self.btc_txs(net, addr, limit, out)? {
+            let sent: Vec<String> = tx["vin"].as_array().into_iter().flatten().filter_map(|v| v["prevout"]["scriptpubkey_address"].as_str().map(str::to_string)).collect();
+            let received: Vec<String> = tx["vout"].as_array().into_iter().flatten().filter_map(|v| v["scriptpubkey_address"].as_str().map(str::to_string)).collect();
+            let (own, others) = if forward { (sent, received) } else { (received, sent) };
+            if own.iter().any(|a| a == addr) {
+                moves.push(Move { when: String::new(), drafts: btc_tx_drafts(&tx).into_iter().map(|d| d.evidence(ev)).collect(), others });
+            }
+        }
+        Ok(moves)
+    }
+
+    /// The same for ether and ERC-20 tokens. Only what really moved counts.
+    fn eth_moves(&self, net: &Net, addr: &str, forward: bool, limit: usize, out: &mut LookupOutput) -> Result<Vec<Move>, String> {
+        let (own, other) = if forward { ("from", "to") } else { ("to", "from") };
+        let is_own = |x: &Value| x[own]["hash"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(addr));
+        let mut moves = Vec::new();
+        for (tx, ev) in self.eth_txs(net, addr, limit, out)? {
+            if is_own(&tx) && tx["status"].as_str() != Some("error") && wei_to_eth(tx["value"].as_str().unwrap_or("0")) != "0" {
+                moves.push(Move {
+                    when: tx["timestamp"].as_str().unwrap_or_default().to_string(),
+                    drafts: eth_tx_drafts(&tx).into_iter().map(|d| d.evidence(ev)).collect(),
+                    others: tx[other]["hash"].as_str().map(str::to_ascii_lowercase).into_iter().collect(),
+                });
+            }
+        }
+        let mut tokens = self.eth_tokens(net, &format!("addresses/{addr}"), &format!("Token transfers of {addr}"), limit, out);
+        tokens.retain(|(x, _)| is_own(x) && eth_transfer(x).is_some_and(|t| t.amount != "0"));
+        moves.extend(eth_token_moves(&tokens, other));
+        moves.sort_by(|a, b| b.when.cmp(&a.when));
+        Ok(moves)
     }
 
     fn trace(&self, net: &Net, start: &str, forward: bool, out: &mut LookupOutput) -> Result<(), String> {
         let per_hop = result_limit().clamp(5, 50);
-        let mut frontier = vec![start.to_string()];
-        let mut seen: HashSet<String> = HashSet::new();
-        seen.insert(start.to_string());
+        let start = if self.eth() { start.to_ascii_lowercase() } else { start.to_string() };
+        let mut seen = HashSet::from([start.clone()]);
+        let mut frontier = vec![start];
         for hop in 1..=2 {
             let mut next = Vec::new();
-            for addr in frontier.iter().take(if hop == 1 { 1 } else { 5 }) {
-                let txs = if self.eth() { self.eth_txs(net, addr, per_hop, out)? } else { self.btc_txs(net, addr, per_hop, out)? };
-                for (tx, ev) in txs {
-                    let (sides_in, sides_out): (Vec<String>, Vec<String>) = if self.eth() {
-                        (tx["from"]["hash"].as_str().into_iter().map(|s| s.to_ascii_lowercase()).collect(), tx["to"]["hash"].as_str().into_iter().map(|s| s.to_ascii_lowercase()).collect())
-                    } else {
-                        (
-                            tx["vin"].as_array().into_iter().flatten().filter_map(|v| v["prevout"]["scriptpubkey_address"].as_str().map(str::to_string)).collect(),
-                            tx["vout"].as_array().into_iter().flatten().filter_map(|v| v["scriptpubkey_address"].as_str().map(str::to_string)).collect(),
-                        )
-                    };
-                    let a = if self.eth() { addr.to_ascii_lowercase() } else { addr.clone() };
-                    let relevant = if forward { sides_in.contains(&a) } else { sides_out.contains(&a) };
-                    if !relevant {
-                        continue;
-                    }
-                    let drafts = if self.eth() { eth_tx_drafts(&tx) } else { btc_tx_drafts(&tx) };
-                    for mut d in drafts {
-                        d = d.prop("trace.hop", &hop.to_string()).prop("trace.direction", if forward { "forward" } else { "backward" }).evidence(ev);
-                        out.results.push(d);
-                    }
-                    for other in if forward { sides_out } else { sides_in } {
-                        if seen.insert(other.clone()) {
+            if frontier.len() > FOLLOWED {
+                out.notes.push(format!("The first hop led to {} addresses. The newest {FOLLOWED} were followed further; run the trace on another one to follow it too.", frontier.len()));
+            }
+            for addr in frontier.iter().take(FOLLOWED) {
+                let moves = if self.eth() { self.eth_moves(net, addr, forward, per_hop, out)? } else { self.btc_moves(net, addr, forward, per_hop, out)? };
+                for m in moves {
+                    let (hop, direction) = (hop.to_string(), if forward { "forward" } else { "backward" });
+                    out.results.extend(m.drafts.into_iter().map(|d| d.prop("trace.hop", &hop).prop("trace.direction", direction)));
+                    for other in m.others {
+                        if !is_nobody(&other) && seen.insert(other.clone()) {
                             next.push(other);
                         }
                     }
@@ -403,10 +535,20 @@ impl Lookup for Chain {
                 for (tx, ev) in self.eth_txs(net, v, result_limit(), &mut out)? {
                     out.results.extend(eth_tx_drafts(&tx).into_iter().map(|d| d.evidence(ev)));
                 }
+                let tokens = self.eth_tokens(net, &format!("addresses/{v}"), &format!("Token transfers of {v}"), result_limit(), &mut out);
+                out.results.extend(eth_token_moves(&tokens, "to").into_iter().flat_map(|m| m.drafts));
             }
             Op::EthTransaction => {
-                let (tx, ev) = self.get(net, &format!("{BLOCKSCOUT}/transactions/{v}"), &mut out, &format!("Ethereum tx {v}"))?;
-                out.results.extend(eth_tx_drafts(&tx).into_iter().map(|d| d.evidence(ev)));
+                let (mut tx, ev) = self.get(net, &format!("{BLOCKSCOUT}/transactions/{v}"), &mut out, &format!("Ethereum tx {v}"))?;
+                let mut evidence = vec![ev];
+                // It lists only its first few token transfers.
+                if tx["token_transfers_overflow"].as_bool() == Some(true) {
+                    let rows = self.eth_tokens(net, &format!("transactions/{v}"), &format!("Token transfers in Ethereum tx {v}"), result_limit(), &mut out);
+                    evidence.extend(rows.iter().map(|(_, ev)| *ev));
+                    evidence.dedup();
+                    tx["token_transfers"] = rows.into_iter().map(|(x, _)| x).collect();
+                }
+                out.results.extend(eth_tx_drafts(&tx).into_iter().map(|d| evidence.iter().fold(d, |d, ev| d.evidence(*ev))));
             }
             Op::BtcForward | Op::EthForward => self.trace(net, v, true, &mut out)?,
             Op::BtcBackward | Op::EthBackward => self.trace(net, v, false, &mut out)?,

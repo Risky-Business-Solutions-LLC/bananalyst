@@ -1934,43 +1934,37 @@ impl Case {
 
     fn upsert_relationship(&mut self, kind: &str, from: Id, to: Id, props: &[(String, String)], prov: Provenance, suggested: Option<Grading>) {
         let pid = prov.id;
-        let r = match self.relationships.iter_mut().find(|r| r.kind == kind && r.from == from && r.to == to) {
+        let mut new = Relationship::new(kind, from, to, prov);
+        new.suggested_grading = suggested;
+        // Amounts and times go into the link's own fields (for the Timeline
+        // and Money Flow views).
+        let given = |key: &str| props.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        new.amount = given("amount.value").map(|value| Amount { value, asset: given("amount.asset").unwrap_or_default() });
+        new.occurred_at = given("occurred_at").and_then(|v| DateTime::parse_from_rfc3339(&v).ok()).map(|t| t.with_timezone(&Utc));
+        let own_field = |key: &str| matches!(key, "amount.value" | "amount.asset") || (key == "occurred_at" && new.occurred_at.is_some());
+        new.properties = props.iter().filter(|(k, _)| !own_field(k)).map(|(k, v)| Property { key: k.clone(), value: v.clone(), from: Some(pid) }).collect();
+
+        let in_transaction = self.is_transaction(from) || self.is_transaction(to);
+        let known = self
+            .relationships
+            .iter_mut()
+            .filter(|r| r.kind == kind && r.from == from && r.to == to)
+            // A link without an amount says the same, only less of it.
+            .filter(|r| r.same_fact(&new, in_transaction) || r.amount.is_none() || new.amount.is_none())
+            .min_by_key(|r| (r.amount != new.amount || r.occurred_at != new.occurred_at, !r.same_fact(&new, in_transaction), r.review.status == ReviewStatus::Rejected));
+        match known {
             Some(r) => {
-                if !r.provenance.iter().any(|p| p.method == prov.method) {
-                    r.provenance.push(prov);
+                if r.provenance.iter().any(|p| p.method == new.provenance[0].method) {
+                    new.provenance.clear();
                 }
-                r
+                r.absorb(new);
             }
-            None => {
-                self.push_relationship(Relationship::new(kind, from, to, prov));
-                self.relationships.last_mut().expect("pushed")
-            }
-        };
-        if r.graded_by.is_none() && r.suggested_grading.is_none() {
-            r.suggested_grading = suggested;
+            None => self.push_relationship(new),
         }
-        for (k, v) in props {
-            // Amounts and times of transfers go into the link's own fields
-            // (for the Timeline and Money Flow views).
-            match k.as_str() {
-                "amount.value" => {
-                    let asset = props.iter().find(|(k, _)| k == "amount.asset").map(|(_, a)| a.clone()).unwrap_or_default();
-                    r.amount = Some(Amount { value: v.clone(), asset });
-                    continue;
-                }
-                "amount.asset" => continue,
-                "occurred_at" => {
-                    if let Ok(t) = DateTime::parse_from_rfc3339(v) {
-                        r.occurred_at = Some(t.with_timezone(&Utc));
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            if !r.properties.iter().any(|p| &p.key == k && &p.value == v) {
-                r.properties.push(Property { key: k.clone(), value: v.clone(), from: Some(pid) });
-            }
-        }
+    }
+
+    pub(crate) fn is_transaction(&self, id: Id) -> bool {
+        self.entity(id).is_some_and(|e| e.kind == EntityKind::Transaction)
     }
 
     pub fn pending_results(&self) -> usize {
@@ -2300,9 +2294,10 @@ impl Case {
             }
         }
 
-        // 6. Merge relationships (deduplicating identical (from, to, kind, occurred_at, amount)).
+        // 6. Merge relationships (those that state the same fact become one).
         let mut rel_map: HashMap<Id, Id> = HashMap::new();
         let mut relationships_added = 0usize;
+        let own_links = self.relationships.len();
         for r in &other.relationships {
             if r.review.status == ReviewStatus::Rejected {
                 continue;
@@ -2319,34 +2314,27 @@ impl Case {
             }
             remapped_provs.push(make_merge_prov());
 
-            if let Some(existing_idx) = self.relationships.iter().position(|x| {
+            let in_transaction = self.is_transaction(from) || self.is_transaction(to);
+            let mut cloned = Relationship { id: new_id(), from, to, provenance: remapped_provs, ..r.clone() };
+            for prop in &mut cloned.properties {
+                prop.from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
+            }
+            let existing = self.relationships[..own_links].iter_mut().find(|x| {
                 x.review.status != ReviewStatus::Rejected
                     && x.from == from
                     && x.to == to
                     && x.kind == r.kind
-                    && x.occurred_at == r.occurred_at
-                    && x.amount == r.amount
-            }) {
-                let existing = &mut self.relationships[existing_idx];
-                for prop in &r.properties {
-                    let mapped_from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
-                    if !existing.properties.iter().any(|p| p.key == prop.key && p.value == prop.value) {
-                        existing.properties.push(Property { key: prop.key.clone(), value: prop.value.clone(), from: mapped_from });
-                    }
+                    && x.same_fact(r, in_transaction)
+            });
+            if let Some(existing) = existing {
+                let notes = r.notes.trim();
+                if !notes.is_empty() {
+                    cloned.notes = if existing.notes.contains(notes) { String::new() } else { format!("[From {source_label}] {notes}") };
                 }
-                existing.provenance.extend(remapped_provs);
                 rel_map.insert(r.id, existing.id);
+                existing.absorb(cloned);
             } else {
-                let mut cloned = r.clone();
-                let old_id = cloned.id;
-                cloned.id = new_id();
-                cloned.from = from;
-                cloned.to = to;
-                cloned.provenance = remapped_provs;
-                for prop in &mut cloned.properties {
-                    prop.from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
-                }
-                rel_map.insert(old_id, cloned.id);
+                rel_map.insert(r.id, cloned.id);
                 self.push_relationship(cloned);
                 relationships_added += 1;
             }

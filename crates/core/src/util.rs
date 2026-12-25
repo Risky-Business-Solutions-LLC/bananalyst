@@ -1,5 +1,6 @@
 //! Small shared helpers: hashing, canonical JSON, text shortening.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -108,6 +109,40 @@ pub fn sanitize_display(s: &str) -> String {
         .collect()
 }
 
+/// The digits before and after the point, without zeros that say nothing.
+/// None when `s` is anything but a plain decimal number.
+fn decimal_parts(s: &str) -> Option<(&str, &str)> {
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    (digits(whole) && digits(fraction) && whole.len() + fraction.len() > 0).then(|| (whole.trim_start_matches('0'), fraction.trim_end_matches('0')))
+}
+
+/// Compare two amounts written as decimal numbers, exactly and at any length.
+pub fn compare_decimals(a: &str, b: &str) -> Option<Ordering> {
+    let ((aw, af), (bw, bf)) = (decimal_parts(a)?, decimal_parts(b)?);
+    Some(aw.len().cmp(&bw.len()).then_with(|| aw.cmp(bw)).then_with(|| af.cmp(bf)))
+}
+
+/// Add two amounts written as decimal numbers, exactly and at any length.
+pub fn add_decimals(a: &str, b: &str) -> Option<String> {
+    let ((aw, af), (bw, bf)) = (decimal_parts(a)?, decimal_parts(b)?);
+    let (whole, places) = (aw.len().max(bw.len()), af.len().max(bf.len()));
+    let line_up = |w: &str, f: &str| format!("{w:0>whole$}{f:0<places$}");
+    let mut carry = 0;
+    let mut sum: Vec<char> = Vec::with_capacity(whole + places + 1);
+    for (x, y) in line_up(aw, af).bytes().zip(line_up(bw, bf).bytes()).rev() {
+        let digit = (x - b'0') + (y - b'0') + carry;
+        sum.push(char::from(b'0' + digit % 10));
+        carry = digit / 10;
+    }
+    sum.push(char::from(b'0' + carry));
+    let sum: String = sum.into_iter().rev().collect();
+    let (w, f) = sum.split_at(sum.len() - places);
+    let (w, f) = (w.trim_start_matches('0'), f.trim_end_matches('0'));
+    let w = if w.is_empty() { "0" } else { w };
+    Some(if f.is_empty() { w.to_string() } else { format!("{w}.{f}") })
+}
+
 /// Do work that depends on something from outside (an answer, a file), so that
 /// a panic in it becomes an error like any other. `what` starts the message.
 pub fn guarded<T>(what: &str, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -177,19 +212,33 @@ pub fn reject_duplicate_json_keys(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decimal_sums_are_exact_at_any_length() {
+        let add = |a: &str, b: &str| add_decimals(a, b).unwrap();
+        assert_eq!(add("1000", "500"), "1500");
+        assert_eq!(add("0.1", "0.2"), "0.3");
+        assert_eq!(add("99.95", "0.05"), "100");
+        assert_eq!(add("0", "0.000"), "0");
+        assert_eq!(add("0.000000000000000001", "123456789012345678901234567890"), "123456789012345678901234567890.000000000000000001");
+        for not_a_number in ["", ".", "-1", "1e5", "1.2.3", "1,000"] {
+            assert_eq!(add_decimals(not_a_number, "1"), None, "{not_a_number}");
+        }
+        let order = |a: &str, b: &str| compare_decimals(a, b).unwrap();
+        assert_eq!(order("9", "10"), Ordering::Less);
+        assert_eq!(order("0.5", "0.49"), Ordering::Greater);
+        assert_eq!(order("007.50", "7.5"), Ordering::Equal);
+        assert_eq!(order("0.000", "0"), Ordering::Equal);
+    }
 
     #[test]
     fn a_fault_in_guarded_work_is_an_error_like_any_other() {
         assert_eq!(guarded("The work", || Ok(3)), Ok(3));
         assert_eq!(guarded::<()>("The work", || Err("no answer".into())), Err("no answer".into()));
-        let fault = guarded::<()>("The work", || {
-            let nothing: Option<u8> = None;
-            nothing.expect("a made-up\n fault");
-            Ok(())
-        });
+        let fault = guarded::<()>("The work", || panic!("a made-up\n fault"));
         assert_eq!(fault, Err("The work stopped because of an internal error (a made-up fault)".into()));
     }
-    use serde_json::json;
 
     #[test]
     fn canonical_json_sorts_keys_recursively() {

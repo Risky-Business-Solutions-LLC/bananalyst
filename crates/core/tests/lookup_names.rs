@@ -3,13 +3,11 @@
 //! saved answers, applies the results to a case and looks at what the searched
 //! item received. All names in the made-up answers are fictional.
 
-use std::collections::HashMap;
+mod common;
 
 use bananalyst_core::case::Case;
-use bananalyst_core::lookup::Registry;
 use bananalyst_core::model::*;
-use bananalyst_core::net::{encode_component, CachedResponse, Net};
-use chrono::Utc;
+use bananalyst_core::net::encode_component;
 use serde_json::{json, Value};
 
 /// A case after one lookup on one item.
@@ -24,31 +22,7 @@ struct Searched {
 fn search(lookup: &str, kind: EntityKind, name: &str, answers: &[(String, Value)]) -> Searched {
     let mut case = Case::new("Names", "S.A.");
     let id = case.add_entity_manual(kind, name, None).unwrap();
-    let registry = Registry::builtin();
-    let lookup = registry.get(lookup).unwrap();
-    lookup.set_api_keys(&["opensanctions", "uk_companies_house", "occrp_aleph"].into_iter().map(|k| (k.to_string(), "test".to_string())).collect());
-    let net = Net::offline();
-    net.seed_cache(
-        answers
-            .iter()
-            .map(|(url, v)| {
-                let answer = CachedResponse {
-                    status: 200,
-                    headers: vec![("content-type".into(), "application/json".into())],
-                    body: serde_json::to_vec(v).unwrap(),
-                    final_url: url.clone(),
-                    retrieved_at: Utc::now(),
-                };
-                (format!("GET {url}"), answer)
-            })
-            .collect::<HashMap<_, _>>(),
-    );
-    let input = RunInput::new(Some(id), kind, name);
-    let ticket = case.begin_run(lookup.spec(), vec![input.clone()]).unwrap();
-    let out = lookup.run_one(&input, &net).unwrap();
-    let notes = out.notes.join(" ");
-    case.complete_run(ticket.run_id, out).unwrap();
-    case.decide_all(ticket.run_id, Decision::Accepted).unwrap();
+    let notes = common::look_up(&mut case, lookup, kind, name, answers).unwrap();
     Searched { case, id, notes }
 }
 
