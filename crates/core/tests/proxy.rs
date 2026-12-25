@@ -52,6 +52,43 @@ fn printed(out: &LookupOutput) -> String {
     String::from_utf8_lossy(&out.evidence[0].bytes).into_owned()
 }
 
+/// A case file can come from someone else, with a proxy this app cannot use.
+#[test]
+fn nothing_is_sent_when_the_proxy_cannot_be_used() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let count = arrived.clone();
+    std::thread::spawn(move || {
+        for mut s in server.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = s.read(&mut [0; 1024]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let net = Net::new();
+    assert!(net.configure(Some("ftp://proxy.example:21"), "test").is_err());
+    let input = RunInput::new(None, EntityKind::Domain, "harborlane.example");
+    let mut answers = vec![
+        net.get("t", &url, "*/*", Duration::ZERO).map(drop).map_err(|e| e.to_string()),
+        net.get_with("t", &url, "*/*", &[("Accept-Language", "en")], Duration::ZERO).map(drop).map_err(|e| e.to_string()),
+        net.post("t", &url, "text/plain", b"x", Duration::ZERO).map(drop).map_err(|e| e.to_string()),
+        net.post_with("t", &url, "text/plain", &[], b"x", Duration::ZERO).map(drop).map_err(|e| e.to_string()),
+        DnsLookup::new().run_one(&input, &net).map(drop),
+    ];
+    #[cfg(unix)]
+    answers.push(run_tool(shipped("sherlock"), &net).0.map(drop));
+    for (i, answer) in answers.into_iter().enumerate() {
+        assert!(answer.as_ref().is_err_and(|why| why.contains("proxy of this case cannot be used")), "request {i}: {answer:?}");
+    }
+    assert_eq!(arrived.load(Ordering::SeqCst), 0, "requests that left without the proxy");
+    net.configure(None, "test").unwrap();
+    assert!(net.proxy_fault().is_none(), "correcting the proxy is enough");
+}
+
 #[test]
 fn dns_does_not_ask_this_computers_dns_server_past_the_proxy() {
     let input = RunInput::new(None, EntityKind::Domain, "harborlane.example");

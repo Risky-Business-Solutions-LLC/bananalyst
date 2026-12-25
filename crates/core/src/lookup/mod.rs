@@ -216,6 +216,9 @@ pub trait Lookup: Send + Sync {
 /// cannot be sent through it: running it anyway would show the analyst's own
 /// address.
 pub fn case_proxy(lookup: &dyn Lookup, net: &Net) -> Result<Option<String>, String> {
+    if let Some(why) = net.proxy_fault() {
+        return Err(why);
+    }
     let proxy = net.proxy_url();
     match proxy.as_deref().and_then(|p| lookup.refuses_proxy(p)) {
         Some(why) => Err(why),

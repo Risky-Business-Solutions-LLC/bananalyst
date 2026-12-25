@@ -558,6 +558,8 @@ pub struct Net {
     doh: Mutex<String>,
     /// Active proxy URL (if configured for the open case).
     proxy_url: Mutex<Option<String>>,
+    /// Why nothing may be sent: the proxy of the case cannot be used.
+    proxy_fault: Mutex<Option<String>>,
 }
 
 impl Net {
@@ -575,26 +577,44 @@ impl Net {
             online: true,
             doh: Mutex::new(crate::lookup::doh::DEFAULT_RESOLVER.to_string()),
             proxy_url: Mutex::new(None),
+            proxy_fault: Mutex::new(None),
         })
     }
 
     /// Reconfigure the active HTTP client for a case's outbound proxy and
     /// User-Agent profile. Applies immediately to all subsequent requests.
+    /// With a proxy that cannot be used, nothing is sent any more: sending
+    /// without it would show the analyst's own address.
     pub fn configure(&self, proxy_url: Option<&str>, user_agent: &str) -> Result<(), String> {
         let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let ua = if user_agent.trim().is_empty() { USER_AGENT } else { user_agent.trim() };
-        let new_agent = build_agent(clean_proxy.as_deref(), ua)?;
-        let new_auth_agent = build_auth_lookup_agent(clean_proxy.as_deref(), ua)?;
-        let new_ai_agent = build_ai_cloud_agent(clean_proxy.as_deref(), ua)?;
-        *self.agent.write().expect("agent lock") = new_agent;
-        *self.auth_agent.write().expect("auth agent lock") = new_auth_agent;
-        *self.ai_agent.write().expect("ai agent lock") = new_ai_agent;
+        let build = |p: Option<&str>| Ok::<_, String>((build_agent(p, ua)?, build_auth_lookup_agent(p, ua)?, build_ai_cloud_agent(p, ua)?));
+        let built = build(clean_proxy.as_deref());
+        *self.proxy_fault.lock().expect("proxy lock") =
+            built.as_ref().err().map(|e| format!("the proxy of this case cannot be used ({e}), so nothing is sent. Correct it in Settings > This Case"));
         *self.proxy_url.lock().expect("proxy lock") = clean_proxy;
+        let (agent, auth_agent, ai_agent) = built?;
+        *self.agent.write().expect("agent lock") = agent;
+        *self.auth_agent.write().expect("auth agent lock") = auth_agent;
+        *self.ai_agent.write().expect("ai agent lock") = ai_agent;
         Ok(())
     }
 
     pub fn proxy_url(&self) -> Option<String> {
         self.proxy_url.lock().expect("proxy lock").clone()
+    }
+
+    /// Why nothing may be sent at the moment, if the proxy of the case cannot
+    /// be used.
+    pub fn proxy_fault(&self) -> Option<String> {
+        self.proxy_fault.lock().expect("proxy lock").clone()
+    }
+
+    fn may_send(&self) -> Result<(), NetError> {
+        if !self.online {
+            return Err(NetError::Refused("network access is disabled".into()));
+        }
+        self.proxy_fault().map_or(Ok(()), |why| Err(NetError::Refused(why)))
     }
 
     fn agent(&self) -> ureq::Agent {
@@ -684,9 +704,7 @@ impl Net {
 
     /// Fetch without the cache (used by Capture, which always wants a fresh copy).
     pub fn fetch(&self, source: &str, url: &str, accept: &str, interval: Duration, max_bytes: u64) -> Result<HttpResponse, NetError> {
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         let parsed: ureq::http::Uri = url.parse().map_err(|_| NetError::Refused(format!("not a valid URL: {url}")))?;
         match parsed.scheme_str() {
             Some("http") | Some("https") => {}
@@ -760,9 +778,7 @@ impl Net {
                 truncated: false,
             });
         }
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         self.limiter.wait(source, interval);
         let retrieved_at = Utc::now();
         let client = if keyed { self.auth_agent() } else { self.agent() };
@@ -804,9 +820,7 @@ impl Net {
                 truncated: false,
             });
         }
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         self.limiter.wait(source, interval);
         let retrieved_at = Utc::now();
         let client = if keyed { self.auth_agent() } else { self.agent() };
@@ -826,9 +840,7 @@ impl Net {
     /// `max_redirects(0)`) so API requests honor the case's configured proxy
     /// without exposing Bearer keys over cleartext HTTP or following redirects.
     pub fn ai_request(&self, method_post: bool, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<(u16, String), NetError> {
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         let parsed: ureq::http::Uri = url.parse().map_err(|_| NetError::Refused(format!("not a valid URL: {url}")))?;
         if parsed.scheme_str() != Some("https") {
             return Err(NetError::Refused("non-loopback AI endpoints must use https://".into()));
@@ -868,9 +880,7 @@ impl Net {
     ) -> Result<(u16, String), NetError> {
         use std::io::BufRead;
         use std::sync::atomic::Ordering;
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         let parsed: ureq::http::Uri = url.parse().map_err(|_| NetError::Refused(format!("not a valid URL: {url}")))?;
         if parsed.scheme_str() != Some("https") {
             return Err(NetError::Refused("non-loopback AI endpoints must use https://".into()));
@@ -937,9 +947,7 @@ impl Net {
 
     /// POST bytes (used for RFC 3161 time-stamp requests).
     pub fn post(&self, source: &str, url: &str, content_type: &str, body: &[u8], interval: Duration) -> Result<(u16, Vec<u8>), NetError> {
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         self.limiter.wait(source, interval);
         let mut resp = self
             .agent()
