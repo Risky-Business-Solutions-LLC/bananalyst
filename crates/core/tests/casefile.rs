@@ -109,6 +109,40 @@ fn save_is_atomic_on_disk() {
     assert_eq!(back.name, case.name);
 }
 
+/// Whatever stops a save, there is a file to open: the old one or the new one.
+#[test]
+fn the_old_file_stays_until_the_new_one_takes_its_place() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.bcase");
+    let mut case = sample::harbor_lane("S.A.");
+    casefile::save_plain(&case, &path).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let missing = s.spawn(|| {
+            let mut missing = 0;
+            while !done.load(Ordering::Relaxed) {
+                missing += std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) as usize;
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            missing
+        });
+        let saves: Vec<_> = (0..100).map(|_| casefile::save_plain(&case, &path)).collect();
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(missing.join().unwrap(), 0, "times that the case file was not there");
+        assert!(saves.iter().all(|s| s.is_ok()), "{:?}", saves.iter().find(|s| s.is_err()));
+    });
+
+    // Another program has the file open. Not every Windows drive can replace it then.
+    let old_name = std::mem::replace(&mut case.name, "New name".into());
+    let open = std::fs::File::open(&path).unwrap();
+    let saved = casefile::save_plain(&case, &path).is_ok();
+    drop(open);
+    let on_disk = casefile::open_plain(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(on_disk.name, if saved { "New name" } else { &old_name });
+    assert!(saved || cfg!(windows));
+}
+
 #[test]
 fn recommended_kdf_parameters_follow_rfc_9106() {
     assert_eq!(KdfParams::RECOMMENDED.m_cost_kib, 65536);

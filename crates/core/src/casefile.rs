@@ -664,17 +664,28 @@ fn write_atomic(bytes: &[u8], path: &Path) -> Result<(), CaseFileError> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = put_in_place(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Give a new file the place of an old one, in one step. Windows can refuse
+/// this while another program has one of them open, such as a virus scanner or
+/// a program that syncs the folder, so it gets a second to finish.
+fn put_in_place(new: &Path, old: &Path) -> std::io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match std::fs::rename(new, old) {
+            // Access denied, sharing violation, lock violation.
+            Err(e) if cfg!(windows) && tries > 0 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Write a plain case atomically.
