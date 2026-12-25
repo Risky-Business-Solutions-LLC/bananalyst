@@ -1,6 +1,8 @@
 //! CSV, list, saved tool output and watch-list imports.
 
-use bananalyst_core::case::Case;
+use bananalyst_core::canvas::NewItem;
+use bananalyst_core::case::{Case, ItemRef};
+use bananalyst_core::export::{export_entities_csv, export_relationships_csv};
 use bananalyst_core::extract::ExtractOptions;
 use bananalyst_core::import::{self, CsvPlan};
 use bananalyst_core::model::*;
@@ -33,6 +35,40 @@ fn csv_import_with_a_second_column_and_link_label() {
     c.undo();
     assert!(c.entities.is_empty());
     assert!(c.validate().is_ok());
+}
+
+/// Names and notes can come from a page that someone else wrote, so a
+/// spreadsheet must not calculate them. An import gets them as they were.
+#[test]
+fn a_spreadsheet_shows_an_exported_cell_as_it_is() {
+    let mut c = Case::new("T", "S.A.");
+    let a = c.add_item(NewItem::new(EntityKind::Username, "ops")).unwrap();
+    let b = c.add_item(NewItem::new(EntityKind::Organisation, "=1+1")).unwrap();
+    c.add_link(a, b, "=2+2").unwrap();
+    for (text, cell) in [
+        ("=1+1", "'=1+1"),
+        ("=HYPERLINK(\"http://evil.example\",\"Open\")", "\"'=HYPERLINK(\"\"http://evil.example\"\",\"\"Open\"\")\""),
+        ("@SUM(1+1)*cmd|' /C calc'!A0", "'@SUM(1+1)*cmd|' /C calc'!A0"),
+        ("-2+3+cmd|' /C calc'!A0", "'-2+3+cmd|' /C calc'!A0"),
+        ("\r\n =1+1", "\"'\r\n =1+1\""),
+        ("\u{ff1d}1+1", "'\u{ff1d}1+1"),
+        // A spreadsheet would make -654 of this phone number.
+        ("+1-555-0100", "'+1-555-0100"),
+        ("''=1+1", "'''=1+1"),
+        // These are no formulas.
+        ("+442079460958", "+442079460958"),
+        ("+44 20 7946 0958", "+44 20 7946 0958"),
+        ("-3.5", "-3.5"),
+        ("'Jane' = Janet", "'Jane' = Janet"),
+        ("Jane;=1+1", "\"Jane;=1+1\""),
+    ] {
+        c.set_notes(ItemRef::Entity(a), text).unwrap();
+        let csv = export_entities_csv(&c, false);
+        assert!(csv.contains(&format!(",{cell},")), "{text:?} in {csv}");
+        assert_eq!(import::parse_csv(&csv)[1][10], text);
+    }
+    let links = export_relationships_csv(&c, false);
+    assert!(links.contains(",ops,'=2+2,'=2+2,") && links.contains(",'=1+1,"), "{links}");
 }
 
 #[test]
