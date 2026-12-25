@@ -184,8 +184,10 @@ what it prints.
 ```
 
 * `binary` is a program name, looked up on `PATH` and in `/opt/homebrew/bin`,
-  `/usr/local/bin`, `~/.local/bin` (pipx), `~/go/bin` and `~/.cargo/bin`. A
-  custom path per tool can be set in the Plugins screen.
+  `/usr/local/bin`, `~/.local/bin` (pipx), `~/go/bin` and `~/.cargo/bin`. On
+  Windows leave the ending out: `sherlock` finds `sherlock.exe`, `.cmd` or
+  `.bat`, also in the folders of Python. A custom path per tool can be set in
+  the Plugins screen.
 * `args` is an array. `{input}` is replaced by the item's value and
   `{input_file}` by the path of the item's file (captured documents are
   written to a private temporary file). There is no shell: quotes, `;`, `|`
@@ -206,8 +208,11 @@ what it prints.
 * Nothing is installed unless the analyst presses Install (see below). `install_hint` is shown with a Copy button.
 
 Each run gets its own empty working folder (deleted afterwards), a cleared
-environment (only `PATH`, `HOME`, `LANG`, `TMPDIR` and `NO_COLOR`), the
-timeout and the output limit. Output lines stream into the Run log panel.
+environment (only `PATH`, `HOME`, `LANG`, `TMPDIR`, `PYTHONUTF8` and
+`NO_COLOR`; on Windows `TEMP` and `TMP` too, and `USERPROFILE`, `APPDATA`,
+`LOCALAPPDATA`, `SystemRoot`, `PATHEXT` and `PROCESSOR_ARCHITECTURE` in place of
+`HOME`), the timeout and the output limit. Output lines stream into the Run log
+panel.
 The full output is kept as evidence; results are plugin-provenance items
 (`Method::Plugin`, with the manifest's SHA-256), unreviewed, linked to the
 input. Username searches give **possible accounts** with their profile URL,
@@ -254,7 +259,8 @@ tool's own virtual environment with all its dependencies), `brew` (`formula`),
 `go` (`module`, e.g. `github.com/owner/tool/cmd/tool@latest`), `git` (`url`
 of a GitHub repository) or `system` (part of macOS). Programs installed this
 way live in the app folder's `tools/<id>/` and are used before copies on
-PATH; they are also linked into `~/.local/bin`. A program that fails
+PATH; they are also linked into `~/.local/bin` (not on Windows, where `brew`
+and `system` tools have to be installed by hand). A program that fails
 `verify` (none of the `expect` strings appear in its output) is skipped.
 
 ### Different arguments per input type (`args_by_kind`)

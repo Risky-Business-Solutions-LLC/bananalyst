@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bananalyst_core::case::Case;
+use bananalyst_core::install::program_name;
 use bananalyst_core::lookup::Lookup;
 use bananalyst_core::model::*;
 use bananalyst_core::tools::{self, KeySpec, OutputSpec, ProcessOutput, ProxySpec, RunLog, TestSpec, ToolLookup, ToolManifest, TOOL_FILE, TOOL_PROTOCOL};
@@ -395,7 +396,7 @@ impl NewTool {
             return Err("add at least one input type".into());
         }
         let path = PathBuf::from(&prog);
-        let (binary, custom) = if prog.contains('/') { (path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Some(path)) } else { (prog.clone(), None) };
+        let (binary, custom) = if tools::is_path(&prog) { (program_name(&path), Some(path)) } else { (prog.clone(), None) };
         let id = self.id.clone().unwrap_or_else(|| bananalyst_core::install::tool_id(&self.name));
         let mut by_kind = std::collections::BTreeMap::new();
         for (k, args) in &self.inputs {
@@ -575,7 +576,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                 // A tool the analyst added: read the reinstalled program's help again and
                 // correct its description (program, input types, output fields, key).
                 if app.tools.entries.iter().any(|e| e.manifest.id == id && !e.shipped) {
-                    let binary = inst.program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let binary = program_name(&inst.program);
                     let slot = spawn_inspect(inst.program.clone(), binary, source_dir(&id, Some(&inst.program)), ui.ctx().clone());
                     st.updating.insert(id.clone(), slot);
                 }
@@ -640,7 +641,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
     }
     match st.tab {
         0 => {
-            ui.label(RichText::new("Install puts a tool and everything it needs in place (Python tools in their own environment, others with Homebrew or Go) and links it into ~/.local/bin for Terminal too. Nothing is installed until you press Install. Tools are also found on PATH, Homebrew, pipx and ~/go/bin.").small().color(c(p.text_muted)));
+            let about = if cfg!(windows) {
+                "Install puts a Python tool and everything it needs in place, in its own environment. Nothing is installed until you press Install. Tools are also found on PATH, in the folders of Python and pipx, and in go\\bin."
+            } else {
+                "Install puts a tool and everything it needs in place (Python tools in their own environment, others with Homebrew or Go) and links it into ~/.local/bin for Terminal too. Nothing is installed until you press Install. Tools are also found on PATH, Homebrew, pipx and ~/go/bin."
+            };
+            ui.label(RichText::new(about).small().color(c(p.text_muted)));
             egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
                 let entries = app.tools.entries.clone();
                 for e in entries {
@@ -699,7 +705,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                             ui.label(RichText::new(format!("{} {why}", icon::SHIELD_CHECK)).small().color(c(p.text)));
                         }
                         ui.horizontal_wrapped(|ui| {
-                            if !m.install_hint.is_empty() {
+                            if cfg!(windows) && m.install.as_ref().is_some_and(|s| !s.works_here()) {
+                                ui.label(RichText::new("Install it from its own website, then press Check again.").small());
+                            } else if !m.install_hint.is_empty() {
                                 ui.label(RichText::new(&m.install_hint).font(style::mono(style::text::FOOTNOTE)));
                                 if ui.small_button(format!("{} Copy", icon::COPY)).on_hover_text("Copy the install command").clicked() {
                                     ui.ctx().copy_text(m.install_hint.clone());
@@ -754,7 +762,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
                             });
                         }
                         ui.horizontal_wrapped(|ui| {
-                            if let Some(spec) = m.install.as_ref().filter(|s| **s != bananalyst_core::install::InstallSpec::System) {
+                            if let Some(spec) = m.install.as_ref().filter(|s| s.works_here()) {
                                 let busy_install = st.installs.contains_key(&m.id);
                                 let label = if matches!(e.status, ToolStatus::Installed(_)) { "Reinstall" } else { "Install" };
                                 let tip = format!("{}. Fixes missing or broken dependencies. Output goes to the Run log.", spec.describe());
@@ -835,12 +843,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
         }
         1 => {
             style::section(ui, &p, "Install from GitHub");
-            ui.label("Paste a repository address: Bananalyst downloads it, installs it with all its dependencies (Python, Go or Rust projects), links it into ~/.local/bin for Terminal, and fills in the form below.");
+            let linked = if cfg!(windows) { "" } else { ", links it into ~/.local/bin for Terminal" };
+            ui.label(format!("Paste a repository address: Bananalyst downloads it, installs it with all its dependencies (Python, Go or Rust projects){linked}, and fills in the form below."));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut st.github_url).hint_text("https://github.com/owner/tool").desired_width(380.0));
             });
             let valid = bananalyst_core::install::parse_github(&st.github_url);
-            ui.checkbox(&mut st.github_trust, "I trust this repository: download it and run its installer on this Mac");
+            ui.checkbox(&mut st.github_trust, "I trust this repository: download it and run its installer on this computer");
             ui.horizontal(|ui| {
                 let busy_gh = st.github.is_some();
                 if ui.add_enabled(valid.is_some() && st.github_trust && !busy_gh, egui::Button::new(format!("{} Install from GitHub", icon::DOWNLOAD_SIMPLE))).clicked() {
@@ -1075,10 +1084,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, st: &mut PluginsState) -> bool {
             }
             if inspect_now {
                 let prog = f.program.trim().trim_matches('"').to_string();
-                let path = if prog.contains('/') { Some(PathBuf::from(&prog)) } else { tools::find_program(&prog, None) };
+                let path = if tools::is_path(&prog) { Some(PathBuf::from(&prog)) } else { tools::find_program(&prog, None) };
                 match path {
                     Some(path) => {
-                        let binary = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let binary = program_name(&path);
                         let src = source_dir(f.id.as_deref().unwrap_or(""), Some(&path));
                         st.inspecting = Some(spawn_inspect(path, binary, src, ui.ctx().clone()));
                         st.message = Some("Inspecting the tool's help\u{2026}".into());

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use crate::lookup::{case_proxy, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::{Direction, EntityKind, EntityRef, ProposedItem, ProposedLink, RunInput};
 use crate::net::Net;
+use crate::tools::quiet_command;
 use crate::util::sha256_hex;
 
 pub const PROTOCOL: &str = "bananalyst-plugin/1";
@@ -236,7 +237,7 @@ impl PluginLookup {
         if let Some(p) = proxy {
             request["proxy"] = json!(p);
         }
-        let mut cmd = Command::new(self.program()?);
+        let mut cmd = quiet_command(&self.program()?);
         cmd.args(&self.manifest.run.args)
             .current_dir(&self.dir)
             .env_clear()

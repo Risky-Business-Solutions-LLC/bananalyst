@@ -3,20 +3,14 @@
 //! sandboxed runner.
 
 use std::collections::HashMap;
-#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
 use bananalyst_core::case::Case;
-#[cfg(unix)]
-use bananalyst_core::lookup::Lookup;
-use bananalyst_core::lookup::{Draft, LookupOutput};
+use bananalyst_core::lookup::{Draft, Lookup, LookupOutput};
 use bananalyst_core::model::*;
-#[cfg(unix)]
 use bananalyst_core::net::Net;
-#[cfg(unix)]
-use bananalyst_core::tools::{RunLog, ToolLookup};
-use bananalyst_core::tools::{self, OutputSpec, ToolManifest};
+use bananalyst_core::tools::{self, OutputSpec, RunLog, ToolLookup, ToolManifest};
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tools").join(name)).unwrap()
@@ -275,6 +269,61 @@ fn tools_run_sandboxed_with_streaming_log_and_limits() {
     assert_eq!(acc.review.status, ReviewStatus::Unreviewed);
     assert!(matches!(acc.provenance[0].method, Method::Plugin { .. }));
     assert_eq!(c.relationships_of(u).count(), 1);
+}
+
+/// Windows has Python in folders of its own, which are often not on PATH.
+#[test]
+fn the_folders_of_python_on_windows_are_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let (apps, store) = (dir.path().join("Python"), dir.path().join("Packages"));
+    for name in ["Python39", "Python312-32", "Python 3.13", "pythoncore-3.14-64", "Launcher", "bin"] {
+        std::fs::create_dir_all(apps.join(name)).unwrap();
+    }
+    for name in ["PythonSoftwareFoundation.Python.3.11_qbz5n2kfra8p0", "PythonSoftwareFoundation.PythonManager_3847v3x7pw1km", "Microsoft.Paint_8wekyb3d8bbwe"] {
+        std::fs::create_dir_all(store.join(name)).unwrap();
+    }
+    let found = tools::python_folders_in(&[apps.clone(), dir.path().join("missing"), store.clone()]);
+    let in_store = store.join("PythonSoftwareFoundation.Python.3.11_qbz5n2kfra8p0/LocalCache/local-packages/Python311");
+    assert_eq!(found, [apps.join("pythoncore-3.14-64"), apps.join("Python 3.13"), apps.join("Python312-32"), in_store, apps.join("Python39")]);
+}
+
+/// The file of a program has an ending on Windows, which nobody types.
+#[cfg(windows)]
+#[test]
+fn tools_are_found_and_run_on_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-sherlock.cmd");
+    std::fs::write(&script, "@echo off\r\necho [+] GitHub: https://github.com/%~1\r\necho env:%SECRET_TOKEN%:%SystemRoot%:%USERPROFILE%:%TEMP%\r\ncd\r\n").unwrap();
+    std::fs::write(dir.path().join("readme"), "not a program").unwrap();
+    assert_eq!(tools::program_in(dir.path(), "fake-sherlock"), Some(script.clone()));
+    assert_eq!(tools::program_in(dir.path(), "readme"), None);
+    assert!(tools::find_program("cmd", None).is_some_and(|p| p.ends_with("cmd.exe")), "programs on PATH are found");
+    assert!(tools::is_path(r"C:\tools\sherlock.exe") && !tools::is_path("sherlock.exe"));
+
+    std::env::set_var("SECRET_TOKEN", "leak");
+    let tool = ToolLookup::new(shipped("sherlock"), script, Arc::new(RunLog::default()));
+    let out = tool.run_one(&input(EntityKind::Username, "harbor_ops"), &Net::offline()).unwrap();
+    assert_eq!(entities(&out), vec![(EntityKind::OnlineAccount, "https://github.com/harbor_ops".into())]);
+    let text = String::from_utf8_lossy(&out.evidence[0].bytes).into_owned();
+    let expected = format!("env::{}:{}:", std::env::var("SystemRoot").unwrap(), std::env::var("USERPROFILE").unwrap());
+    let temp = text.lines().find_map(|l| l.strip_prefix(&expected)).expect("only what a program needs is passed on");
+    let work = std::path::Path::new(text.lines().last().unwrap());
+    assert_eq!(std::path::Path::new(temp).file_name(), work.file_name(), "temporary files go to the folder of the run");
+    assert!(temp.contains("bananalyst-tool-") && !work.exists(), "each run gets its own folder, removed afterwards");
+}
+
+/// A .cmd file only starts the real program and waits for it.
+#[cfg(windows)]
+#[test]
+fn a_stopped_tool_leaves_nothing_running() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("real.cmd"), "@ping -n 4 127.0.0.1 > nul\r\n@echo late> \"%~dp0late.txt\"\r\n").unwrap();
+    let tool = dir.path().join("tool.cmd");
+    std::fs::write(&tool, "@cmd /c \"%~dp0real.cmd\"\r\n").unwrap();
+    let r = tools::run_process(&tool, &[], std::time::Duration::from_secs(1), 1024, None, "t");
+    assert!(matches!(r, Err(tools::ToolError::Timeout(_))));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(!dir.path().join("late.txt").exists());
 }
 
 #[cfg(unix)]

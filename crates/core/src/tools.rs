@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use crate::extract::{self, ExtractOptions};
 use crate::lookup::{case_proxy, input_ref, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::{rel, Direction, EntityKind, EntityRef, RunInput};
 use crate::net::Net;
-use crate::util::{sha256_hex, shorten};
+use crate::util::{home_dir, sha256_hex, shorten};
 
 pub const TOOL_PROTOCOL: &str = "bananalyst-tool/1";
 pub const TOOL_FILE: &str = "bananalyst-tool.json";
@@ -219,7 +219,7 @@ pub struct VerifySpec {
 /// Every executable called `binary` on PATH and in the common folders.
 pub fn find_all_programs(binary: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for p in search_dirs().into_iter().map(|d| d.join(binary)).filter(|p| is_executable(p)) {
+    for p in search_dirs().iter().filter_map(|d| program_in(d, binary)) {
         let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
         if !out.iter().any(|o| o.canonicalize().unwrap_or_else(|_| o.clone()) == canon) {
             out.push(p);
@@ -451,21 +451,69 @@ pub fn shipped() -> Vec<ToolManifest> {
 }
 
 /// Folders searched for tools besides PATH: Homebrew, pipx and pip
-/// `--user` (`~/.local/bin`), Go (`~/go/bin`), Cargo and the system folders.
+/// `--user` (`~/.local/bin`), Go (`~/go/bin`), Cargo and the system folders;
+/// on Windows also the folders of Python, which are often not on PATH.
 pub fn search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for d in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        dirs.push(PathBuf::from(d));
+    if cfg!(windows) {
+        for python in python_folders() {
+            dirs.extend([python.join("Scripts"), python]);
+        }
+    } else {
+        for d in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            dirs.push(PathBuf::from(d));
+        }
     }
-    if let Some(h) = home {
+    if let Some(h) = home_dir() {
         for d in [".local/bin", "go/bin", ".cargo/bin", "bin"] {
             dirs.push(h.join(d));
         }
     }
+    // Each folder once, on Windows without any "/" from above.
     let mut seen = std::collections::HashSet::new();
-    dirs.retain(|d| seen.insert(d.clone()));
-    dirs
+    dirs.iter().map(|d| d.components().collect::<PathBuf>()).filter(|d| seen.insert(d.clone())).collect()
+}
+
+/// Where Windows has Python and the programs of its packages: the Python
+/// install manager and the older installer (for this user, for everyone),
+/// `pip install --user` and the Microsoft Store.
+/// See <https://docs.python.org/3/using/windows.html>.
+fn python_folders() -> Vec<PathBuf> {
+    let places = [("LOCALAPPDATA", "Python"), ("LOCALAPPDATA", "Programs/Python"), ("ProgramFiles", ""), ("APPDATA", "Python"), ("LOCALAPPDATA", "Packages")];
+    let places: Vec<PathBuf> = places.iter().filter_map(|(var, folder)| Some(Path::new(&std::env::var_os(var)?).join(folder))).collect();
+    python_folders_in(&places)
+}
+
+/// The folders of each version of Python in these places, the newest first.
+pub fn python_folders_in(places: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in places.iter().filter_map(|place| std::fs::read_dir(place).ok()).flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let prefix = ["pythoncore-", "pythonsoftwarefoundation.python.", "python"].into_iter().find(|p| name.starts_with(p));
+        let Some(version) = prefix.map(|p| name[p.len()..].trim_start()) else { continue };
+        let version = version.split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("").replace('.', "");
+        // 312 for "Python312-32", "Python 3.12", "pythoncore-3.12-64" and the Store's "...Python.3.12_xyz".
+        let Ok(number) = version.parse::<u32>() else { continue };
+        let mut folder = entry.path();
+        if name.starts_with("pythons") {
+            folder.extend(["LocalCache", "local-packages", &format!("Python{number}")]);
+        }
+        found.push((number, folder));
+    }
+    found.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+    found.into_iter().map(|(_, folder)| folder).collect()
+}
+
+/// The program called `binary` in a folder. On Windows its file has an ending.
+pub fn program_in(dir: &Path, binary: &str) -> Option<PathBuf> {
+    let endings: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    endings.iter().map(|e| dir.join(format!("{binary}{e}"))).find(|p| is_executable(p))
+}
+
+/// Whether the analyst typed the place of a program (`/opt/x/tool`,
+/// `C:\x\tool.exe`) and not only its name.
+pub fn is_path(program: &str) -> bool {
+    Path::new(program).components().count() > 1
 }
 
 pub fn is_executable(p: &Path) -> bool {
@@ -478,7 +526,7 @@ pub fn is_executable(p: &Path) -> bool {
             }
             #[cfg(not(unix))]
             {
-                true
+                p.extension().is_some_and(|e| ["exe", "com", "cmd", "bat"].iter().any(|x| e.eq_ignore_ascii_case(x)))
             }
         }
         _ => false,
@@ -491,7 +539,7 @@ pub fn find_program(binary: &str, custom: Option<&Path>) -> Option<PathBuf> {
     if let Some(c) = custom {
         return is_executable(c).then(|| c.to_path_buf());
     }
-    search_dirs().into_iter().map(|d| d.join(binary)).find(|p| is_executable(p))
+    search_dirs().iter().find_map(|d| program_in(d, binary))
 }
 
 /// Lines a tool printed while it ran, for the run log panel.
@@ -603,6 +651,28 @@ fn write_private_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, T
     Ok(path)
 }
 
+/// A command that shows no window of its own. Windows opens a console for
+/// every command-line program that a windowed app starts.
+pub(crate) fn quiet_command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Stop a program, on Windows with those it started: the program itself is
+/// often only a .cmd file that waits for the real one.
+fn stop(child: &mut Child) {
+    #[cfg(windows)]
+    let _ = quiet_command(Path::new("taskkill")).args(["/T", "/F", "/PID", &child.id().to_string()]).output();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn run_process_with(program: &Path, args: &[String], timeout: Duration, max_bytes: u64, log: Option<&Arc<RunLog>>, label: &str, extra: &Extra) -> Result<ProcessOutput, ToolError> {
     let work = create_private_work_dir()?;
     let result = run_in(program, args, timeout, max_bytes, log, label, &work, extra);
@@ -612,20 +682,22 @@ pub fn run_process_with(program: &Path, args: &[String], timeout: Duration, max_
 
 #[allow(clippy::too_many_arguments)]
 fn run_in(program: &Path, args: &[String], timeout: Duration, max_bytes: u64, log: Option<&Arc<RunLog>>, label: &str, work: &Path, extra: &Extra) -> Result<ProcessOutput, ToolError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(work).env_clear().env("LANG", "C.UTF-8").env("TMPDIR", work).env("NO_COLOR", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut cmd = quiet_command(program);
+    cmd.args(args).current_dir(work).env_clear().env("LANG", "C.UTF-8").env("PYTHONUTF8", "1").env("NO_COLOR", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The folder for temporary files, on a Mac and Linux and on Windows.
+    cmd.envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, work)));
     for (k, v) in &extra.env {
         cmd.env(k, v);
     }
     // Tools written in Python and Go find their interpreter and settings
-    // through PATH and HOME; nothing else is passed on.
+    // through PATH and the home folder, and Windows programs need to know
+    // where Windows is; nothing else is passed on.
     let path = std::env::join_paths(search_dirs()).ok();
     if let Some(p) = path {
         cmd.env("PATH", p);
     }
-    if let Some(h) = std::env::var_os("HOME") {
-        cmd.env("HOME", h);
-    }
+    let kept: &[&str] = if cfg!(windows) { &["USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "PATHEXT", "PROCESSOR_ARCHITECTURE"] } else { &["HOME"] };
+    cmd.envs(kept.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
     let command = extra.hide(&format!("{} {}", program.display(), args.join(" ")));
     if let Some(l) = log {
         l.push(format!("[{label}] $ {command}"));
@@ -681,16 +753,14 @@ fn run_in(program: &Path, args: &[String], timeout: Duration, max_bytes: u64, lo
             Err(e) => return Err(ToolError::Start(e.to_string())),
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             if let Some(l) = log {
                 l.push(format!("[{label}] stopped after {} seconds", timeout.as_secs()));
             }
             return Err(ToolError::Timeout(timeout.as_secs()));
         }
         if over.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             return Err(ToolError::TooMuchOutput(max_bytes));
         }
         std::thread::sleep(Duration::from_millis(20));
