@@ -129,3 +129,28 @@ fn cycle_detection_finds_directed_cycles_and_circular_financing_closed_loops() {
     assert!(directed_cycles(&tree, &[]).is_none());
     assert!(closed_loops(&tree, &[]).is_none());
 }
+
+#[test]
+fn a_source_that_both_cases_have_stays_one() {
+    let (mut a, mut b) = (Case::new("A", "Ann"), Case::new("B", "Bob"));
+    let ours = a.source_for(SourceKind::Website, "https://registry.example", "Company registry");
+    let theirs = b.source_for(SourceKind::Website, "https://registry.example", "Company registry");
+    b.source_for(SourceKind::Lookup, "crtsh", "crt.sh certificates");
+    let grade = Grading::new(Reliability::B, Credibility::ProbablyTrue);
+    b.sources[0].suggested_grade = Some(grade);
+    b.add_pasted_text("Filing", "Jane Doe is a director.");
+    b.evidence[0].source_id = Some(theirs);
+
+    a.merge_case(&b, "b.bcase").unwrap();
+    let listed: Vec<(&str, &str)> = a.sources.iter().map(|s| (s.name.as_str(), s.reference.as_str())).collect();
+    let expected = [
+        ("Company registry", "https://registry.example"),
+        ("b.bcase", "Merged case: B"),
+        ("crt.sh certificates", "crtsh"),
+        ("Pasted text", "pasted-text"),
+    ];
+    assert_eq!(listed, expected);
+    let filing = a.evidence.iter().find(|e| e.title == "Filing").unwrap();
+    assert_eq!(filing.source_id, Some(ours), "the evidence keeps its source");
+    assert_eq!(a.source(ours).unwrap().suggested_grade, Some(grade));
+}

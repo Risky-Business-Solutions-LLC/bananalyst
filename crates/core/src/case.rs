@@ -2169,10 +2169,13 @@ impl Case {
             }
         }
 
-        // 3. Remap sources.
+        // 3. Remap sources. One that both cases have stays one.
         let mut source_map: HashMap<Id, Id> = HashMap::new();
         for s in &other.sources {
-            let sid = self.source_for(s.kind, &s.name, &s.reference);
+            let sid = self.source_for(s.kind, &s.reference, &s.name);
+            if let Some(source) = self.sources.iter_mut().find(|x| x.id == sid) {
+                source.suggested_grade = source.suggested_grade.or(s.suggested_grade);
+            }
             source_map.insert(s.id, sid);
         }
 
