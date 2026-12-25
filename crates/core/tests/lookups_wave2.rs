@@ -225,6 +225,8 @@ fn gfw_vessels_parses_identity_flag_owners_and_enforces_token() {
     assert_eq!(normalize_vessel_query("IMO 9074729"), "9074729");
     assert_eq!(normalize_vessel_query("MMSI 353136000"), "353136000");
     assert_eq!(normalize_vessel_query("EVER GIVEN"), "EVER GIVEN");
+    assert_eq!(normalize_vessel_query("EVER GIVEN (IMO 9811000)"), "9811000");
+    assert_eq!(normalize_vessel_query("IMOGENE 7"), "IMOGENE 7");
 
     let input = RunInput::new(None, EntityKind::Vessel, "IMO 9074729");
     assert!(GlobalFishingWatch::new().run_one(&input, &Net::offline()).is_err());
@@ -240,8 +242,10 @@ fn gfw_vessels_parses_identity_flag_owners_and_enforces_token() {
                 "transmissionDateFrom": "2020-01-15T00:00:00Z",
                 "transmissionDateTo": "2026-11-01T12:00:00Z"
             }],
-            "registryInfo": [{
-                "shiptypes": ["CARGO"]
+            "registryInfo": [],
+            "combinedSourcesInfo": [{
+                "vesselId": "1",
+                "shiptypes": [{"name": "CARGO", "source": "AIS", "yearFrom": 2020, "yearTo": 2026}]
             }],
             "registryOwners": [{
                 "name": "NORTHERN MARITIME SHIPPING SA",
@@ -250,12 +254,14 @@ fn gfw_vessels_parses_identity_flag_owners_and_enforces_token() {
             }]
         }]
     });
-    let ds = gfw_vessels_parse(&v, &input, 5);
+    let (ds, note) = gfw_vessels_parse(&v, &input, 5);
+    assert_eq!(note, None);
     assert!(has_prop(&ds, "vessel.name", "ARCTIC EXPLORER"));
+    assert!(has_prop(&ds, "vessel.types", "CARGO"));
     assert!(has_entity(&ds, EntityKind::Vessel, "353136000"));
     assert!(has_entity(&ds, EntityKind::Location, "PAN"));
     assert!(has_entity(&ds, EntityKind::Organisation, "NORTHERN MARITIME SHIPPING SA"));
-    assert!(gfw_vessels_parse(&json!({"entries": []}), &input, 5).is_empty());
+    assert_eq!(gfw_vessels_parse(&json!({"entries": []}), &input, 5), (vec![], None));
 }
 
 #[test]

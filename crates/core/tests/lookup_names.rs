@@ -6,6 +6,7 @@
 mod common;
 
 use bananalyst_core::case::Case;
+use bananalyst_core::lookup::corporate_eu::normalize_vessel_query;
 use bananalyst_core::model::*;
 use bananalyst_core::net::encode_component;
 use serde_json::{json, Value};
@@ -54,6 +55,7 @@ impl Searched {
 
 const ORG: EntityKind = EntityKind::Organisation;
 const PERSON: EntityKind = EntityKind::Person;
+const SHIP: EntityKind = EntityKind::Vessel;
 
 fn fixture(name: &str) -> Value {
     let path = format!("{}/tests/fixtures/lookups/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -276,4 +278,82 @@ fn companies_and_directors_that_share_a_name_stay_apart_in_european_registers() 
     s.assert_untouched();
     assert_eq!(s.values(ORG, "HARBOR LANE LTD (UK 01234567)", "uk_ch.status"), ["dissolved"]);
     assert_eq!(s.values(ORG, "HARBOR LANE LIMITED (UK 07654321)", "uk_ch.status"), ["active"]);
+}
+
+/// Look a ship up by the text of its item, with these entries as the answer.
+fn search_ship(value: &str, entries: Value) -> Searched {
+    let query = encode_component(&normalize_vessel_query(value));
+    let url = format!("https://gateway.api.globalfishingwatch.org/v3/vessels/search?query={query}&datasets[0]=public-global-vessel-identity:latest&includes[0]=OWNERSHIP&limit=50");
+    search("gfw-vessels", SHIP, value, &[(url, json!({"entries": entries}))])
+}
+
+#[test]
+fn ships_of_one_name_stay_apart() {
+    let star = |imo: &str, mmsi: &str, flag: &str, owner: &str| json!({"selfReportedInfo": [{"shipname": "OCEAN STAR", "imo": imo, "ssvid": mmsi, "flag": flag}], "registryOwners": [{"name": owner, "flag": flag}]});
+    let panama = star("9111111", "351000001", "PAN", "BLUE LINE SA");
+    let liberia = star("9222222", "636000002", "LBR", "RED LINE LTD");
+    let seven = json!({"selfReportedInfo": [{"shipname": "OCEAN STAR 7", "imo": "9333333", "ssvid": "412000003", "flag": "CHN"}]});
+
+    let s = search_ship("OCEAN STAR", json!([panama.clone(), seven.clone(), liberia]));
+    s.assert_untouched();
+    assert_eq!(s.all_links(), ["possible_match IMO 9111111", "possible_match IMO 9222222"]);
+    assert_eq!(s.case.find_entity(SHIP, "IMO 9222222").unwrap().label, "OCEAN STAR (IMO 9222222)");
+    assert_eq!(s.values(SHIP, "IMO 9222222", "vessel.flag"), ["LBR"]);
+    assert_eq!(s.values(SHIP, "IMO 9222222", "vessel.owner"), ["RED LINE LTD"]);
+    assert!(s.notes.contains("has 2 records under the name 'OCEAN STAR'"), "{}", s.notes);
+
+    let s = search_ship("OCEAN STAR", json!([seven.clone()]));
+    s.assert_untouched();
+    assert_eq!(s.all_links(), ["possible_match IMO 9333333"]);
+    assert!(s.notes.contains("no record under exactly the name 'OCEAN STAR'"), "{}", s.notes);
+
+    // One ship of that name: it is the one, wherever it stands in the list.
+    let s = search_ship("Ocean Star", json!([seven, panama]));
+    assert_eq!(s.property("vessel.imo"), Some("IMO 9111111"));
+    assert_eq!(s.all_links(), ["same_vessel IMO 9111111", "same_vessel 351000001", "flagged_in PAN", "owner_of BLUE LINE SA"]);
+}
+
+#[test]
+fn a_ship_keeps_the_names_and_flags_it_had() {
+    let sent = |name: &str, mmsi: &str, flag: &str, from: &str, to: &str| json!({"shipname": name, "imo": null, "ssvid": mmsi, "flag": flag, "transmissionDateFrom": from, "transmissionDateTo": to});
+    let mut before = sent("GREEN WAVE", "271000009", "TUR", "2012-03-01T00:00:00Z", "2017-06-30T00:00:00Z");
+    before["imo"] = json!("9111111");
+    let entries = json!([
+        {"selfReportedInfo": [before]},
+        {
+            "selfReportedInfo": [
+                sent("OCEAN STAR", "538000004", "MHL", "2017-07-02T00:00:00Z", "2021-01-31T00:00:00Z"),
+                sent("OCEAN STAR", "351000001", "PAN", "2021-02-01T00:00:00Z", "2026-11-01T00:00:00Z")
+            ],
+            "registryInfo": [{"shipname": "OCEAN STAR", "imo": "9111111", "flag": "PAN"}]
+        }
+    ]);
+    let s = search_ship("IMO 9111111", entries);
+    assert_eq!(s.notes, "");
+    let own = |key: &str| s.values(SHIP, "IMO 9111111", key);
+    assert_eq!(own("vessel.name"), ["OCEAN STAR", "GREEN WAVE"]);
+    assert_eq!(own("vessel.flag"), ["PAN", "MHL", "TUR"]);
+    assert_eq!(own("gfw.first_transmission"), ["2012-03-01T00:00:00Z"]);
+    assert_eq!(own("gfw.last_transmission"), ["2026-11-01T00:00:00Z"]);
+    assert_eq!(s.all_links(), ["same_vessel 351000001", "same_vessel 538000004", "same_vessel 271000009", "flagged_in PAN", "flagged_in MHL", "flagged_in TUR"]);
+}
+
+#[test]
+fn ships_that_send_one_radio_number_stay_apart() {
+    // The first ship comes as two entries, once without its call sign.
+    let tito = |call_sign: &str| json!({"selfReportedInfo": [{"shipname": "DON TITO", "ssvid": "775998121", "callsign": call_sign, "flag": "VEN"}]});
+    let perla = json!({"selfReportedInfo": [{"shipname": "LA PERLA", "ssvid": "775998121", "callsign": "HO5512", "flag": "PAN"}]});
+    let entries = json!([tito("YD23136"), perla, tito("")]);
+
+    let s = search_ship("775998121", entries.clone());
+    s.assert_untouched();
+    assert_eq!(s.all_links(), ["possible_match DON TITO (MMSI 775998121)", "possible_match LA PERLA (MMSI 775998121)"]);
+    assert_eq!(s.values(SHIP, "DON TITO (MMSI 775998121)", "vessel.callsign"), ["YD23136"]);
+    assert!(s.notes.contains("has 2 records under the number '775998121'"), "{}", s.notes);
+
+    // Each opens its own record later, and so does a call sign.
+    for (value, flag) in [("LA PERLA (MMSI 775998121)", "PAN"), ("DON TITO (MMSI 775998121)", "VEN"), ("HO5512", "PAN"), ("Don Tito", "VEN")] {
+        let s = search_ship(value, entries.clone());
+        assert_eq!(s.values(SHIP, value, "vessel.flag"), [flag], "{value}");
+    }
 }

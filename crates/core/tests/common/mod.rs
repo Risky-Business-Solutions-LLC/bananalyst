@@ -16,7 +16,7 @@ pub fn look_up(case: &mut Case, lookup: &str, kind: EntityKind, value: &str, ans
     let id = case.add_entity_manual(kind, value, None).unwrap();
     let registry = Registry::builtin();
     let lookup = registry.get(lookup).unwrap();
-    lookup.set_api_keys(&["opensanctions", "uk_companies_house", "occrp_aleph", "solscan"].into_iter().map(|k| (k.to_string(), "test".to_string())).collect());
+    lookup.set_api_keys(&["opensanctions", "uk_companies_house", "occrp_aleph", "solscan", "gfw_token"].into_iter().map(|k| (k.to_string(), "test".to_string())).collect());
     let net = Net::offline();
     net.seed_cache(
         answers

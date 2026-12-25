@@ -163,6 +163,14 @@ pub fn same_person(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// True when two ship names are equal apart from case, accents, spacing and
+/// punctuation. A ship has no legal ending: "NORTH STAR CO" is another ship
+/// than "NORTH STAR".
+pub fn same_ship(a: &str, b: &str) -> bool {
+    let (a, b) = (words(a).concat(), words(b).concat());
+    !a.is_empty() && a == b
+}
+
 /// How to compare the names of two items of this kind.
 pub fn same_name(kind: EntityKind) -> fn(&str, &str) -> bool {
     if kind == EntityKind::Person { same_person } else { same_organisation }
@@ -196,11 +204,13 @@ pub fn settle<T>(records: Vec<T>, is_same: impl Fn(&T) -> bool) -> Found<T> {
 }
 
 /// What to tell the analyst when a search settled nothing: `same` records
-/// carry the name, and `listed` of `total` are proposed as possible matches.
+/// carry the name (or number), and `listed` of `total` are proposed as possible
+/// matches.
 pub fn unsettled_note(register: &str, name: &str, same: usize, listed: usize, total: usize) -> String {
+    let what = if name.chars().all(|c| c.is_ascii_digit()) { "number" } else { "name" };
     let found = match same {
-        0 => format!("{register} has no record under exactly the name '{name}'."),
-        n => format!("{register} has {n} records under the name '{name}'."),
+        0 => format!("{register} has no record under exactly the {what} '{name}'."),
+        n => format!("{register} has {n} records under the {what} '{name}'."),
     };
     let which = if listed < total { format!("The first {listed} of {total} it returned") } else { "Those it returned".into() };
     format!("{found} {which} are listed as possible matches, and none of their details were added to this item.")
@@ -290,6 +300,16 @@ mod tests {
         }
         for (a, b) in [("John Smith", "SMITH, JOHN A"), ("John Smith", "SMITH, JOHNATHAN"), ("John Smith", "John Smith Jr."), ("John Smith", "SMITH, JANE"), ("", ",")] {
             assert!(!same_person(a, b) && !same_person(b, a), "{a:?} and {b:?} are not");
+        }
+    }
+
+    #[test]
+    fn ships_are_compared_by_their_whole_name() {
+        for (a, b) in [("DON TITO", "DONTITO"), ("Ever Given", "EVER GIVEN"), ("Ocean Star 7", "OCEAN STAR-7"), ("São Jorge", "SAO JORGE")] {
+            assert!(same_ship(a, b) && same_ship(b, a), "{a:?} and {b:?} are the same");
+        }
+        for (a, b) in [("OCEAN STAR", "OCEAN STAR 7"), ("NORTH STAR", "NORTH STAR CO"), ("LUCKY", "LUCKY LADY"), ("", "")] {
+            assert!(!same_ship(a, b) && !same_ship(b, a), "{a:?} and {b:?} are not the same");
         }
     }
 
