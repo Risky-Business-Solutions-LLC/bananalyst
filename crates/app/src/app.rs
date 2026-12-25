@@ -459,13 +459,14 @@ pub enum Action {
     ExportSvg,
     // AI Assistant (Milestone 3B & 4)
     AiEnableLocal,
-    AiExtract(Id),
-    AiDraftClaims { evidence_ids: Vec<Id>, entity_ids: Vec<Id>, hypothesis_id: Option<Id> },
+    // The assistant reads a long text in parts, each from the byte `from` on.
+    AiExtract { evidence_id: Id, from: usize },
+    AiDraftClaims { evidence_ids: Vec<Id>, from: usize, entity_ids: Vec<Id>, hypothesis_id: Option<Id> },
     AiProposePlan {
         entity_ids: Vec<Id>,
         evidence_id: Option<Id>,
     },
-    AiTranslate { evidence_id: Id, target_language: String },
+    AiTranslate { evidence_id: Id, from: usize, target_language: String },
     AiStressTestClaim(Id),
     AiAppendStressTestToNotes,
     AiChatSend(String),
@@ -2685,20 +2686,22 @@ impl App {
                     self.toast("AI assistant enabled for this case (local models only)", Tone::Info);
                 }
             }
-            Action::AiExtract(ev_id) => {
+            Action::AiExtract { evidence_id, from } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
-                self.assistant.selected_evidence = Some(ev_id);
-                let job = self.case().map(|c| bananalyst_core::ai::build_extract_job(c, self.prefs.ai.clone(), self.mask_cards, ev_id));
+                self.assistant.selected_evidence = Some(evidence_id);
+                let job = self
+                    .case()
+                    .map(|c| bananalyst_core::ai::build_extract_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, from));
                 if let Some(j) = job {
                     self.start_ai_job("Extracting entities & links", j);
                 }
             }
-            Action::AiDraftClaims { evidence_ids, entity_ids, hypothesis_id } => {
+            Action::AiDraftClaims { evidence_ids, from, entity_ids, hypothesis_id } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_claims_job(c, self.prefs.ai.clone(), self.mask_cards, &evidence_ids, &entity_ids, hypothesis_id)
+                    bananalyst_core::ai::build_claims_job(c, self.prefs.ai.clone(), self.mask_cards, &evidence_ids, from, &entity_ids, hypothesis_id)
                 });
                 if let Some(j) = job {
                     self.start_ai_job("Drafting cited claims", j);
@@ -2734,12 +2737,12 @@ impl App {
                     self.start_ai_job("Proposing lookup plan", j);
                 }
             }
-            Action::AiTranslate { evidence_id, target_language } => {
+            Action::AiTranslate { evidence_id, from, target_language } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 self.assistant.selected_evidence = Some(evidence_id);
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_translate_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, &target_language)
+                    bananalyst_core::ai::build_translate_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, from, &target_language)
                 });
                 if let Some(j) = job {
                     self.start_ai_job("Translating evidence", j);
@@ -2776,6 +2779,9 @@ impl App {
                         );
                         if changed {
                             note_block.push_str("\n(Warning: claim wording or confidence was edited after this SIFT check ran.)");
+                        }
+                        for notice in out.audit.read_notices() {
+                            note_block.push_str(&format!("\n- {notice}"));
                         }
                         for iss in &out.issues {
                             note_block.push_str(&format!(

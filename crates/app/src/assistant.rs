@@ -510,6 +510,9 @@ fn show_chat(
                     .color(c(p.text_muted)),
             );
         }
+        if !out.search_warnings.is_empty() {
+            ui.label(RichText::new(format!("Engine notes: {}", out.search_warnings.join("; "))).small().color(c(p.text_muted)));
+        }
         if !out.matched_case_entities.is_empty() {
             ui.add_space(style::tokens::SP1);
             ui.label(
@@ -672,6 +675,16 @@ fn show_tools(
             }
         });
 
+    let size = app.assistant.selected_evidence.and_then(|id| case.evidence_item(id)).map_or(0, |ev| ev.size);
+    if size > ai::MAX_AI_EVIDENCE_BYTES as u64 {
+        let part = ai::MAX_AI_EVIDENCE_BYTES / 1024;
+        ui.label(
+            RichText::new(format!("The assistant reads up to {part} KB at a time. It starts at the beginning of this text, and you can let it read on."))
+                .small()
+                .color(c(p.text_muted)),
+        );
+    }
+
     if !case.hypotheses.is_empty() {
         let hyp_label = app
             .assistant
@@ -723,7 +736,7 @@ fn show_tools(
             .clicked()
         {
             if let Some(ev_id) = app.assistant.selected_evidence {
-                acts.push(Action::AiExtract(ev_id));
+                acts.push(Action::AiExtract { evidence_id: ev_id, from: 0 });
             }
         }
         if ui
@@ -734,6 +747,7 @@ fn show_tools(
             let evs: Vec<Id> = app.assistant.selected_evidence.into_iter().collect();
             acts.push(Action::AiDraftClaims {
                 evidence_ids: evs,
+                from: 0,
                 entity_ids: selected_entities.to_vec(),
                 hypothesis_id: app.assistant.selected_hypothesis,
             });
@@ -762,7 +776,7 @@ fn show_tools(
         {
             if let Some(ev_id) = app.assistant.selected_evidence {
                 let lang = app.assistant.language().to_string();
-                acts.push(Action::AiTranslate { evidence_id: ev_id, target_language: lang });
+                acts.push(Action::AiTranslate { evidence_id: ev_id, from: 0, target_language: lang });
             }
         }
     });
@@ -780,6 +794,15 @@ fn show_tools(
             }
             ui.label(RichText::new(note).small().color(c(p.text_muted)));
         });
+        for notice in audit.read_notices() {
+            ui.label(RichText::new(notice).small());
+        }
+        if let Some((label, hover, next)) = read_on(&app.assistant, &outcome, selected_entities) {
+            let button = egui::Button::new(format!("{} {label}", icon::ARROW_RIGHT));
+            if ui.add_enabled(!busy && policy_ok, button).on_hover_text(hover).clicked() {
+                acts.extend(next);
+            }
+        }
         ui.add_space(style::tokens::SP1);
 
         match outcome {
@@ -919,7 +942,13 @@ fn show_tools(
                                 {
                                     acts.push(Action::Select(ItemRef::Evidence(src.evidence_id), false));
                                 }
-                                let extra = if src.readable_text { "" } else { " \u{2022} binary/caption" };
+                                let extra = if src.left_out {
+                                    " \u{2022} not read"
+                                } else if src.readable_text {
+                                    ""
+                                } else {
+                                    " \u{2022} binary/caption"
+                                };
                                 ui.label(
                                     RichText::new(format!("({} \u{2022} grade {}{extra})", src.kind_label, src.grade_code))
                                         .small()
@@ -966,6 +995,44 @@ fn show_tools(
             }
             AiOutcome::Chat(_) => {}
         }
+    }
+}
+
+/// How to go on with a text of which the assistant has read only a part: the
+/// label and the explanation of the button, and what it does. The next answer
+/// takes the place of this one on screen, so what this one found is kept first.
+fn read_on(state: &AssistantState, outcome: &AiOutcome, selected_entities: &[Id]) -> Option<(&'static str, &'static str, Vec<Action>)> {
+    let read = outcome.audit().read.first()?;
+    let (evidence_id, from) = (read.evidence_id, read.rest()?);
+    let (label, hover) = ("Read on", "Go on with the next part of this text");
+    match outcome {
+        AiOutcome::Extracted(out) => {
+            let next = Action::AiExtract { evidence_id, from };
+            if state.queued_extraction || (out.entities.is_empty() && out.relationships.is_empty()) {
+                Some((label, hover, vec![next]))
+            } else {
+                Some(("Send these to the Review Queue and read on", hover, vec![Action::AiQueueExtraction, next]))
+            }
+        }
+        AiOutcome::Translated(out) => {
+            let next = Action::AiTranslate { evidence_id, from, target_language: out.target_language.clone() };
+            if state.saved_translation {
+                Some((label, hover, vec![next]))
+            } else {
+                Some(("Save this part and read on", hover, vec![Action::AiSaveTranslation, next]))
+            }
+        }
+        AiOutcome::DraftedClaims(_) => Some((
+            label,
+            "Go on with the next part of this text. Add the claims you want to keep first: the next answer takes their place.",
+            vec![Action::AiDraftClaims {
+                evidence_ids: vec![evidence_id],
+                from,
+                entity_ids: selected_entities.to_vec(),
+                hypothesis_id: state.selected_hypothesis,
+            }],
+        )),
+        AiOutcome::ProposedPlan(_) | AiOutcome::StressTested(_) | AiOutcome::Chat(_) => None,
     }
 }
 

@@ -16,6 +16,7 @@ use bananalyst_core::model::*;
 use bananalyst_core::net::Net;
 use eframe::egui;
 use egui::accesskit::Role;
+use egui_phosphor::regular as icon;
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
@@ -771,4 +772,135 @@ fn a_fault_in_background_work_ends_as_an_error() {
     wait_until(app, |app| app.busy.is_none());
     let (text, tone) = last_toast(app);
     assert!(text.contains("internal error (a made-up fault)") && tone == Tone::Problem, "{text}");
+}
+
+/// An AI server on this computer that always gives this answer: its address,
+/// and what it is asked.
+fn ai_server(answer: serde_json::Value) -> (String, Receiver<String>) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let (asked, prompts) = channel();
+    std::thread::spawn(move || {
+        for mut s in server.incoming().flatten() {
+            let (mut request, mut buf) = (Vec::new(), [0; 65536]);
+            let question = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                if n == 0 || body.len() >= length.unwrap_or(0) {
+                    break serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+                }
+            };
+            if let Some(prompt) = question["messages"][1]["content"].as_str() {
+                let _ = asked.send(prompt.to_string());
+            }
+            let line = serde_json::json!({ "message": { "content": answer.to_string() }, "done": true }).to_string();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}", line.len());
+        }
+    });
+    (url, prompts)
+}
+
+/// The window with a sample case that uses this AI server.
+fn window_with_assistant(url: String) -> Harness<'static, App> {
+    let mut h = window();
+    let app = h.state_mut();
+    app.prefs.ai = AiConfig { base_url: url, ..AiConfig::default() };
+    app.doc.as_mut().unwrap().case.set_ai_settings(true, true);
+    h
+}
+
+/// Do this, and wait for the answer of the assistant.
+fn ask_assistant(h: &mut Harness<'static, App>, action: Option<Action>) {
+    h.state_mut().actions.extend(action);
+    h.run_steps(2);
+    wait_until(h.state_mut(), |app| app.assistant.running.is_none());
+    // The Review Queue shows some of the same texts, and the tests look at the panel.
+    h.state_mut().prefs.show_queue = false;
+    h.run_steps(2);
+    assert_eq!(h.state().assistant.last_error, None);
+}
+
+/// A text of 36 KB, more than the assistant reads at a time.
+fn hearing() -> String {
+    (1..=600).map(|n| format!("{n:04}: Marlene Quist said that the ledger had missing pages.\n")).collect()
+}
+
+#[test]
+fn the_assistant_says_what_it_read_and_reads_on() {
+    let answer = serde_json::json!({
+        "entities": [{ "kind": "person", "value": "Marlene Quist", "quote": "Marlene Quist" }],
+        "translation": "Marlene Quist, encore",
+        "claims": [{ "text": "Pages were missing.", "citations": [{ "evidence": "E1", "quote": "missing pages" }] }],
+    });
+    let (url, prompts) = ai_server(answer);
+    let mut h = window_with_assistant(url);
+    let evidence_id = h.state_mut().doc.as_mut().unwrap().case.add_pasted_text("Hearing transcript", &hearing());
+    let count = |h: &Harness<'static, App>| {
+        let case = open_case(h.state());
+        let proposed = case.runs.iter().filter(|r| r.lookup_id.starts_with("ai.extract")).count();
+        let translations = case.evidence.iter().filter(|e| e.title.starts_with("AI translation of")).count();
+        (proposed, translations)
+    };
+    let read_on = [
+        ("Send these to the Review Queue and read on", Action::AiExtract { evidence_id, from: 0 }, (1, 0)),
+        ("Save this part and read on", Action::AiTranslate { evidence_id, from: 0, target_language: "French".into() }, (1, 1)),
+        ("Read on", Action::AiDraftClaims { evidence_ids: vec![evidence_id], from: 0, entity_ids: vec![], hypothesis_id: None }, (1, 1)),
+    ];
+    for (button, start, kept) in read_on {
+        ask_assistant(&mut h, Some(start));
+        h.get_by_label_contains("It starts at the beginning of this text, and you can let it read on.");
+        h.get_by_label("Read only the first 24 KB of \u{201c}Hearing transcript\u{201d} (36 KB).");
+        assert!(prompts.recv().unwrap().contains("0001: "), "{button}");
+        h.get_by_label(&format!("{} {button}", icon::ARROW_RIGHT)).click();
+        ask_assistant(&mut h, None);
+        h.get_by_label("Read only the last 12 KB of \u{201c}Hearing transcript\u{201d} (36 KB).");
+        let offered = h.query_all_by_role(Role::Button).any(|b| b.accesskit_node().label().is_some_and(|l| l.contains("ead on")));
+        assert!(!offered, "{button}: there is nothing left to read");
+        let second = prompts.recv().unwrap();
+        assert!(second.contains("0600: ") && !second.contains("0001: "), "{button}");
+        assert_eq!(count(&h), kept, "{button}: what the first part gave is kept");
+    }
+    // Sent by hand before, it is not sent a second time.
+    ask_assistant(&mut h, Some(Action::AiExtract { evidence_id, from: 0 }));
+    ask_assistant(&mut h, Some(Action::AiQueueExtraction));
+    h.get_by_label(&format!("{} Read on", icon::ARROW_RIGHT)).click();
+    ask_assistant(&mut h, None);
+    assert_eq!(count(&h), (2, 1));
+}
+
+#[test]
+fn a_fact_check_says_what_it_did_not_read() {
+    let (url, _prompts) = ai_server(serde_json::json!({ "verdict": "well_supported", "summary": "The pages were missing." }));
+    let mut h = window_with_assistant(url);
+    let case = &mut h.state_mut().doc.as_mut().unwrap().case;
+    let texts = ["First", "Second", "Third"].map(|title| case.add_pasted_text(title, &hearing())).to_vec();
+    let claim = case.add_claim("The ledger had missing pages.", Confidence::Likely, vec![], texts, vec![]).unwrap();
+    ask_assistant(&mut h, Some(Action::AiStressTestClaim(claim)));
+    let notices = ["First", "Second"].map(|title| format!("Read only the first 24 KB of \u{201c}{title}\u{201d} (36 KB)."));
+    let notices = [notices[0].as_str(), notices[1].as_str(), "There was no room to read \u{201c}Third\u{201d} (36 KB)."];
+    for notice in notices {
+        h.get_by_label(notice);
+    }
+    assert_eq!(h.query_all_by_label_contains("\u{2022} not read)").count(), 1);
+    ask_assistant(&mut h, Some(Action::AiAppendStressTestToNotes));
+    let notes = &open_case(h.state()).claims.iter().find(|c| c.id == claim).unwrap().notes;
+    assert!(notices.iter().all(|notice| notes.contains(&format!("\n- {notice}"))), "{notes}");
+}
+
+#[test]
+fn the_chat_shows_what_went_wrong_in_a_search() {
+    let mut h = window_with_assistant(AiConfig::default().base_url);
+    let app = h.state_mut();
+    app.inspector_tab = InspectorTab::Assistant;
+    let ai::AiOutcome::Chat(mut out) = answer(app, "What is known?") else { panic!("expected Chat") };
+    out.mode = ai::ChatReplyMode::SearchAnalyzed;
+    out.search_warnings = vec!["Bing Web: HTTP 429".into(), "The assistant read only the first 48 KB of 66 KB of search results".into()];
+    app.assistant.request_seq += 1;
+    app.bg_tx.send(Bg::AiFinished { seq: app.assistant.request_seq, result: Ok(ai::AiOutcome::Chat(out)) }).unwrap();
+    app.poll_background();
+    h.run_steps(2);
+    h.get_by_label("Engine notes: Bing Web: HTTP 429; The assistant read only the first 48 KB of 66 KB of search results");
 }

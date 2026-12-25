@@ -645,6 +645,7 @@ impl Case {
             "verified_count": audit.verified_count,
             "dropped_count": audit.dropped_count,
             "duration_ms": audit.duration_ms,
+            "evidence_read": audit.read,
             "prompt": audit.prompt_text,
             "response": audit.raw_response,
         }))
@@ -679,7 +680,10 @@ impl Case {
             suggested_grading: None,
             graded_by: None,
             graded_at: None,
-            notes: format!("AI transcript ({} verified, {} dropped)", audit.verified_count, audit.dropped_count),
+            notes: std::iter::once(format!("AI transcript ({} verified, {} dropped).", audit.verified_count, audit.dropped_count))
+                .chain(audit.read_notices())
+                .collect::<Vec<_>>()
+                .join(" "),
             from_cache: false,
         };
         let ev_id = self.add_evidence(ev, payload);
@@ -698,6 +702,7 @@ impl Case {
                 "verified_count": audit.verified_count,
                 "dropped_count": audit.dropped_count,
                 "duration_ms": audit.duration_ms,
+                "evidence_read": audit.read,
             }),
         );
         ev_id
@@ -785,7 +790,7 @@ impl Case {
             status: RunStatus::Finished,
             evidence_ids: vec![out.evidence_id],
             results,
-            notes: vec![
+            notes: [
                 format!("ai_provider={}", out.audit.provider),
                 format!("ai_model={}", out.audit.model),
                 format!("ai_prompt_sha256={}", out.audit.prompt_sha256),
@@ -793,7 +798,10 @@ impl Case {
                     "{} verified proposal(s); {} dropped (quote not found verbatim in evidence)",
                     out.audit.verified_count, out.dropped_unverified
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(out.audit.read_notices())
+            .collect(),
         };
         let run_id = run.id;
         let count = run.results.len();
@@ -897,10 +905,11 @@ impl Case {
         );
         prov.evidence_ids = vec![out.evidence_id];
         prov.raw_sha256 = Some(orig_sha.clone());
+        let part = out.audit.read.iter().find_map(|read| read.part()).map(|part| format!(" of {part}")).unwrap_or_default();
         let ev = Evidence {
             id: new_id(),
             kind: EvidenceKind::AiOutput,
-            title: format!("AI translation ({} to {}): {}", out.source_language, out.target_language, orig_title),
+            title: format!("AI translation{part} ({} to {}): {}", out.source_language, out.target_language, orig_title),
             source_id: Some(source_id),
             sha256: String::new(),
             size: 0,
@@ -919,9 +928,10 @@ impl Case {
             graded_by: None,
             graded_at: None,
             notes: format!(
-                "AI-generated translation of evidence {} (SHA-256 {}). Original bytes are untouched.{}",
+                "AI-generated translation of evidence {} (SHA-256 {}). Original bytes are untouched.{}{}",
                 out.evidence_id,
                 orig_sha,
+                out.audit.read_notices().map(|notice| format!(" {notice}")).collect::<String>(),
                 if out.notes.is_empty() { String::new() } else { format!(" Notes: {}", out.notes.join("; ")) }
             ),
             from_cache: false,

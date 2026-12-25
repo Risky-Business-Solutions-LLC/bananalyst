@@ -759,10 +759,10 @@ fn evidence(app: &App, out: &mut Out, ui: &mut egui::Ui, case: &Case, ev: &Evide
         }
         if case.settings.ai_enabled {
             if ui.button(format!("{} Extract with AI", icon::SPARKLE)).on_hover_text("Open the Assistant and extract quote-verified entities and links from this evidence").clicked() {
-                out.acts.push(Action::AiExtract(ev.id));
+                out.acts.push(Action::AiExtract { evidence_id: ev.id, from: 0 });
             }
             if ui.button(format!("{} Translate", icon::GLOBE)).on_hover_text("Translate this evidence using the AI assistant without altering original bytes").clicked() {
-                out.acts.push(Action::AiTranslate { evidence_id: ev.id, target_language: app.assistant.language().to_string() });
+                out.acts.push(Action::AiTranslate { evidence_id: ev.id, from: 0, target_language: app.assistant.language().to_string() });
             }
         }
     });
