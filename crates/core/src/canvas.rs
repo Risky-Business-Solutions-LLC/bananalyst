@@ -1252,9 +1252,31 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Of each evidence text, the search reads this many bytes, so that it keeps up
+/// with typing.
+pub const MAX_SEARCHED_BYTES: usize = 8 * 1024 * 1024;
+
+/// A text as the search compares it: in lower case, and without the dot that
+/// "İ" keeps above its "i", so that "istanbul" finds "İstanbul".
+fn folded(text: &str) -> String {
+    text.to_lowercase().replace('\u{307}', "")
+}
+
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.iter().take(4096).any(|&b| b == 0)
+}
+
+/// The surroundings of the first match. The needle is folded.
 fn excerpt_match(text: &str, needle: &str) -> String {
-    let lower = text.to_lowercase();
-    if let Some(byte_pos) = lower.find(needle) {
+    if let Some(found) = folded(text).find(needle) {
+        // Folding makes some letters longer or shorter, so count where the
+        // match is in the text itself.
+        let mut passed = 0;
+        let at = text.char_indices().find(|(_, c)| {
+            passed += c.to_lowercase().filter(|c| *c != '\u{307}').map(char::len_utf8).sum::<usize>();
+            passed > found
+        });
+        let byte_pos = at.map_or(text.len(), |(i, _)| i);
         // Walk char boundaries safely around the match.
         let start = text[..byte_pos].char_indices().rev().nth(32).map(|(i, _)| i).unwrap_or(0);
         let end = text[byte_pos..].char_indices().nth(96).map(|(i, _)| byte_pos + i).unwrap_or(text.len());
@@ -1273,10 +1295,10 @@ fn excerpt_match(text: &str, needle: &str) -> String {
 
 impl Case {
     /// Full-text search across the entire case: entities (label, value, notes,
-    /// properties), relationships, evidence (title, URL, notes, UTF-8 content),
+    /// properties), relationships, evidence (title, URL, notes, text content),
     /// questions, hypotheses, and claims.
     pub fn search_all(&self, query: &str) -> Vec<SearchHit> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+        let words: Vec<String> = query.split_whitespace().map(folded).filter(|w| !w.is_empty()).collect();
         if words.is_empty() {
             return Vec::new();
         }
@@ -1291,11 +1313,11 @@ impl Case {
                 hay.push(' ');
                 hay.push_str(&p.value);
             }
-            let lower = hay.to_lowercase();
+            let lower = folded(&hay);
             if words.iter().all(|w| lower.contains(w)) {
-                let snippet = if !e.notes.is_empty() && e.notes.to_lowercase().contains(first) {
+                let snippet = if !e.notes.is_empty() && folded(&e.notes).contains(first) {
                     excerpt_match(&e.notes, first)
-                } else if let Some(p) = e.properties.iter().find(|p| p.value.to_lowercase().contains(first) || p.key.to_lowercase().contains(first)) {
+                } else if let Some(p) = e.properties.iter().find(|p| folded(&p.value).contains(first) || folded(&p.key).contains(first)) {
                     format!("{}: {}", p.key, crate::util::shorten(&p.value, 80))
                 } else if e.label != e.value {
                     format!("{} \u{2022} {}", e.kind.label(), e.value)
@@ -1316,9 +1338,9 @@ impl Case {
             let b = self.entity(r.to).map(|e| e.label.as_str()).unwrap_or("?");
             let label = rel::label(&r.kind);
             let hay = format!("{} {} {} {} {}", r.kind, label, r.notes, a, b);
-            let lower = hay.to_lowercase();
+            let lower = folded(&hay);
             if words.iter().all(|w| lower.contains(w)) {
-                let snippet = if !r.notes.is_empty() && r.notes.to_lowercase().contains(first) {
+                let snippet = if !r.notes.is_empty() && folded(&r.notes).contains(first) {
                     excerpt_match(&r.notes, first)
                 } else {
                     format!("{a} \u{2192} {b}")
@@ -1334,20 +1356,14 @@ impl Case {
 
         for ev in &self.evidence {
             let url = ev.url.as_deref().unwrap_or("");
-            let blob_text = self.blobs.get(&ev.sha256).and_then(|b| {
-                let slice = &b[..b.len().min(256 * 1024)];
-                std::str::from_utf8(slice).ok()
-            });
-            let mut hay = format!("{} {} {}", ev.title, url, ev.notes);
-            if let Some(txt) = blob_text {
-                hay.push(' ');
-                hay.push_str(txt);
-            }
-            let lower = hay.to_lowercase();
-            if words.iter().all(|w| lower.contains(w)) {
-                let snippet = if let Some(txt) = blob_text.filter(|t| t.to_lowercase().contains(first)) {
-                    excerpt_match(txt, first)
-                } else if !ev.notes.is_empty() && ev.notes.to_lowercase().contains(first) {
+            // A page in an older encoding is read as far as it can be.
+            let bytes = self.blobs.get(&ev.sha256).filter(|bytes| is_text(bytes)).map_or(&[][..], |bytes| &bytes[..bytes.len().min(MAX_SEARCHED_BYTES)]);
+            let text = String::from_utf8_lossy(bytes);
+            let (about, content) = (folded(&format!("{} {} {}", ev.title, url, ev.notes)), folded(&text));
+            if words.iter().all(|w| about.contains(w) || content.contains(w)) {
+                let snippet = if content.contains(first) {
+                    excerpt_match(&text, first)
+                } else if !ev.notes.is_empty() && folded(&ev.notes).contains(first) {
                     excerpt_match(&ev.notes, first)
                 } else if !url.is_empty() {
                     url.to_string()
@@ -1364,7 +1380,7 @@ impl Case {
         }
 
         for q in &self.questions {
-            let lower = q.text.to_lowercase();
+            let lower = folded(&q.text);
             if words.iter().all(|w| lower.contains(w)) {
                 hits.push(SearchHit {
                     item: crate::case::ItemRef::Question(q.id),
@@ -1376,7 +1392,7 @@ impl Case {
         }
 
         for h in &self.hypotheses {
-            let lower = h.text.to_lowercase();
+            let lower = folded(&h.text);
             if words.iter().all(|w| lower.contains(w)) {
                 hits.push(SearchHit {
                     item: crate::case::ItemRef::Hypothesis(h.id),
@@ -1388,7 +1404,7 @@ impl Case {
         }
 
         for c in &self.claims {
-            let lower = c.text.to_lowercase();
+            let lower = folded(&c.text);
             if words.iter().all(|w| lower.contains(w)) {
                 hits.push(SearchHit {
                     item: crate::case::ItemRef::Claim(c.id),
@@ -1400,5 +1416,11 @@ impl Case {
         }
 
         hits
+    }
+
+    /// How many evidence texts are too long to be searched to their end.
+    pub fn texts_searched_in_part(&self) -> usize {
+        let contents = self.evidence.iter().filter_map(|ev| self.blobs.get(&ev.sha256));
+        contents.filter(|bytes| bytes.len() > MAX_SEARCHED_BYTES && is_text(bytes)).count()
     }
 }

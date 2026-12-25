@@ -904,3 +904,27 @@ fn the_chat_shows_what_went_wrong_in_a_search() {
     h.run_steps(2);
     h.get_by_label("Engine notes: Bing Web: HTTP 429; The assistant read only the first 48 KB of 66 KB of search results");
 }
+
+#[test]
+fn the_case_search_follows_the_query_and_the_case() {
+    let mut h = window();
+    h.state_mut().dialog = Some(Dialog::case_search());
+    let search = |h: &mut Harness<'static, App>, text: &str| {
+        let Some(Dialog::CaseSearch { query, .. }) = &mut h.state_mut().dialog else { panic!("the search is gone") };
+        *query = text.into();
+        h.run_steps(2);
+    };
+    search(&mut h, "zebrowska");
+    h.get_by_label("0 matches");
+    add_person(h.state_mut(), "Halina Zebrowska");
+    h.run_steps(2);
+    h.get_by_label("1 match");
+    search(&mut h, "zebrowski");
+    h.get_by_label("0 matches");
+    let long = vec![b'z'; bananalyst_core::canvas::MAX_SEARCHED_BYTES + 1];
+    let app = h.state_mut();
+    app.doc.as_mut().unwrap().case.add_pasted_text("Log", std::str::from_utf8(&long).unwrap());
+    app.mark_dirty();
+    h.run_steps(2);
+    h.get_by_label("0 matches. One evidence text is so long that only its first 8 MB are searched.");
+}

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use bananalyst_core::canvas::{SearchHit, MAX_SEARCHED_BYTES};
 use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::extract::ExtractOptions;
 use bananalyst_core::import::{self, CsvPlan};
@@ -198,7 +199,9 @@ pub enum Dialog {
     ImportTool { tool: usize, input: String, error: Option<String> },
     ImportCsv { form: Option<CsvForm>, error: Option<String> },
     ImportList { error: Option<String> },
-    CaseSearch { query: String, focused: bool },
+    /// The matches are kept with the query and the state of the case they are
+    /// for, because searching every text again for each frame would be slow.
+    CaseSearch { query: String, focused: bool, found: Option<(String, u64, Vec<SearchHit>)> },
     Merge { ids: Vec<Id>, keep: Id },
     About,
 }
@@ -260,7 +263,7 @@ impl Dialog {
         Dialog::ImportList { error: None }
     }
     pub fn case_search() -> Dialog {
-        Dialog::CaseSearch { query: String::new(), focused: false }
+        Dialog::CaseSearch { query: String::new(), focused: false, found: None }
     }
     pub fn merge(ids: Vec<Id>) -> Dialog {
         let keep = ids[0];
@@ -1449,7 +1452,7 @@ impl Dialog {
                         keep = false;
                     }
                 }
-                Dialog::CaseSearch { query, focused } => {
+                Dialog::CaseSearch { query, focused, found } => {
                     ui.heading(format!("{} Search whole case", icon::MAGNIFYING_GLASS));
                     ui.label(RichText::new("Searches items, properties, notes, links, evidence text, questions, hypotheses, and claims.").small().color(c(p.text_muted)));
                     let r = ui.add(egui::TextEdit::singleline(query).hint_text("Type one or more words\u{2026}").desired_width(f32::INFINITY));
@@ -1457,9 +1460,21 @@ impl Dialog {
                         r.request_focus();
                         *focused = true;
                     }
-                    let hits = app.case().map(|c| c.search_all(query)).unwrap_or_default();
+                    let state = app.doc.as_ref().map_or(0, |d| d.dirty_epoch);
+                    if !found.as_ref().is_some_and(|(q, s, _)| q == query && *s == state) {
+                        let hits = app.case().map(|c| c.search_all(query)).unwrap_or_default();
+                        *found = Some((query.clone(), state, hits));
+                    }
+                    let hits = found.as_ref().map_or(&[][..], |(_, _, hits)| hits);
                     if !query.trim().is_empty() {
-                        ui.label(RichText::new(format!("{} match{}", hits.len(), if hits.len() == 1 { "" } else { "es" })).small().color(c(p.text_muted)));
+                        let mut count = format!("{} match{}", hits.len(), if hits.len() == 1 { "" } else { "es" });
+                        let (mb, long) = (MAX_SEARCHED_BYTES / (1024 * 1024), app.case().map_or(0, |c| c.texts_searched_in_part()));
+                        match long {
+                            0 => {}
+                            1 => count.push_str(&format!(". One evidence text is so long that only its first {mb} MB are searched.")),
+                            _ => count.push_str(&format!(". {long} evidence texts are so long that only their first {mb} MB are searched.")),
+                        }
+                        ui.label(RichText::new(count).small().color(c(p.text_muted)));
                     }
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         for h in hits.iter().take(120) {
