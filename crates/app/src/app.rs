@@ -7,7 +7,7 @@
 //! records an undo checkpoint first.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use bananalyst_core::{bundle, plugin};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use crate::canvas::{self, LookupInfo};
-use crate::dialogs::Dialog;
+use crate::dialogs::{Answer, Dialog};
 use crate::prefs::{self, Prefs};
 use crate::style;
 use crate::{assistant, palette, plugins, queue, table, views};
@@ -153,6 +153,28 @@ impl SelectTool {
     ];
 }
 
+/// A text box of the Inspector whose text goes into the case when the analyst
+/// leaves the box.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TextBox {
+    Notes(ItemRef),
+    LinkLabel(Id),
+}
+
+/// What was typed in such a box and is not in the case yet.
+pub struct Typed {
+    pub text: String,
+    /// The last frame in which the cursor was in the box.
+    pub frame: u64,
+}
+
+/// Why the open case is not in its file.
+enum Unsaved {
+    /// Another program changed the file.
+    ChangedOnDisk(PathBuf),
+    Failed(String),
+}
+
 /// How a case is stored on disk.
 #[derive(Clone)]
 pub enum Protection {
@@ -160,6 +182,15 @@ pub enum Protection {
     None,
     /// Encrypted; the key is held while the case is open.
     Key(CaseKey),
+}
+
+/// Write a case to a file, encrypted if it is protected.
+fn write_to(case: &Case, protection: &Protection, path: &Path) -> Result<(), String> {
+    match protection {
+        Protection::None => casefile::save_plain(case, path),
+        Protection::Key(k) => casefile::save_to_path(case, k, path),
+    }
+    .map_err(|e| e.to_string())
 }
 
 pub struct Doc {
@@ -178,6 +209,10 @@ pub struct Doc {
     pub verified_audit_len: usize,
     pub disk_stamp: Option<casefile::DiskStamp>,
     pub external_conflict: bool,
+    /// The analyst chose the version on disk: this one goes once that is open.
+    pub reload: bool,
+    /// When and why the last save failed.
+    pub save_failed: Option<(Instant, String)>,
     pub lock_refreshed_at: Instant,
     pub external_checked_at: Instant,
 }
@@ -207,8 +242,8 @@ struct SaveJob {
 }
 
 /// Dedicated single-threaded background writer so autosaves never freeze the
-/// UI thread. Keeps an in-flight counter so `flush_save` can wait cleanly
-/// before closing or switching cases.
+/// UI thread. Keeps an in-flight counter so that a save before closing or
+/// switching cases can wait for it.
 pub struct SaveWorker {
     tx: Sender<SaveJob>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
@@ -221,10 +256,7 @@ impl SaveWorker {
         let state = in_flight.clone();
         let _ = std::thread::Builder::new().name("case-saver".into()).spawn(move || {
             while let Ok(job) = rx.recv() {
-                let save_res = match &job.protection {
-                    Protection::None => casefile::save_plain(&job.case, &job.path),
-                    Protection::Key(k) => casefile::save_to_path(&job.case, k, &job.path),
-                };
+                let result = write_to(&job.case, &job.protection, &job.path);
                 let chain = job.case.audit.verify_from(job.verified_audit_len).map_err(|e| e.to_string());
                 let audit_len = job.case.audit.len();
                 let _ = bg_tx.send(Bg::Saved {
@@ -232,7 +264,7 @@ impl SaveWorker {
                     epoch: job.epoch,
                     audit_len,
                     chain,
-                    result: save_res.map_err(|e| e.to_string()),
+                    result,
                 });
                 {
                     let (lock, cvar) = &*state;
@@ -279,6 +311,24 @@ impl Doc {
     pub fn encrypted(&self) -> bool {
         matches!(self.protection, Protection::Key(_))
     }
+
+    /// Whether another program has changed the file since this window read or
+    /// wrote it.
+    fn changed_on_disk(&self) -> bool {
+        self.external_conflict || (!self.saving && matches!((self.disk_stamp, casefile::disk_stamp(&self.path)), (Some(ours), Some(now)) if ours != now))
+    }
+
+    /// How long until the next autosave, if there is something to save: shortly
+    /// after a change, and after a save that failed not before a while.
+    pub fn autosave_in(&self) -> Option<Duration> {
+        if !self.dirty || self.saving || self.is_sample || self.external_conflict {
+            return None;
+        }
+        Some(match &self.save_failed {
+            Some((at, _)) => Duration::from_secs(10).saturating_sub(at.elapsed()),
+            None => Duration::from_millis(800).saturating_sub(self.changed_at.elapsed()),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +342,7 @@ pub enum Action {
     SaveCopy,
     RevealCase,
     CloseCase,
+    Quit,
     RenameCase(String),
     Protect,
     ChangeMasterPassphrase,
@@ -347,7 +398,6 @@ pub enum Action {
     SecondReview(ItemRef, String),
     Grade(ItemRef, Grading),
     AcceptSuggestedGrade(ItemRef),
-    Notes(ItemRef, String),
     Extract(Id),
     NewQuestion,
     NewHypothesis(Id),
@@ -552,7 +602,8 @@ pub struct App {
     pub bg_rx: Receiver<Bg>,
     pub saver: SaveWorker,
     pub busy: Option<String>,
-    pub notes: HashMap<ItemRef, String>,
+    /// What the analyst is typing in the Inspector.
+    pub typing: HashMap<TextBox, Typed>,
     pub plugin_messages: Vec<String>,
     pub watch: HashMap<(EntityKind, String), String>,
     /// The master key for protected cases, once unlocked this session.
@@ -632,7 +683,7 @@ impl App {
             bg_rx,
             saver,
             busy: None,
-            notes: HashMap::new(),
+            typing: HashMap::new(),
             plugin_messages: Vec::new(),
             watch: HashMap::new(),
             master: None,
@@ -949,7 +1000,9 @@ impl App {
 
     /// A new case in one click: unencrypted, auto-named, ready to paste into.
     pub fn new_case(&mut self) {
-        self.flush_save();
+        if !self.ready_to_leave(Action::NewCase) {
+            return;
+        }
         self.release_current_lock();
         let analyst = if self.prefs.analyst.trim().is_empty() { prefs::default_analyst() } else { self.prefs.analyst.clone() };
         let name = format!("Untitled case {}", chrono::Local::now().format("%Y-%m-%d %H.%M"));
@@ -966,8 +1019,10 @@ impl App {
 
     /// Open one of the built-in fictional sample cases in sandbox mode (does
     /// not touch Recent Cases or disk until the analyst chooses Save a Copy).
-    pub fn open_sample(&mut self, kind: &str) {
-        self.flush_save();
+    pub fn open_sample(&mut self, kind: &'static str) {
+        if !self.ready_to_leave(Action::OpenSample(kind)) {
+            return;
+        }
         self.release_current_lock();
         let analyst = if self.prefs.analyst.trim().is_empty() { "S.A.".to_string() } else { self.prefs.analyst.clone() };
         let case = match kind {
@@ -988,6 +1043,9 @@ impl App {
     /// Open a case file: checks for a concurrent-open lock from another
     /// Bananalyst window first unless `force` is true.
     pub fn open_path(&mut self, path: PathBuf) {
+        if let Some(doc) = &mut self.doc {
+            doc.reload = false;
+        }
         self.open_path_inner(path, false);
     }
 
@@ -1000,6 +1058,10 @@ impl App {
                     return;
                 }
             }
+        }
+        // Before the file is read, because it may be the one that is open.
+        if !self.may_open(&path) {
+            return;
         }
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -1029,8 +1091,15 @@ impl App {
         }
     }
 
+    /// Whether the case in this file may take the place of the open one.
+    fn may_open(&mut self, path: &Path) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.reload && d.path == path) || self.ready_to_leave(Action::OpenPath(path.to_path_buf()))
+    }
+
     fn opened(&mut self, mut case: Case, protection: Protection, path: PathBuf) {
-        self.flush_save();
+        if !self.may_open(&path) {
+            return;
+        }
         self.release_current_lock();
         case.log("case_opened", serde_json::json!({"file": path.file_name().map(|n| n.to_string_lossy().into_owned()), "encrypted": matches!(protection, Protection::Key(_))}));
         let name = case.name.clone();
@@ -1094,10 +1163,8 @@ impl App {
     }
 
     /// Save a copy of the currently open case to a new `.bcase` path.
-    /// If saving from a sample case or an externally conflicted case, switches
-    /// the open document to the newly saved file so autosave resumes cleanly.
     pub fn save_copy(&mut self) {
-        let Some((case_snap, protection, default_dir, default_name, switch_to_copy)) = self.doc.as_ref().map(|d| {
+        let Some((default_dir, default_name)) = self.doc.as_ref().map(|d| {
             let dir = if d.is_sample {
                 prefs::cases_dir()
             } else {
@@ -1109,45 +1176,51 @@ impl App {
             } else {
                 format!("{base} (copy).bcase")
             };
-            (d.case.save_snapshot(), d.protection.clone(), dir, name, d.is_sample || d.external_conflict)
+            (dir, name)
         }) else {
             return;
         };
         let _ = std::fs::create_dir_all(&default_dir);
-        let Some(dest) = rfd::FileDialog::new()
+        let dest = rfd::FileDialog::new()
             .set_directory(&default_dir)
             .set_file_name(&default_name)
             .add_filter("Bananalyst case", &["bcase"])
-            .save_file()
-        else {
-            return;
-        };
-        let res = match &protection {
-            Protection::None => casefile::save_plain(&case_snap, &dest),
-            Protection::Key(k) => casefile::save_to_path(&case_snap, k, &dest),
-        };
-        match res {
-            Ok(()) => {
-                if switch_to_copy {
-                    self.release_current_lock();
-                    if let Some(doc) = &mut self.doc {
-                        doc.path = dest.clone();
-                        doc.is_sample = false;
-                        doc.dirty = false;
-                        doc.external_conflict = false;
-                        doc.disk_stamp = casefile::disk_stamp(&dest);
-                        doc.lock_refreshed_at = Instant::now();
-                        doc.external_checked_at = Instant::now();
-                        let _ = casefile::acquire_lock(&dest, std::process::id());
-                    }
-                    self.prefs.note_opened(&dest);
-                    self.prefs.last_case = Some(dest.clone());
-                    self.prefs.save();
-                }
-                self.toast(format!("Saved copy to {}", dest.display()), Tone::Info);
-            }
-            Err(e) => self.toast(format!("Could not save copy: {e}"), Tone::Problem),
+            .save_file();
+        if let Some(dest) = dest {
+            self.save_copy_to(dest);
         }
+    }
+
+    /// Save a copy to this file. If the open case has no file of its own that
+    /// it can be saved to (a sample case, a file that another program changed,
+    /// a folder that is gone), the copy becomes the open case, so that autosave
+    /// resumes cleanly.
+    pub fn save_copy_to(&mut self, dest: PathBuf) {
+        self.store_typing(true);
+        self.saver.wait_idle();
+        let Some(doc) = &self.doc else { return };
+        if let Err(e) = write_to(&doc.case, &doc.protection, &dest) {
+            return self.toast(format!("Could not save copy: {e}"), Tone::Problem);
+        }
+        if doc.is_sample || doc.external_conflict || doc.save_failed.is_some() {
+            self.release_current_lock();
+            if let Some(doc) = &mut self.doc {
+                doc.path = dest.clone();
+                doc.is_sample = false;
+                doc.dirty = false;
+                doc.saving = false;
+                doc.external_conflict = false;
+                doc.save_failed = None;
+                doc.disk_stamp = casefile::disk_stamp(&dest);
+                doc.lock_refreshed_at = Instant::now();
+                doc.external_checked_at = Instant::now();
+                let _ = casefile::acquire_lock(&dest, std::process::id());
+            }
+            self.prefs.note_opened(&dest);
+            self.prefs.last_case = Some(dest.clone());
+            self.prefs.save();
+        }
+        self.toast(format!("Saved copy to {}", dest.display()), Tone::Info);
     }
 
     pub fn reveal_case(&mut self) {
@@ -1405,8 +1478,12 @@ impl App {
         }
         self.engine.net = self.engine.net.for_next_case();
         self.selection.clear();
-        self.notes.clear();
+        self.typing.clear();
         self.renaming = None;
+        // A dialog about this case would act on the next one.
+        if !matches!(self.dialog, Some(Dialog::Plugins(_) | Dialog::Shortcuts | Dialog::QuickStart | Dialog::ReportIssue | Dialog::UpdateCheck { .. } | Dialog::About)) {
+            self.dialog = None;
+        }
         if self.assistant.leave_case() {
             self.toast("The assistant's answer was stopped because its case was closed.", Tone::Info);
         }
@@ -1459,6 +1536,8 @@ impl App {
             verified_audit_len,
             disk_stamp,
             external_conflict: false,
+            reload: false,
+            save_failed: None,
             lock_refreshed_at: now,
             external_checked_at: now,
         });
@@ -1496,6 +1575,7 @@ impl App {
                                     if doc.dirty_epoch == epoch {
                                         doc.dirty = false;
                                     }
+                                    doc.save_failed = None;
                                     doc.saved_at = Some(Instant::now());
                                     doc.disk_stamp = casefile::disk_stamp(&doc.path);
                                     if chain.is_ok() {
@@ -1504,7 +1584,11 @@ impl App {
                                     doc.chain = chain;
                                 }
                                 Err(e) => {
-                                    self.toast(format!("Could not save: {e}"), Tone::Problem);
+                                    // Autosave tries again: say it once.
+                                    let known = doc.save_failed.replace((Instant::now(), e.clone())).is_some_and(|(_, last)| last == e);
+                                    if !known {
+                                        self.toast(format!("Could not save: {e}"), Tone::Problem);
+                                    }
                                 }
                             }
                         }
@@ -1799,22 +1883,142 @@ impl App {
         self.mark_dirty();
     }
 
-    pub fn save(&mut self) {
-        if self.demo.demo.is_some() || self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false) {
-            if let Some(doc) = &mut self.doc {
-                doc.dirty = false;
-            }
-            return;
-        }
-        if self.doc.as_ref().map(|d| d.external_conflict).unwrap_or(false) {
-            if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
+    /// Save now, with what is being typed. Returns whether the case is in its file.
+    pub fn save(&mut self) -> bool {
+        match self.save_now() {
+            Ok(()) => true,
+            Err(Unsaved::ChangedOnDisk(path)) => {
                 self.dialog = Some(Dialog::ExternalChange { path });
+                false
             }
+            Err(Unsaved::Failed(e)) => {
+                self.toast(format!("Could not save: {e}"), Tone::Problem);
+                false
+            }
+        }
+    }
+
+    fn save_now(&mut self) -> Result<(), Unsaved> {
+        self.store_typing(true);
+        let demo = self.demo.demo.is_some();
+        if let Some(doc) = self.doc.as_mut().filter(|d| demo || d.is_sample) {
+            doc.dirty = false;
+            return Ok(());
+        }
+        if let Some(doc) = self.doc.as_mut().filter(|d| d.changed_on_disk()) {
+            doc.external_conflict = true;
+            return Err(Unsaved::ChangedOnDisk(doc.path.clone()));
+        }
+        self.write_case().map_err(Unsaved::Failed)
+    }
+
+    /// Save what is not in the file yet.
+    fn save_changes(&mut self) -> Result<(), Unsaved> {
+        self.store_typing(true);
+        if self.doc.as_ref().is_some_and(|d| d.dirty) {
+            self.save_now()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Before the open case makes way for another one, or the window closes:
+    /// save it. If that is not possible the case stays open, and the analyst is
+    /// told or asked. `then` is what they wanted to do, for when that is settled.
+    pub fn ready_to_leave(&mut self, then: Action) -> bool {
+        if self.dialog.as_ref().is_some_and(Dialog::holds_work) {
+            self.toast("Finish the open dialog first, so that nothing in it is lost.", Tone::Problem);
+            return false;
+        }
+        match self.save_changes() {
+            Ok(()) => return true,
+            Err(Unsaved::ChangedOnDisk(path)) => self.dialog = Some(Dialog::ExternalChange { path }),
+            Err(Unsaved::Failed(error)) => {
+                let name = self.case().map(|c| c.name.clone()).unwrap_or_default();
+                let leave = if matches!(then, Action::Quit) { "Quit Without Saving" } else { "Close Without Saving" };
+                let (again, after_copy) = (then.clone(), then.clone());
+                self.dialog = Some(Dialog::Ask {
+                    title: format!("\u{201c}{name}\u{201d} could not be saved"),
+                    text: format!("Your latest changes are only in this window. Save them as a copy somewhere else, or try again once the folder can be reached.\n\nReason: {error}"),
+                    answers: vec![
+                        Answer::new("Save a Copy\u{2026}", move |app| app.actions.extend([Action::SaveCopy, after_copy])),
+                        Answer::new("Try Again", move |app| app.actions.push(again)),
+                        Answer::new(leave, move |app| {
+                            if let Some(doc) = &mut app.doc {
+                                doc.dirty = false;
+                            }
+                            app.actions.push(then);
+                        }),
+                    ],
+                });
+            }
+        }
+        false
+    }
+
+    /// Whether the window may close. Results that came in for a case after it
+    /// was closed are only in this window too.
+    pub fn ready_to_quit(&mut self) -> bool {
+        if !self.ready_to_leave(Action::Quit) {
+            return false;
+        }
+        let of_run = |ev: &JobEvent| self.closed.iter().find(|(_, c)| c.runs.contains(&ev.run_id())).map(|(opening, _)| *opening);
+        let waiting = self.late_work.iter().map(|(opening, _)| *opening).chain(self.late_runs.iter().filter_map(of_run));
+        let Some(case) = waiting.filter_map(|opening| self.closed.get(&opening)).find(|c| c.path.exists()) else { return true };
+        let path = case.path.clone();
+        self.dialog = Some(Dialog::Ask {
+            title: format!("Results for \u{201c}{}\u{201d} have not been added yet", case.name),
+            text: "They came in after you closed that case. Open it to add them, or quit without them.".into(),
+            answers: vec![
+                Answer::new("Open the Case", move |app| app.actions.push(Action::OpenPath(path))),
+                Answer::new("Quit Without Them", |app| {
+                    app.late_work.clear();
+                    app.late_runs.clear();
+                    app.actions.push(Action::Quit);
+                }),
+            ],
+        });
+        false
+    }
+
+    /// The app ends without asking anything, as with \u{2318}Q or logging out
+    /// on a Mac. What cannot be saved goes into a copy that opens at the next start.
+    pub fn save_on_exit(&mut self) {
+        if self.save_changes().is_err() {
+            if let Some(doc) = &self.doc {
+                let name = format!("Unsaved changes of {}", doc.case.name);
+                let cases = prefs::cases_dir();
+                let _ = std::fs::create_dir_all(&cases);
+                let copy = doc.path.parent().into_iter().chain([cases.as_path()]).map(|dir| prefs::unique_path(dir, &name)).find(|copy| write_to(&doc.case, &doc.protection, copy).is_ok());
+                if let Some(copy) = copy {
+                    self.prefs.kept_copy = Some(prefs::KeptCopy { of: doc.path.clone(), copy: copy.clone() });
+                    self.prefs.last_case = Some(copy);
+                    self.prefs.save();
+                }
+            }
+        }
+        self.release_current_lock();
+    }
+
+    /// At the start, tell the analyst about a copy that `save_on_exit` made.
+    pub fn tell_about_kept_copy(&mut self) {
+        if self.prefs.kept_copy.is_none() || self.dialog.is_some() || self.busy.is_some() || self.frames < 4 {
             return;
         }
-        if let Err(e) = self.write_case() {
-            self.toast(format!("Could not save: {e}"), Tone::Problem);
-        }
+        let Some(kept) = self.prefs.kept_copy.take() else { return };
+        self.prefs.save();
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let open = self.doc.as_ref().is_some_and(|d| d.path == kept.copy);
+        self.dialog = Some(Dialog::Ask {
+            title: "Your last changes are in a copy".into(),
+            text: format!(
+                "When Bananalyst was closed, \u{201c}{}\u{201d} could not be saved, because the file could not be reached or another program had changed it. Your version was kept as \u{201c}{}\u{201d} in this folder:\n{}",
+                name(&kept.of),
+                name(&kept.copy),
+                kept.copy.parent().unwrap_or(&kept.copy).display()
+            ),
+            answers: if open { Vec::new() } else { vec![Answer::new("Open the Copy", move |app| app.actions.push(Action::OpenPath(kept.copy)))] },
+        });
     }
 
     /// Write the open case to its file, waiting for a background save that is
@@ -1823,11 +2027,11 @@ impl App {
         self.saver.wait_idle();
         let Some(doc) = &mut self.doc else { return Ok(()) };
         doc.saving = false;
-        match &doc.protection {
-            Protection::None => casefile::save_plain(&doc.case, &doc.path),
-            Protection::Key(k) => casefile::save_to_path(&doc.case, k, &doc.path),
+        if let Err(e) = write_to(&doc.case, &doc.protection, &doc.path) {
+            doc.save_failed = Some((Instant::now(), e.clone()));
+            return Err(e);
         }
-        .map_err(|e| e.to_string())?;
+        doc.save_failed = None;
         doc.dirty = false;
         doc.saved_at = Some(Instant::now());
         doc.disk_stamp = casefile::disk_stamp(&doc.path);
@@ -1839,26 +2043,16 @@ impl App {
         Ok(())
     }
 
-    /// Save now if there are unsaved changes (blocking until any in-flight save finishes).
-    pub fn flush_save(&mut self) {
-        self.saver.wait_idle();
-        if self.doc.as_ref().map(|d| d.dirty && !d.is_sample && !d.external_conflict).unwrap_or(false) {
-            self.save();
-        }
-    }
-
     /// Autosave shortly after every change, off the UI thread.
     pub fn autosave(&mut self) {
-        if self.demo.demo.is_some() || self.doc.as_ref().map(|d| d.is_sample || d.external_conflict).unwrap_or(false) {
-            if let Some(doc) = &mut self.doc {
-                if doc.is_sample {
-                    doc.dirty = false;
-                }
-            }
+        if let Some(doc) = self.doc.as_mut().filter(|d| d.is_sample) {
+            doc.dirty = false;
+        }
+        if self.demo.demo.is_some() {
             return;
         }
         let job = match &mut self.doc {
-            Some(d) if d.dirty && !d.saving && d.changed_at.elapsed() > Duration::from_millis(800) => {
+            Some(d) if d.autosave_in() == Some(Duration::ZERO) => {
                 d.saving = true;
                 Some(SaveJob {
                     case: d.case.save_snapshot(),
@@ -1878,9 +2072,32 @@ impl App {
     // ----- actions ------------------------------------------------------------
 
     pub fn apply(&mut self, ctx: &egui::Context) {
+        // First, because the click that took the cursor out of a text box may
+        // have been on New Case, or on another item.
+        self.store_typing(false);
         let actions = std::mem::take(&mut self.actions);
         for a in actions {
             self.apply_one(ctx, a);
+        }
+    }
+
+    /// Put what was typed into the case: the text of each box that the analyst
+    /// has left, by whichever way, or with `all` also of one they are still in.
+    fn store_typing(&mut self, all: bool) {
+        let (left, open): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.typing).into_iter().partition(|(_, t)| all || t.frame != self.frames);
+        self.typing = open;
+        for (text_box, Typed { text, .. }) in left {
+            match text_box {
+                TextBox::Notes(item) => self.step("Notes", |c| c.set_notes(item, &text).map_err(|e| e.to_string())),
+                TextBox::LinkLabel(id) if !text.trim().is_empty() => self.step("Link label", |c| c.set_link_label(id, &text).map_err(|e| e.to_string())),
+                // An emptied box leaves the label as it was.
+                TextBox::LinkLabel(_) => {}
+            }
+        }
+        if all {
+            if let Some(name) = self.renaming.take() {
+                self.rename_case(&name);
+            }
         }
     }
 
@@ -1913,17 +2130,16 @@ impl App {
             Action::Save => {
                 if self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false) {
                     self.save_copy();
-                } else {
-                    self.save();
-                    if self.doc.as_ref().map(|d| !d.external_conflict).unwrap_or(false) {
-                        self.toast("Saved", Tone::Info);
-                    }
+                } else if self.save() {
+                    self.toast("Saved", Tone::Info);
                 }
             }
             Action::SaveCopy => self.save_copy(),
             Action::RevealCase => self.reveal_case(),
             Action::CloseCase => {
-                self.flush_save();
+                if !self.ready_to_leave(Action::CloseCase) {
+                    return;
+                }
                 self.release_current_lock();
                 let was_sample = self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false);
                 self.put_case_away();
@@ -1932,6 +2148,7 @@ impl App {
                     self.prefs.save();
                 }
             }
+            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::RenameCase(name) => self.rename_case(&name),
             Action::Protect => self.protect(),
             Action::ChangeMasterPassphrase => {
@@ -1942,11 +2159,9 @@ impl App {
                 }
             }
             Action::ReloadCaseFromDisk => {
-                if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
-                    if let Some(doc) = &mut self.doc {
-                        doc.dirty = false;
-                        doc.external_conflict = false;
-                    }
+                if let Some(doc) = &mut self.doc {
+                    doc.reload = true;
+                    let path = doc.path.clone();
                     self.open_path_inner(path, true);
                 }
             }
@@ -1960,8 +2175,11 @@ impl App {
                 };
                 if let Some(doc) = &mut self.doc {
                     doc.external_conflict = false;
+                    doc.disk_stamp = casefile::disk_stamp(&doc.path);
                 }
-                self.save();
+                if !self.save() {
+                    return;
+                }
                 match bak_msg {
                     Some(name) => self.toast(format!("Saved your version (external copy backed up to {name})."), Tone::Info),
                     None => self.toast("Saved your version to disk.", Tone::Info),
@@ -2160,7 +2378,6 @@ impl App {
             }),
             Action::Grade(item, g) => self.step("Grade", |c| c.set_grading(item, g).map_err(|e| e.to_string())),
             Action::AcceptSuggestedGrade(item) => self.step("Grade", |c| c.accept_suggested_grade(item).map_err(|e| e.to_string())),
-            Action::Notes(item, text) => self.step("Notes", |c| c.set_notes(item, &text).map_err(|e| e.to_string())),
             Action::Extract(ev) => {
                 let mut ran = None;
                 self.step("Extract", |c| {
@@ -3036,7 +3253,10 @@ impl App {
 
     fn apply_merged_case(&mut self, other: Case, path: &std::path::Path) {
         let bak_name = if let Some(cur_path) = self.doc.as_ref().filter(|d| !d.is_sample && d.path.exists()).map(|d| d.path.clone()) {
-            self.flush_save();
+            // Without this the backup would not be the case as it is now.
+            if !self.save() {
+                return;
+            }
             casefile::create_backup(&cur_path)
                 .ok()
                 .and_then(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()))

@@ -103,7 +103,22 @@ pub enum UpdateCheckState {
     Error(String),
 }
 
+/// One answer to [`Dialog::Ask`], and what happens then.
+pub struct Answer {
+    label: String,
+    then: Box<dyn FnOnce(&mut App)>,
+}
+
+impl Answer {
+    pub fn new(label: impl Into<String>, then: impl FnOnce(&mut App) + 'static) -> Answer {
+        Answer { label: label.into(), then: Box::new(then) }
+    }
+}
+
 pub enum Dialog {
+    /// A question before something would be lost. The first answer is the one
+    /// to recommend, and Cancel changes nothing. Without answers: a message.
+    Ask { title: String, text: String, answers: Vec<Answer> },
     /// A case protected by an older per-case passphrase.
     Unlock { path: PathBuf, pass: String, remember: bool, error: Option<String> },
     /// Unlock a protected `.bcase` file in order to merge it into the open case.
@@ -434,6 +449,16 @@ impl Dialog {
         }
     }
 
+    /// Whether something would be lost with this dialog: a text, settings, or
+    /// the recovery key that is shown only once.
+    pub fn holds_work(&self) -> bool {
+        match self {
+            Dialog::Paste { .. } | Dialog::Question { .. } | Dialog::Hypothesis { .. } | Dialog::Claim { .. } | Dialog::AddSourceForClaim { .. } | Dialog::Settings { .. } => self.has_input(),
+            Dialog::Recovery { stored, .. } => !stored,
+            _ => false,
+        }
+    }
+
     /// Show the dialog. Returns false when it should close.
     pub fn show(&mut self, app: &mut App, ctx: &egui::Context) -> bool {
         let p = app.pal;
@@ -449,6 +474,30 @@ impl Dialog {
         let modal = egui::Modal::new(egui::Id::new("dialog")).frame(style::dialog_frame(&p).inner_margin(egui::Margin::same(style::tokens::SP6 as i8))).show(ctx, |ui| {
             ui.set_width(width);
             match self {
+                Dialog::Ask { title, text, answers } => {
+                    ui.heading(format!("{} {title}", icon::WARNING));
+                    ui.label(text.as_str());
+                    let mut chosen = None;
+                    let main = answers.first().map_or("OK".to_string(), |a| a.label.clone());
+                    let cancel = (!answers.is_empty()).then_some("Cancel");
+                    match dialog_buttons(ui, &p, &main, true, Submit::Return, cancel, |ui| {
+                        for (i, a) in answers.iter().enumerate().skip(1) {
+                            if ui.button(&a.label).clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                    }) {
+                        Choice::Primary => chosen = Some(0),
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
+                    }
+                    if let Some(i) = chosen {
+                        keep = false;
+                        if i < answers.len() {
+                            (answers.swap_remove(i).then)(app);
+                        }
+                    }
+                }
                 Dialog::Unlock { path, pass, remember, error } => {
                     ui.heading("Open protected case");
                     ui.label(path.display().to_string());

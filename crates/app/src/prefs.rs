@@ -95,6 +95,17 @@ pub struct Prefs {
     /// Remembered window size, position, and maximized state across launches.
     #[serde(default)]
     pub window: Option<WindowBounds>,
+    /// A copy made when the app ended and the case could not be saved. The
+    /// analyst is told about it at the next start.
+    #[serde(default)]
+    pub kept_copy: Option<KeptCopy>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KeptCopy {
+    /// The case file that could not be saved.
+    pub of: PathBuf,
+    pub copy: PathBuf,
 }
 
 /// Last window size, position, and maximized state, saved across launches.

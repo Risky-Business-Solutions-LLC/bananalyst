@@ -15,11 +15,17 @@ use bananalyst_core::lookup::{Lookup, LookupOutput, LookupSpec};
 use bananalyst_core::model::*;
 use bananalyst_core::net::Net;
 use eframe::egui;
+use egui::accesskit::Role;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
-use crate::app::{App, Bg, DemoOpts, Tone};
+use crate::app::{Action, App, Bg, CaseWork, DemoOpts, InspectorTab, Tone};
+use crate::dialogs::Dialog;
 
 const TOR: &str = "socks5h://127.0.0.1:9050";
+
+/// Different ways to do the same thing, each with a name for the messages.
+type Ways<'a, T, const N: usize> = [(&'a str, &'a dyn Fn(&mut T)); N];
 
 /// The app window with a sample case open.
 fn window() -> Harness<'static, App> {
@@ -50,6 +56,24 @@ impl Folder {
         let path = self.0.join(format!("{name}.bcase"));
         casefile::save_plain(&case, &path).unwrap();
         path
+    }
+
+    /// A case file in a folder of its own, which can be taken away and put back
+    /// like a USB drive.
+    fn case_on_drive(&self, person: &str) -> PathBuf {
+        let drive = self.0.join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        let path = drive.join("Case.bcase");
+        std::fs::rename(self.case("Case", person), &path).unwrap();
+        path
+    }
+
+    fn unplug(&self) {
+        std::fs::rename(self.0.join("drive"), self.0.join("unplugged")).unwrap();
+    }
+
+    fn plug_in(&self) {
+        std::fs::rename(self.0.join("unplugged"), self.0.join("drive")).unwrap();
     }
 
     /// The people in every case file and backup that opens without a passphrase.
@@ -172,7 +196,7 @@ fn a_newly_opened_case_starts_with_an_empty_chat() {
     let (a, b) = (dir.case("A", "Jane"), dir.case("B", "John"));
     let mut h = window_with(&a);
     let app = h.state_mut();
-    let ways: [(&str, &dyn Fn(&mut App)); 4] = [
+    let ways: Ways<App, 4> = [
         ("another case", &|app| app.open_path(b.clone())),
         ("a sample case", &|app| app.open_sample("finance")),
         ("a new case", &|app| app.new_case()),
@@ -346,4 +370,364 @@ fn a_case_with_a_proxy_does_not_offer_lookups_that_bypass_it() {
     assert_eq!(app.doc.as_ref().unwrap().case.runs.len(), runs);
     let (text, _, tone) = app.toasts.last().unwrap();
     assert!(text.contains("Tor") && *tone == Tone::Problem, "{text}");
+}
+
+fn saved(path: &Path) -> Case {
+    casefile::open_plain(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn open_case(app: &App) -> &Case {
+    &app.doc.as_ref().unwrap().case
+}
+
+/// A change of the open case, as an analyst makes one.
+fn add_person(app: &mut App, name: &str) {
+    app.with_case(|case| case.add_item(NewItem::new(EntityKind::Person, name)).map(|_| ()).map_err(|e| e.to_string()));
+}
+
+/// Show the window for a few frames, after a press on its close button or
+/// not, and do what the system does. Returns whether the window has closed.
+fn closes(h: &mut Harness<'static, App>, button: bool) -> bool {
+    let mut closing = button;
+    for _ in 0..5 {
+        if closing {
+            h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        }
+        h.step();
+        let sent = |command| h.output().viewport_output.values().any(|v| v.commands.contains(&command));
+        if closing && !sent(egui::ViewportCommand::CancelClose) {
+            return true;
+        }
+        closing = sent(egui::ViewportCommand::Close);
+    }
+    false
+}
+
+/// Put the cursor into the notes box of the selected item and type.
+fn type_note(h: &mut Harness<'static, App>, text: &str) {
+    h.run_steps(3);
+    h.get_by_role(Role::MultilineTextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::MultilineTextInput).type_text(text);
+    h.run_steps(2);
+}
+
+#[test]
+fn a_note_being_typed_is_kept_whichever_way_the_box_is_left() {
+    let dir = Folder::new("note");
+    let other = dir.case("Other", "John");
+    let ways: Ways<Harness<'static, App>, 9> = [
+        ("close button", &|h| assert!(closes(h, true))),
+        ("quitting without the window being asked", &|h| h.state_mut().save_on_exit()),
+        ("closing the case", &|h| h.state_mut().actions.push(Action::CloseCase)),
+        ("a new case", &|h| h.state_mut().actions.push(Action::NewCase)),
+        ("another case", &|h| h.state_mut().actions.push(Action::OpenPath(other.clone()))),
+        ("saving", &|h| h.state_mut().actions.push(Action::Save)),
+        ("another item", &|h| h.state_mut().selection.clear()),
+        ("another tab", &|h| h.state_mut().inspector_tab = InspectorTab::Findings),
+        ("a hidden panel", &|h| h.state_mut().prefs.hide_inspector = true),
+    ];
+    for (i, (what, leave)) in ways.into_iter().enumerate() {
+        let path = dir.case(&format!("Case {i}"), "Jane");
+        let mut h = window_with(&path);
+        let jane = open_case(h.state()).entities[0].id;
+        h.state_mut().selection = vec![ItemRef::Entity(jane)];
+        type_note(&mut h, "met the source ");
+        // A lookup that finishes now adds a link above the box.
+        add_person(h.state_mut(), "Employer");
+        h.state_mut().with_case(|case| {
+            let employer = case.entities[1].id;
+            case.add_link(jane, employer, "works for").map(|_| ()).map_err(|e| e.to_string())
+        });
+        h.run_steps(2);
+        h.get_by_role(Role::MultilineTextInput).type_text("at noon");
+        h.run_steps(2);
+        assert_eq!(open_case(h.state()).entities[0].notes, "", "still being typed");
+        h.state_mut().doc.as_mut().unwrap().dirty = false; // nothing else to save
+
+        leave(&mut h);
+        h.run_steps(2);
+        if h.state().doc.as_ref().is_some_and(|d| d.path == path) {
+            assert_eq!(open_case(h.state()).entities[0].notes, "met the source at noon", "{what}");
+            h.state_mut().save();
+        }
+        assert_eq!(saved(&path).entities[0].notes, "met the source at noon", "{what}");
+        if what == "a new case" {
+            std::fs::remove_file(&h.state().doc.as_ref().unwrap().path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_label_of_a_link_can_be_edited_in_the_inspector() {
+    let dir = Folder::new("label");
+    let mut h = window_with(&dir.case("Case", "Jane"));
+    add_person(h.state_mut(), "Employer");
+    h.state_mut().with_case(|case| {
+        let (jane, employer) = (case.entities[0].id, case.entities[1].id);
+        case.add_link(jane, employer, "director of").map(|_| ()).map_err(|e| e.to_string())
+    });
+    let link = open_case(h.state()).relationships[0].id;
+    h.state_mut().selection = vec![ItemRef::Relationship(link)];
+    let label = |h: &Harness<'static, App>| rel::label(&open_case(h.state()).relationships[0].kind);
+    let edit = |h: &mut Harness<'static, App>, shown: &str, text: &str| {
+        for typed in [false, true] {
+            h.run_steps(3);
+            let boxes: Vec<_> = h.get_all_by_role(Role::TextInput).filter(|n| n.accesskit_node().value().as_deref() == Some(shown)).collect();
+            assert_eq!(boxes.len(), 1, "a box that shows {shown:?}");
+            if !typed {
+                boxes[0].focus();
+            } else if !text.is_empty() {
+                boxes[0].type_text(text);
+            }
+        }
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+    };
+    // Into the box and out again changes nothing.
+    edit(&mut h, "director of", "");
+    assert_eq!(label(&h), "director of");
+    edit(&mut h, "director of", " (former)");
+    assert_eq!(label(&h), "director of (former)");
+    // Nor does it touch the notes of the link, which have a box of their own.
+    type_note(&mut h, "until 2019");
+    h.state_mut().selection.clear();
+    h.run_steps(2);
+    assert_eq!(label(&h), "director of (former)");
+    assert_eq!(open_case(h.state()).relationships[0].notes, "until 2019");
+}
+
+#[test]
+fn a_case_that_cannot_be_saved_stays_open() {
+    let dir = Folder::new("unsaved");
+    let path = dir.case_on_drive("Jane");
+    let other = dir.case("Other", "John");
+    let mut h = window_with(&path);
+    dir.unplug();
+    add_person(h.state_mut(), "Late Lead");
+    let shown = |h: &Harness<'static, App>| people(open_case(h.state()));
+
+    assert!(!closes(&mut h, true), "the window closed although the case was not saved");
+    let leave: Ways<App, 4> = [
+        ("closing the case", &|app| app.actions.push(Action::CloseCase)),
+        ("a new case", &|app| app.actions.push(Action::NewCase)),
+        ("a sample case", &|app| app.actions.push(Action::OpenSample("finance"))),
+        ("another case", &|app| app.actions.push(Action::OpenPath(other.clone()))),
+    ];
+    for (what, leave) in leave {
+        leave(h.state_mut());
+        h.run_steps(3);
+        assert_eq!(shown(&h), ["Jane", "Late Lead"], "{what}");
+        assert!(h.query_by_label_contains("Not saved").is_some());
+        h.get_by_label("Close Without Saving");
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(h.state().dialog.is_none() && h.state().doc.as_ref().unwrap().dirty, "{what}");
+    }
+    // Saving by hand does not claim to have worked.
+    h.state_mut().actions.push(Action::Save);
+    h.run_steps(2);
+    assert!(last_toast(h.state()).0.starts_with("Could not save"), "{:?}", last_toast(h.state()));
+
+    // With the drive back, what was asked for goes on.
+    h.state_mut().actions.push(Action::OpenPath(other.clone()));
+    h.run_steps(3);
+    dir.plug_in();
+    h.get_by_label("Try Again").click();
+    h.run_steps(3);
+    assert_eq!(shown(&h), ["John"]);
+    assert_eq!(people(&saved(&path)), ["Jane", "Late Lead"]);
+
+    // A copy becomes the open case, and closing without the changes is possible too.
+    let mut h = window_with(&path);
+    dir.unplug();
+    add_person(h.state_mut(), "Later Lead");
+    assert!(!closes(&mut h, true));
+    let folder = dir.0.join("elsewhere");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("Copy.bcase");
+    h.state_mut().save_copy_to(copy.clone());
+    assert_eq!(h.state().doc.as_ref().unwrap().path, copy);
+    assert_eq!(people(&saved(&copy)), ["Jane", "Late Lead", "Later Lead"]);
+    std::fs::remove_dir_all(&folder).unwrap();
+    add_person(h.state_mut(), "Not Wanted");
+    assert!(!closes(&mut h, true));
+    h.run_steps(2);
+    h.get_by_label("Quit Without Saving").click();
+    assert!(closes(&mut h, false));
+}
+
+#[test]
+fn a_save_that_keeps_failing_is_reported_once() {
+    let dir = Folder::new("autosave-fails");
+    let path = dir.case_on_drive("Jane");
+    let mut h = window_with(&path);
+    let app = h.state_mut();
+    dir.unplug();
+    add_person(app, "Late Lead");
+    let long_ago = Instant::now() - Duration::from_secs(60);
+    app.doc.as_mut().unwrap().changed_at = long_ago;
+    let reports = |app: &App| app.toasts.iter().filter(|(text, ..)| text.starts_with("Could not save")).count();
+    let attempt = |app: &mut App| {
+        app.autosave();
+        let started = app.doc.as_ref().unwrap().saving;
+        wait_until(app, |app| !app.doc.as_ref().unwrap().saving);
+        started
+    };
+    assert!(attempt(app));
+    assert_eq!(reports(app), 1);
+    assert!(!attempt(app), "tried again at once");
+    for _ in 0..3 {
+        app.doc.as_mut().unwrap().save_failed.as_mut().unwrap().0 = long_ago;
+        assert!(attempt(app), "never tried again");
+    }
+    assert_eq!(reports(app), 1, "{:?}", app.toasts);
+    dir.plug_in();
+    app.doc.as_mut().unwrap().save_failed.as_mut().unwrap().0 = long_ago;
+    assert!(attempt(app));
+    assert!(!app.doc.as_ref().unwrap().dirty && app.doc.as_ref().unwrap().save_failed.is_none());
+    assert_eq!(people(&saved(&path)), ["Jane", "Late Lead"]);
+}
+
+#[test]
+fn opening_the_open_case_again_keeps_its_latest_changes() {
+    let dir = Folder::new("again");
+    let path = dir.case("Case", "Jane");
+    let mut h = window_with(&path);
+    let app = h.state_mut();
+    add_person(app, "Late Lead");
+    app.open_path(path);
+    assert_eq!(people(open_case(app)), ["Jane", "Late Lead"]);
+}
+
+#[test]
+fn a_file_changed_by_another_program_is_not_overwritten_on_the_way_out() {
+    let dir = Folder::new("conflict");
+    let path = dir.case("Case", "Jane");
+    let other = dir.case("Other", "John");
+    let mut h = window_with(&path);
+    add_person(h.state_mut(), "Mine");
+    let change = |person: &str| {
+        let mut theirs = saved(&path);
+        theirs.add_item(NewItem::new(EntityKind::Person, person)).unwrap();
+        casefile::save_plain(&theirs, &path).unwrap();
+    };
+    change("Theirs, from another computer");
+    assert!(!closes(&mut h, true));
+    h.state_mut().open_path(other);
+    assert!(matches!(h.state().dialog, Some(Dialog::ExternalChange { .. })));
+    assert_eq!(people(open_case(h.state())), ["Jane", "Mine"]);
+    assert_eq!(people(&saved(&path)), ["Jane", "Theirs, from another computer"]);
+
+    // A version that cannot be read is no reason to drop this one.
+    let theirs = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"half a file").unwrap();
+    h.state_mut().dialog = None;
+    h.state_mut().actions.push(Action::ReloadCaseFromDisk);
+    h.run_steps(2);
+    let doc = h.state().doc.as_ref().unwrap();
+    assert!(doc.dirty && doc.external_conflict && people(&doc.case) == ["Jane", "Mine"]);
+    // The other version replaces it, with the note that is being typed.
+    std::fs::write(&path, theirs).unwrap();
+    h.state_mut().dialog = None;
+    h.state_mut().selection = vec![ItemRef::Entity(open_case(h.state()).entities[0].id)];
+    type_note(&mut h, "mine too");
+    h.state_mut().dialog = None;
+    h.state_mut().actions.push(Action::ReloadCaseFromDisk);
+    h.run_steps(2);
+    for case in [open_case(h.state()), &saved(&path)] {
+        assert_eq!(people(case), ["Jane", "Theirs, from another computer"]);
+        assert_eq!(case.entities[0].notes, "");
+    }
+
+    // Keeping this version means that it is the one in the file.
+    add_person(h.state_mut(), "Mine again");
+    change("Theirs again");
+    assert!(!h.state_mut().save());
+    h.state_mut().actions.push(Action::OverwriteCaseOnDisk);
+    h.run_steps(2);
+    assert_eq!(people(&saved(&path)), ["Jane", "Theirs, from another computer", "Mine again"]);
+    assert_eq!(people(&saved(&casefile::backup_path(&path))), ["Jane", "Theirs, from another computer", "Theirs again"]);
+}
+
+#[test]
+fn an_end_without_questions_keeps_what_cannot_be_saved() {
+    let dir = Folder::new("kept-copy");
+    // Another program changed the file: this version goes next to it.
+    let path = dir.case("Case", "Jane");
+    let mut h = window_with(&path);
+    let app = h.state_mut();
+    add_person(app, "Mine");
+    std::fs::write(&path, std::fs::read(dir.case("Other", "John")).unwrap()).unwrap();
+    app.save_on_exit();
+    let copy = dir.0.join("Unsaved-changes-of-Case.bcase");
+    assert_eq!(people(&saved(&copy)), ["Jane", "Mine"]);
+    assert_eq!(people(&saved(&path)), ["John"]);
+    assert_eq!(app.prefs.last_case.as_ref(), Some(&copy), "opens at the next start");
+
+    // The drive is gone: the copy goes where new cases go.
+    let path = dir.case_on_drive("Jane");
+    let mut h = window_with(&path);
+    dir.unplug();
+    add_person(h.state_mut(), "Late Lead");
+    h.state_mut().save_on_exit();
+    let kept = h.state().prefs.kept_copy.clone().unwrap();
+    assert_eq!(kept.of, path);
+    assert_eq!(people(&saved(&kept.copy)), ["Jane", "Late Lead"]);
+    // The next start says so.
+    h.state_mut().doc = None;
+    h.run_steps(5);
+    h.get_by_label_contains("Your last changes are in a copy");
+    h.get_by_label("Open the Copy").click();
+    h.run_steps(3);
+    assert_eq!(people(open_case(h.state())), ["Jane", "Late Lead"]);
+    assert!(h.state().prefs.kept_copy.is_none() && h.state().dialog.is_none());
+    h.state_mut().save_on_exit();
+    std::fs::remove_file(&kept.copy).unwrap();
+    assert!(h.state().prefs.kept_copy.is_none(), "nothing was left to keep");
+}
+
+#[test]
+fn results_that_wait_for_a_closed_case_are_not_dropped_when_quitting() {
+    let dir = Folder::new("waiting");
+    let (a, b) = (dir.case("A", "Jane"), dir.case("B", "John"));
+    let mut h = window_with(&a);
+    let opening = h.state().doc.as_ref().unwrap().opening;
+    for add in [true, false] {
+        h.state_mut().open_path(b.clone());
+        h.state().bg_tx.send(Bg::ForCase { opening, work: CaseWork::Captured(Err("no answer".into())) }).unwrap();
+        h.run_steps(2);
+        assert!(!closes(&mut h, true), "the result was dropped");
+        h.run_steps(2);
+        if add {
+            h.get_by_label("Open the Case").click();
+            h.run_steps(3);
+            assert_eq!(open_case(h.state()).name, "A");
+            assert!(open_case(h.state()).audit.entries().iter().any(|e| e.action == "capture_failed"));
+            assert!(h.state().late_work.is_empty());
+        } else {
+            h.get_by_label("Quit Without Them").click();
+            assert!(closes(&mut h, false));
+        }
+    }
+}
+
+#[test]
+fn a_dialog_with_something_in_it_stays_with_its_case() {
+    let dir = Folder::new("dialog");
+    let (a, b) = (dir.case("A", "Jane"), dir.case("B", "John"));
+    let mut h = window_with(&a);
+    h.state_mut().dialog = Some(Dialog::Question { text: "Who paid for the house?".into() });
+    // As when a case file is opened in the file manager meanwhile.
+    h.state_mut().open_path(b.clone());
+    assert_eq!(open_case(h.state()).name, "A");
+    assert!(last_toast(h.state()).0.starts_with("Finish the open dialog first"));
+    assert!(!closes(&mut h, true));
+    assert!(matches!(&h.state().dialog, Some(Dialog::Question { text }) if text == "Who paid for the house?"));
+    // An empty one goes with its case.
+    h.state_mut().dialog = Some(Dialog::question());
+    h.state_mut().open_path(b);
+    assert_eq!(open_case(h.state()).name, "B");
+    assert!(h.state().dialog.is_none());
 }
