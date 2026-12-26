@@ -12,7 +12,6 @@ export GH_REPO="Risky-Business-Solutions-LLC/bananalyst"
 VER="$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)"
 TAG="v${VER}"
 DMG="Bananalyst-${VER}-macos-universal.dmg"
-COMMIT="$(git rev-parse HEAD)"
 
 stop() {
   echo "Nothing was added to the draft: $1" >&2
@@ -26,8 +25,12 @@ command -v gh >/dev/null || stop "the GitHub command line tool (gh) is not insta
 RELEASE="$(gh release view "$TAG" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"')" ||
   stop "GitHub does not show this account a draft of $TAG."
 [[ "$RELEASE" == true* ]] || stop "$TAG is already published."
-[[ "$RELEASE" == "true $COMMIT" ]] ||
-  stop "the draft was made from commit ${RELEASE#true }, but this app from $COMMIT. Run the Release workflow again, then this script."
+
+# The Mac app needs the same code as the other files. Only documents and scripts may differ.
+MADE_FROM="${RELEASE#true }"
+git fetch --quiet origin
+git diff --quiet "$MADE_FROM" HEAD -- . ':!*.md' ':!docs' ':!scripts' ':!.github' ||
+  stop "its files were made from other code (commit $MADE_FROM). Start again with the Release workflow."
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bananalyst-draft.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
