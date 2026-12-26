@@ -571,25 +571,30 @@ jobs:
           name: bananalyst-release-bundle
           path: release-assets/*
 
-      - name: Put the files into a draft release
-        id: release
-        if: ${{ inputs.draft }}
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          tag_name: ${{ needs.version.outputs.tag }}
-          # GitHub sets the tag on this commit when the draft is published.
-          target_commitish: ${{ github.sha }}
-          files: release-assets/*
-          # The app shows these notes as plain text, up to 2,400 characters.
-          # Without a file for this version, GitHub lists the changes itself.
-          body_path: docs/releases/${{ needs.version.outputs.tag }}.md
-          generate_release_notes: ${{ hashFiles(format('docs/releases/{0}.md', needs.version.outputs.tag)) == '' }}
-
-      # A draft that was there before keeps its old commit in the step above.
-      - name: Set the commit that gets the tag
+      - name: Put the files into a new draft release
         if: ${{ inputs.draft }}
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ steps.release.outputs.id }}
-        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -f target_commitish="$GITHUB_SHA" --silent
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          # Every run makes a new draft, because an old one keeps its old commit. A draft that has
+          # a Mac app is not removed: that app was added by hand.
+          drafts="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '.[]
+            | select(.draft and (.tag_name == env.TAG or .name == env.TAG))
+            | "\(.id) \([.assets[].name] | join(" "))"')"
+          if grep -q '\.dmg' <<< "$drafts"; then
+            echo "::error::The draft of $TAG already has the Mac app. Delete that draft on GitHub, then run this again."
+            exit 1
+          fi
+          while read -r id _; do
+            if [ -n "$id" ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; fi
+          done <<< "$drafts"
+
+          # The app shows the notes as plain text, up to 2,400 characters. Without a file for this
+          # version, GitHub lists the changes itself.
+          notes=(--generate-notes)
+          if [ -f "docs/releases/$TAG.md" ]; then notes=(--notes-file "docs/releases/$TAG.md"); fi
+
+          # GitHub sets the tag on this commit when the draft is published.
+          gh release create "$TAG" release-assets/* --draft --title "$TAG" --target "$GITHUB_SHA" "${notes[@]}"
+          gh release view "$TAG" --json tagName,targetCommitish,isDraft
