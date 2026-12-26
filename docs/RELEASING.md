@@ -45,21 +45,24 @@ open dist/out
 
 Install the app from it and check that it starts.
 
-**Add it to the draft.** On the
-[releases page](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases), click the pencil
-next to the draft. Drag the `.dmg` into the box for files, wait until it is uploaded and click **Save
-draft**. Do not click *Publish release* yet, because the checksum of the Mac app is still missing.
+**Add it to the draft.** Paste this into the same window. It adds the app and its checksum to the
+draft. It does not publish anything.
 
-Then tell the release approver that the Mac app is in the draft. The folder `bananalyst-release` can be
-deleted.
+```sh
+./scripts/add-mac-app-to-draft.sh
+```
 
-If the script stops:
+It worked if the last line says `Done`. Then tell the release approver that the Mac app is in the
+draft. The folder `bananalyst-release` can be deleted.
+
+If a script stops:
 
 | It says | Do this |
 | --- | --- |
 | `No Keychain password item found for profile` | The login for Apple's check has another name on this Mac. Use that name after `NOTARY_PROFILE=`, or store the login again with the command at the top of `scripts/sign-macos.sh`. |
 | `can't find crate for` `core` or `std` | Run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then the script again. |
 | `no identity found` | This Mac does not have the certificate. |
+| `Nothing was added to the draft` | The rest of the line says why. Without `gh`, add the app in the browser: on the [releases page](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases), click the pencil next to the draft, drag the `.dmg` into the box for files, wait until it is uploaded and click **Save draft**, not *Publish release*. Then tell the release approver that the checksum is missing. |
 
 ---
 
@@ -76,14 +79,16 @@ shasum -a 256 --check SHA256SUMS.txt
 spctl --assess --type open --context context:primary-signature --verbose=2 Bananalyst-*.dmg
 ```
 
-Every line of the first check must end with `OK`, and the second must say `accepted`. Then add the
-checksum of the Mac app and publish the draft:
+Every line of the first check must end with `OK`, also the one of the Mac app, and the second must say
+`accepted`. If the Mac app has no line because it was added in the browser, add its checksum:
 
 ```sh
-shasum -a 256 Bananalyst-*.dmg >> SHA256SUMS.txt
-gh release upload "v$V" SHA256SUMS.txt --clobber
-gh release edit "v$V" --draft=false --latest
+shasum -a 256 Bananalyst-*.dmg >> SHA256SUMS.txt && gh release upload "v$V" SHA256SUMS.txt --clobber
 ```
+
+Then click the pencil next to the draft on the
+[releases page](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases), and at the bottom
+**Publish release**.
 
 From then on, the [latest release](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases/latest)
 is this version, and the app offers it to people who use an older one.
