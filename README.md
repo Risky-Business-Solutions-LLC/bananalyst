@@ -8,7 +8,7 @@
 
 Local-first desktop app for macOS, Windows & Linux · Zero accounts · Zero telemetry
 
-Built by **Risky Business Solutions** · Version **1.2.0** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
+Built by **Risky Business Solutions** · Version **1.2.1** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
 
 <br />
 
@@ -169,8 +169,11 @@ Inspired by the open data-integrity architecture of [**Starling Lab for Data Int
 ## Install, build and run
 
 Pre-built binaries and installers for **macOS** (`.dmg`), **Linux** (`.deb` and `.AppImage`) and
-**Windows** (`.msi` and `.zip`) are built automatically by GitHub Actions on each `v*` release tag.
-See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing, verification, and privacy details.
+**Windows** (`.msi` and `.zip`) are on the
+[releases page](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases). GitHub Actions
+builds the Linux and Windows files from each `v*` release tag; the Mac app is built, signed and
+notarized on a maintainer's Mac. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing,
+verification, and privacy details.
 
 To build from source, install **Rust 1.95+** from <https://rustup.rs> (on Linux, install standard
 desktop headers: `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
@@ -228,6 +231,7 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
 
 * [SECURITY.md](SECURITY.md) — Threat model, OPSEC guarantees and vulnerability disclosure policy
 * [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Code signing policy, team roles and privacy declaration
+* [docs/RELEASING.md](docs/RELEASING.md) — How to build, sign and publish a version
 * [CONTRIBUTING.md](CONTRIBUTING.md) — How to add lookups, CLI tools, plugins and pull requests
 * [EVIDENCE_BUNDLE.md](EVIDENCE_BUNDLE.md) — Evidence Bundle layout, signatures and `verify.py`
 * [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md) — External plugin JSON protocol and all 50 entity codes

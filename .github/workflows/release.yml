@@ -1,10 +1,23 @@
 name: Release
 
+# A version tag builds the Linux and Windows files and puts them into a draft
+# release, which only the maintainers can see. The Mac app is made on a
+# maintainer's Mac, because the Apple certificate is there and GitHub's Macs are
+# often all taken. The steps from the tag to publishing: docs/RELEASING.md
+#
+# Started by hand on a branch, this builds the same files as a trial, without
+# a release.
+
 on:
   push:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Build the Mac app too (signed only if the Apple secrets are set)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,6 +28,7 @@ env:
 jobs:
   build-macos:
     name: Build macOS Universal (.dmg)
+    if: ${{ inputs.macos }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -352,7 +366,7 @@ jobs:
           Maintainer: Risky Business Solutions
           Description: Open-canvas OSINT link-analysis workbench
            Local-first OSINT investigation workbench with cryptographic provenance,
-           53 built-in lookups, WACZ web preservation, and citation-locked tools.
+           54 built-in lookups, WACZ web preservation, and citation-locked tools.
           EOF
 
           dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/out/bananalyst_${VER}_amd64.deb"
@@ -491,13 +505,18 @@ jobs:
           name: release-windows
           path: dist/out/*
 
-  publish:
-    name: Compute SHA-256 Checksums & Publish Release
+  draft:
+    name: Compute SHA-256 Checksums & Draft the Release
     needs: [build-macos, build-linux, build-windows]
+    # Without this, a skipped Mac build would skip this job as well.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (for the release notes)
+        uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -516,9 +535,13 @@ jobs:
           name: bananalyst-release-bundle
           path: release-assets/*
 
-      - name: Publish GitHub Release on tag push
+      - name: Put the files into a draft release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           files: release-assets/*
-          generate_release_notes: true
+          # The app shows these notes as plain text, up to 2,400 characters.
+          # Without a file for this version, GitHub lists the changes itself.
+          body_path: docs/releases/${{ github.ref_name }}.md
+          generate_release_notes: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) == '' }}

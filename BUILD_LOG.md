@@ -711,7 +711,7 @@ Prepared Bananalyst **1.0.0** on `milestone-5-release-prep` (and clean zero-priv
 | Strictly lazy OS Keychain loading (`prefs.rs`, `app.rs`, `dialogs.rs`, `plugins.rs`) | Eliminated all OS Keychain reads from app startup (`App::new`, `reload_tools`), opening Settings, and opening Plugins so users never see an unexpected Keychain access popup before the window opens. Non-secret saved key names are cached in `prefs.saved_keys` (never secret values); secrets and master passphrases are fetched lazily only at the moment a keyed lookup/tool runs, an encrypted `.bcase` is opened, or the user clicks *Check saved keys* in Settings. |
 
 
-## Unreleased — 2026-12-25: fixes from a code review of v1.2.0
+## v1.2.1 — 2026-12-26: fixes from a code review of v1.2.0
 
 A review of the code found 16 problems by running it and five more by reading. This section covers all of them, and the ones that came up on the way.
 
@@ -743,7 +743,7 @@ A review of the code found 16 problems by running it and five more by reading. T
 | Empty boxes in place of arrows, as in the links of the case search | The fonts of the app have no arrows. | A font that comes with egui is the last resort for proportional text too. |
 | The tools window was wider than its content, showed one tool at a time, and its form was longer than a small screen | Lines that did not wrap, and a list that never got more room than a new window has. | Lines wrap, the list is up to 520 high, the form scrolls. |
 
-Old cases load unchanged. Amounts, sources and ship details that an old case already holds stay as they are until the lookup is run again.
+Old cases load unchanged, and what they already hold stays as it is. Running a lookup again corrects the amounts of payments and adds missing ones. It does not take the details of another company, person or ship off an item: the item and what the lookup added with it have to be deleted before the item is added and looked up again. A `sent_funds` link that an earlier version made for a failed payment has to be deleted by hand, and a readable `.bcase.bak` next to a case that was protected earlier stays until somebody removes it.
 
 ### Verification
 * `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, for Linux and for Windows (`x86_64-pc-windows-gnu`).
@@ -754,3 +754,8 @@ Old cases load unchanged. Amounts, sources and ship details that an old case alr
 * Changed lookups tried against the real services: SEC EDGAR, GLEIF, the French and Norwegian registers, LittleSis, ProPublica, Solana and Tron.
 * Not tried there: the Ethereum lookups, the US lobbying and campaign finance registers, the lookups that need a key (OpenSanctions, OCCRP Aleph, UK Companies House, Global Fishing Watch, Solscan) and the cloud models. Their tests use a stand-in server or saved answers.
 * `cargo build --release`: 0 warnings.
+
+### Release build
+* A version tag now builds the Linux and Windows files into a draft release. The Mac app is made with `scripts/sign-macos.sh` on a maintainer's Mac and added before the draft is published. GitHub's Mac job was cancelled in the queue for 1.1.0 and at first for 1.2.0, and without the Apple certificate it can only make an unsigned app.
+* A trial run of `release.yml` made the Linux and Windows files. The `.deb`, `.AppImage` and `.tar.gz` start. Under Wine the `.msi` replaces an installed 1.2.0, and the app starts from it and from the `.zip`.
+* `cargo test --workspace` with the new version number: 415 pass. The code also compiles for Intel Macs (`x86_64-apple-darwin`, 0 warnings).

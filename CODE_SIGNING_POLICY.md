@@ -2,7 +2,7 @@
 
 ## Current Signing Status
 
-* **macOS (Apple Silicon):** Signed with a Developer ID Application certificate issued to **Risky Business Solutions LLC** (`LKJ9C4SY7P`), hardened runtime enabled, notarized by Apple Notary Service, and stapled for offline Gatekeeper verification.
+* **macOS (`.dmg`, Apple Silicon and Intel):** Built on a maintainer's Mac with [scripts/sign-macos.sh](scripts/sign-macos.sh). Signed with a Developer ID Application certificate issued to **Risky Business Solutions LLC** (`LKJ9C4SY7P`), hardened runtime enabled, notarized by Apple Notary Service, and stapled for offline Gatekeeper verification.
 * **Windows (`.msi`, `.zip`):** Currently **unsigned** (built directly on GitHub-hosted `windows-latest` runners from public tagged commits). Windows Defender SmartScreen may display an *"Unknown publisher"* warning until Authenticode signing is enabled; click **More info → Run anyway** after verifying the file's SHA-256 digest against `SHA256SUMS.txt`.
 * **Linux (`.deb`, `.AppImage`, `.tar.gz`):** Built directly on GitHub-hosted `ubuntu-24.04` runners and verified via `SHA256SUMS.txt`.
 
@@ -13,7 +13,8 @@
 Bananalyst is a free and open-source desktop link-analysis, corporate due-diligence, and cryptographic evidence-preservation workbench released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**.
 
 * All source code is publicly maintained under an OSI-approved licence with **no proprietary or closed-source components**.
-* Release binaries are built from tagged commits (`v*.*.*`) via [.github/workflows/release.yml](.github/workflows/release.yml) (and verified maintainer builds for Apple Silicon notarization).
+* Release binaries are built from tagged commits (`v*.*.*`): the Linux and Windows files via [.github/workflows/release.yml](.github/workflows/release.yml), the Mac app on a maintainer's Mac.
+* A tag creates a draft release. A release approver publishes it once the files of all three systems and their checksums are in it. The steps are in [docs/RELEASING.md](docs/RELEASING.md).
 * Every release publishes `SHA256SUMS.txt` alongside downloadable artifacts so users can verify binary integrity independently.
 
 ---

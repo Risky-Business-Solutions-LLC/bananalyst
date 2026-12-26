@@ -10,8 +10,8 @@ courtroom review. Security and operational security (OPSEC) bugs are treated as 
 
 | Version | Supported |
 | --- | --- |
-| `1.2.x` (`main` / latest release) | Yes |
-| `< 1.2.0` | No — please upgrade to `1.2.0` or newer |
+| `1.2.1` and later (`main` / latest release) | Yes |
+| `< 1.2.1` | No — please upgrade to `1.2.1` or newer |
 
 ---
 
