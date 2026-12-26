@@ -16,6 +16,8 @@ When all of that is on `main`, open the
 [Release workflow](https://github.com/Risky-Business-Solutions-LLC/bananalyst/actions/workflows/release.yml),
 click **Run workflow** and then the green button. About 15 minutes later, the draft with the Linux and
 Windows files is on the [releases page](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases).
+If you start it again, it makes a new draft. A draft that already has the Mac app has to be deleted by
+hand first.
 
 Until the version is published, merge nothing else into `main`, so that the Mac app is built from the
 same code. Do not set the tag yourself.
