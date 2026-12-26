@@ -756,6 +756,6 @@ Old cases load unchanged, and what they already hold stays as it is. Running a l
 * `cargo build --release`: 0 warnings.
 
 ### Release build
-* A version tag now builds the Linux and Windows files into a draft release. The Mac app is made with `scripts/sign-macos.sh` on a maintainer's Mac and added before the draft is published. GitHub's Mac job was cancelled in the queue for 1.1.0 and at first for 1.2.0, and without the Apple certificate it can only make an unsigned app.
+* The Release workflow is now started by hand and builds the Linux and Windows files into a draft release. The Mac app is made with `scripts/sign-macos.sh` on a maintainer's Mac and added before the draft is published, which sets the version's tag. The steps are in `docs/RELEASING.md`. GitHub's Mac job was cancelled in the queue for 1.1.0 and at first for 1.2.0, and without the Apple certificate it can only make an unsigned app.
 * A trial run of `release.yml` made the Linux and Windows files. The `.deb`, `.AppImage` and `.tar.gz` start. Under Wine the `.msi` replaces an installed 1.2.0, and the app starts from it and from the `.zip`.
 * `cargo test --workspace` with the new version number: 415 pass. The code also compiles for Intel Macs (`x86_64-apple-darwin`, 0 warnings).

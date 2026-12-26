@@ -1,19 +1,20 @@
 name: Release
 
-# A version tag builds the Linux and Windows files and puts them into a draft
-# release, which only the maintainers can see. The Mac app is made on a
-# maintainer's Mac, because the Apple certificate is there and GitHub's Macs are
-# often all taken. The steps from the tag to publishing: docs/RELEASING.md
+# Builds the Linux and Windows files of the version in Cargo.toml and puts them
+# into a draft release, which only the maintainers can see. It is started by
+# hand: Actions, Release, Run workflow.
 #
-# Started by hand on a branch, this builds the same files as a trial, without
-# a release.
+# The Mac app is made on a maintainer's Mac, because the Apple certificate is
+# there and GitHub's Macs are often all taken. Publishing the draft sets the
+# version's tag. All steps: docs/RELEASING.md
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
   workflow_dispatch:
     inputs:
+      draft:
+        description: Put the files into a draft release (off for a trial build)
+        type: boolean
+        default: true
       macos:
         description: Build the Mac app too (signed only if the Apple secrets are set)
         type: boolean
@@ -26,8 +27,41 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Read the version number
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read it from Cargo.toml and check that it is not published yet
+        id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          TAG="v$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Version ${TAG}, commit ${GITHUB_SHA}"
+          # The files of a published version must never change. GitHub answers
+          # 404 for a version that is not published, also if it has a draft.
+          if [[ "$DRAFT" == "true" ]]; then
+            CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+            if [[ "$CODE" == "200" ]]; then
+              echo "::error::${TAG} is already published. Set a new version number in Cargo.toml first."
+              exit 1
+            elif [[ "$CODE" != "404" ]]; then
+              echo "::error::Could not check whether ${TAG} is published (GitHub answered ${CODE})."
+              exit 1
+            fi
+          fi
+
   build-macos:
     name: Build macOS Universal (.dmg)
+    needs: version
     if: ${{ inputs.macos }}
     runs-on: macos-latest
     steps:
@@ -279,6 +313,7 @@ jobs:
 
   build-linux:
     name: Build Linux (.deb, .AppImage, .tar.gz)
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -397,6 +432,7 @@ jobs:
 
   build-windows:
     name: Build Windows (.msi & .zip)
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -507,7 +543,7 @@ jobs:
 
   draft:
     name: Compute SHA-256 Checksums & Draft the Release
-    needs: [build-macos, build-linux, build-windows]
+    needs: [version, build-macos, build-linux, build-windows]
     # Without this, a skipped Mac build would skip this job as well.
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
@@ -536,12 +572,15 @@ jobs:
           path: release-assets/*
 
       - name: Put the files into a draft release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ inputs.draft }}
         uses: softprops/action-gh-release@v2
         with:
           draft: true
+          tag_name: ${{ needs.version.outputs.tag }}
+          # GitHub sets the tag on this commit when the draft is published.
+          target_commitish: ${{ github.sha }}
           files: release-assets/*
           # The app shows these notes as plain text, up to 2,400 characters.
           # Without a file for this version, GitHub lists the changes itself.
-          body_path: docs/releases/${{ github.ref_name }}.md
-          generate_release_notes: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) == '' }}
+          body_path: docs/releases/${{ needs.version.outputs.tag }}.md
+          generate_release_notes: ${{ hashFiles(format('docs/releases/{0}.md', needs.version.outputs.tag)) == '' }}

@@ -13,8 +13,8 @@
 Bananalyst is a free and open-source desktop link-analysis, corporate due-diligence, and cryptographic evidence-preservation workbench released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**.
 
 * All source code is publicly maintained under an OSI-approved licence with **no proprietary or closed-source components**.
-* Release binaries are built from tagged commits (`v*.*.*`): the Linux and Windows files via [.github/workflows/release.yml](.github/workflows/release.yml), the Mac app on a maintainer's Mac.
-* A tag creates a draft release. A release approver publishes it once the files of all three systems and their checksums are in it. The steps are in [docs/RELEASING.md](docs/RELEASING.md).
+* Release binaries are built from the commit that carries the version's tag (`v*.*.*`): the Linux and Windows files via [.github/workflows/release.yml](.github/workflows/release.yml), the Mac app on a maintainer's Mac.
+* The files are collected in a draft release. A release approver publishes it, which sets the tag, once the files of all three systems and their checksums are in it. The steps are in [docs/RELEASING.md](docs/RELEASING.md).
 * Every release publishes `SHA256SUMS.txt` alongside downloadable artifacts so users can verify binary integrity independently.
 
 ---
