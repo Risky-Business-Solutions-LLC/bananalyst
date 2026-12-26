@@ -572,6 +572,7 @@ jobs:
           path: release-assets/*
 
       - name: Put the files into a draft release
+        id: release
         if: ${{ inputs.draft }}
         uses: softprops/action-gh-release@v2
         with:
@@ -584,3 +585,11 @@ jobs:
           # Without a file for this version, GitHub lists the changes itself.
           body_path: docs/releases/${{ needs.version.outputs.tag }}.md
           generate_release_notes: ${{ hashFiles(format('docs/releases/{0}.md', needs.version.outputs.tag)) == '' }}
+
+      # A draft that was there before keeps its old commit in the step above.
+      - name: Set the commit that gets the tag
+        if: ${{ inputs.draft }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -f target_commitish="$GITHUB_SHA" --silent
