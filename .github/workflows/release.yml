@@ -1,12 +1,9 @@
 name: Release
 
 # A version tag builds the Linux and Windows files and puts them into a draft
-# release, which only the maintainers can see.
-#
-# The Mac app is made on a maintainer's Mac, because the Apple certificate is
-# there and GitHub's Macs are often all taken:
-#   UNIVERSAL=1 NOTARY_PROFILE=<profile> ./scripts/sign-macos.sh
-# Add its .dmg to the draft and its checksum to SHA256SUMS.txt, then publish.
+# release, which only the maintainers can see. The Mac app is made on a
+# maintainer's Mac, because the Apple certificate is there and GitHub's Macs are
+# often all taken. The steps from the tag to publishing: docs/RELEASING.md
 #
 # Started by hand on a branch, this builds the same files as a trial, without
 # a release.

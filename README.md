@@ -231,6 +231,7 @@ Mono** fonts and pass automated **WCAG 2.1 AA** contrast and screen-reader butto
 
 * [SECURITY.md](SECURITY.md) — Threat model, OPSEC guarantees and vulnerability disclosure policy
 * [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Code signing policy, team roles and privacy declaration
+* [docs/RELEASING.md](docs/RELEASING.md) — How to build, sign and publish a version
 * [CONTRIBUTING.md](CONTRIBUTING.md) — How to add lookups, CLI tools, plugins and pull requests
 * [EVIDENCE_BUNDLE.md](EVIDENCE_BUNDLE.md) — Evidence Bundle layout, signatures and `verify.py`
 * [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md) — External plugin JSON protocol and all 50 entity codes
