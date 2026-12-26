@@ -171,9 +171,8 @@ Inspired by the open data-integrity architecture of [**Starling Lab for Data Int
 Pre-built binaries and installers for **macOS** (`.dmg`), **Linux** (`.deb` and `.AppImage`) and
 **Windows** (`.msi` and `.zip`) are on the
 [releases page](https://github.com/Risky-Business-Solutions-LLC/bananalyst/releases). GitHub Actions
-builds the Linux and Windows files from each `v*` release tag; the Mac app is built, signed and
-notarized on a maintainer's Mac. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing,
-verification, and privacy details.
+builds the Linux and Windows files; the Mac app is built, signed and notarized on a maintainer's Mac.
+See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing, verification, and privacy details.
 
 To build from source, install **Rust 1.95+** from <https://rustup.rs> (on Linux, install standard
 desktop headers: `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
