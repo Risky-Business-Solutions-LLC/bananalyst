@@ -754,3 +754,8 @@ Old cases load unchanged, and what they already hold stays as it is. Running a l
 * Changed lookups tried against the real services: SEC EDGAR, GLEIF, the French and Norwegian registers, LittleSis, ProPublica, Solana and Tron.
 * Not tried there: the Ethereum lookups, the US lobbying and campaign finance registers, the lookups that need a key (OpenSanctions, OCCRP Aleph, UK Companies House, Global Fishing Watch, Solscan) and the cloud models. Their tests use a stand-in server or saved answers.
 * `cargo build --release`: 0 warnings.
+
+### Release build
+* A version tag now builds the Linux and Windows files into a draft release. The Mac app is made with `scripts/sign-macos.sh` on a maintainer's Mac and added before the draft is published. GitHub's Mac job was cancelled in the queue for 1.1.0 and at first for 1.2.0, and without the Apple certificate it can only make an unsigned app.
+* A trial run of `release.yml` made the Linux and Windows files. The `.deb`, `.AppImage` and `.tar.gz` start. Under Wine the `.msi` replaces an installed 1.2.0, and the app starts from it and from the `.zip`.
+* `cargo test --workspace` with the new version number: 415 pass. The code also compiles for Intel Macs (`x86_64-apple-darwin`, 0 warnings).
