@@ -199,7 +199,7 @@ impl Case {
     /// Merge one or more duplicate entities into `keep_id`, preserving all
     /// provenance, properties, aliases, notes, bookmarks, claim citations, and
     /// relationships (rewiring endpoints, dropping newly formed self-loops,
-    /// and deduplicating identical parallel links).
+    /// and combining links that state the same fact).
     pub fn merge_entities(&mut self, keep_id: Id, merge_ids: &[Id]) -> Result<usize, CaseError> {
         if self.entity(keep_id).is_none() {
             return Err(CaseError::NotFound("entity".into()));
@@ -251,42 +251,45 @@ impl Case {
             }
         }
 
-        // 2. Rewire relationships, drop self-loops, and deduplicate identical `(from, to, kind)`.
-        let mut rewired: Vec<Relationship> = Vec::with_capacity(self.relationships.len());
-        let mut seen: HashMap<(Id, Id, String), usize> = HashMap::new();
+        // 2. Rewire relationships and drop self-loops. Links that state the
+        // same fact become one; a payment of another sum or day stays.
+        let mut kept: Vec<Relationship> = Vec::with_capacity(self.relationships.len());
+        let mut parallel: HashMap<(Id, Id, Option<Id>, String), Vec<usize>> = HashMap::new();
+        let (mut combined, mut dropped) = (Vec::new(), Vec::new());
         for mut r in std::mem::take(&mut self.relationships) {
-            if merge_set.contains(&r.from) {
-                r.from = keep_id;
-            }
-            if merge_set.contains(&r.to) {
-                r.to = keep_id;
+            // What two addresses moved in one transaction are two facts, also
+            // when the addresses become one item.
+            let address = if self.is_transaction(r.to) { Some(r.from) } else { self.is_transaction(r.from).then_some(r.to) };
+            for end in [&mut r.from, &mut r.to] {
+                if merge_set.contains(end) {
+                    *end = keep_id;
+                }
             }
             if r.from == r.to {
+                dropped.push(r.id);
                 continue;
             }
-            let key = (r.from, r.to, r.kind.clone());
-            if let Some(&idx) = seen.get(&key) {
-                let existing = &mut rewired[idx];
-                for prov in r.provenance {
-                    if !existing.provenance.iter().any(|p| p.id == prov.id) {
-                        existing.provenance.push(prov);
-                    }
+            if r.from != keep_id && r.to != keep_id {
+                kept.push(r);
+                continue;
+            }
+            let rejected = |r: &Relationship| r.review.status == ReviewStatus::Rejected;
+            let others = parallel.entry((r.from, r.to, address, r.kind.clone())).or_default();
+            let same = others.iter().copied().find(|&i| {
+                rejected(&kept[i]) == rejected(&r) && kept[i].same_fact(&r, address.is_some())
+            });
+            match same {
+                Some(i) => {
+                    combined.push(json!({"relationship_id": r.id, "into": kept[i].id}));
+                    kept[i].absorb(r);
                 }
-                if !r.notes.trim().is_empty() && !existing.notes.contains(r.notes.trim()) {
-                    if !existing.notes.trim().is_empty() {
-                        existing.notes.push_str("\n\n");
-                    }
-                    existing.notes.push_str(r.notes.trim());
+                None => {
+                    others.push(kept.len());
+                    kept.push(r);
                 }
-                if existing.weight.is_none() {
-                    existing.weight = r.weight;
-                }
-            } else {
-                seen.insert(key, rewired.len());
-                rewired.push(r);
             }
         }
-        self.relationships = rewired;
+        self.relationships = kept;
 
         // 3. Update groups and claim citations.
         for g in &mut self.groups {
@@ -325,7 +328,7 @@ impl Case {
         let count = absorbed.len();
         self.entities.retain(|e| !merge_set.contains(&e.id));
         self.rebuild_index();
-        self.log("entities_merged", json!({"keep_id": keep_id, "merged": merged_audit}));
+        self.log("entities_merged", json!({"keep_id": keep_id, "merged": merged_audit, "links_combined": combined, "links_dropped": dropped}));
         Ok(count)
     }
 
@@ -1249,9 +1252,31 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Of each evidence text, the search reads this many bytes, so that it keeps up
+/// with typing.
+pub const MAX_SEARCHED_BYTES: usize = 8 * 1024 * 1024;
+
+/// A text as the search compares it: in lower case, and without the dot that
+/// "İ" keeps above its "i", so that "istanbul" finds "İstanbul".
+fn folded(text: &str) -> String {
+    text.to_lowercase().replace('\u{307}', "")
+}
+
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.iter().take(4096).any(|&b| b == 0)
+}
+
+/// The surroundings of the first match. The needle is folded.
 fn excerpt_match(text: &str, needle: &str) -> String {
-    let lower = text.to_lowercase();
-    if let Some(byte_pos) = lower.find(needle) {
+    if let Some(found) = folded(text).find(needle) {
+        // Folding makes some letters longer or shorter, so count where the
+        // match is in the text itself.
+        let mut passed = 0;
+        let at = text.char_indices().find(|(_, c)| {
+            passed += c.to_lowercase().filter(|c| *c != '\u{307}').map(char::len_utf8).sum::<usize>();
+            passed > found
+        });
+        let byte_pos = at.map_or(text.len(), |(i, _)| i);
         // Walk char boundaries safely around the match.
         let start = text[..byte_pos].char_indices().rev().nth(32).map(|(i, _)| i).unwrap_or(0);
         let end = text[byte_pos..].char_indices().nth(96).map(|(i, _)| byte_pos + i).unwrap_or(text.len());
@@ -1270,10 +1295,10 @@ fn excerpt_match(text: &str, needle: &str) -> String {
 
 impl Case {
     /// Full-text search across the entire case: entities (label, value, notes,
-    /// properties), relationships, evidence (title, URL, notes, UTF-8 content),
+    /// properties), relationships, evidence (title, URL, notes, text content),
     /// questions, hypotheses, and claims.
     pub fn search_all(&self, query: &str) -> Vec<SearchHit> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+        let words: Vec<String> = query.split_whitespace().map(folded).filter(|w| !w.is_empty()).collect();
         if words.is_empty() {
             return Vec::new();
         }
@@ -1288,11 +1313,11 @@ impl Case {
                 hay.push(' ');
                 hay.push_str(&p.value);
             }
-            let lower = hay.to_lowercase();
+            let lower = folded(&hay);
             if words.iter().all(|w| lower.contains(w)) {
-                let snippet = if !e.notes.is_empty() && e.notes.to_lowercase().contains(first) {
+                let snippet = if !e.notes.is_empty() && folded(&e.notes).contains(first) {
                     excerpt_match(&e.notes, first)
-                } else if let Some(p) = e.properties.iter().find(|p| p.value.to_lowercase().contains(first) || p.key.to_lowercase().contains(first)) {
+                } else if let Some(p) = e.properties.iter().find(|p| folded(&p.value).contains(first) || folded(&p.key).contains(first)) {
                     format!("{}: {}", p.key, crate::util::shorten(&p.value, 80))
                 } else if e.label != e.value {
                     format!("{} \u{2022} {}", e.kind.label(), e.value)
@@ -1313,9 +1338,9 @@ impl Case {
             let b = self.entity(r.to).map(|e| e.label.as_str()).unwrap_or("?");
             let label = rel::label(&r.kind);
             let hay = format!("{} {} {} {} {}", r.kind, label, r.notes, a, b);
-            let lower = hay.to_lowercase();
+            let lower = folded(&hay);
             if words.iter().all(|w| lower.contains(w)) {
-                let snippet = if !r.notes.is_empty() && r.notes.to_lowercase().contains(first) {
+                let snippet = if !r.notes.is_empty() && folded(&r.notes).contains(first) {
                     excerpt_match(&r.notes, first)
                 } else {
                     format!("{a} \u{2192} {b}")
@@ -1331,20 +1356,14 @@ impl Case {
 
         for ev in &self.evidence {
             let url = ev.url.as_deref().unwrap_or("");
-            let blob_text = self.blobs.get(&ev.sha256).and_then(|b| {
-                let slice = &b[..b.len().min(256 * 1024)];
-                std::str::from_utf8(slice).ok()
-            });
-            let mut hay = format!("{} {} {}", ev.title, url, ev.notes);
-            if let Some(txt) = blob_text {
-                hay.push(' ');
-                hay.push_str(txt);
-            }
-            let lower = hay.to_lowercase();
-            if words.iter().all(|w| lower.contains(w)) {
-                let snippet = if let Some(txt) = blob_text.filter(|t| t.to_lowercase().contains(first)) {
-                    excerpt_match(txt, first)
-                } else if !ev.notes.is_empty() && ev.notes.to_lowercase().contains(first) {
+            // A page in an older encoding is read as far as it can be.
+            let bytes = self.blobs.get(&ev.sha256).filter(|bytes| is_text(bytes)).map_or(&[][..], |bytes| &bytes[..bytes.len().min(MAX_SEARCHED_BYTES)]);
+            let text = String::from_utf8_lossy(bytes);
+            let (about, content) = (folded(&format!("{} {} {}", ev.title, url, ev.notes)), folded(&text));
+            if words.iter().all(|w| about.contains(w) || content.contains(w)) {
+                let snippet = if content.contains(first) {
+                    excerpt_match(&text, first)
+                } else if !ev.notes.is_empty() && folded(&ev.notes).contains(first) {
                     excerpt_match(&ev.notes, first)
                 } else if !url.is_empty() {
                     url.to_string()
@@ -1361,7 +1380,7 @@ impl Case {
         }
 
         for q in &self.questions {
-            let lower = q.text.to_lowercase();
+            let lower = folded(&q.text);
             if words.iter().all(|w| lower.contains(w)) {
                 hits.push(SearchHit {
                     item: crate::case::ItemRef::Question(q.id),
@@ -1373,7 +1392,7 @@ impl Case {
         }
 
         for h in &self.hypotheses {
-            let lower = h.text.to_lowercase();
+            let lower = folded(&h.text);
             if words.iter().all(|w| lower.contains(w)) {
                 hits.push(SearchHit {
                     item: crate::case::ItemRef::Hypothesis(h.id),
@@ -1385,7 +1404,7 @@ impl Case {
         }
 
         for c in &self.claims {
-            let lower = c.text.to_lowercase();
+            let lower = folded(&c.text);
             if words.iter().all(|w| lower.contains(w)) {
                 hits.push(SearchHit {
                     item: crate::case::ItemRef::Claim(c.id),
@@ -1397,5 +1416,11 @@ impl Case {
         }
 
         hits
+    }
+
+    /// How many evidence texts are too long to be searched to their end.
+    pub fn texts_searched_in_part(&self) -> usize {
+        let contents = self.evidence.iter().filter_map(|ev| self.blobs.get(&ev.sha256));
+        contents.filter(|bytes| bytes.len() > MAX_SEARCHED_BYTES && is_text(bytes)).count()
     }
 }

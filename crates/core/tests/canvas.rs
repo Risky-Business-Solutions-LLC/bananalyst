@@ -354,3 +354,53 @@ fn reverse_relationship_shortest_path_and_case_search() {
     assert!(hits.iter().any(|h| h.category == "Claim"));
     assert!(c.validate().is_ok());
 }
+
+/// Some letters get longer or shorter in lower case, such as "İ" and "ẞ".
+#[test]
+fn the_search_reads_any_script() {
+    let mut c = Case::new("Search", "");
+    let news = "İstanbul Büyükşehir Belediyesi tarafından açılan ihalede İzmir merkezli şirketin ortakları arasında İsmail Yıldız ve İbrahim Şahin'in bulunduğu öğrenildi. İngiltere'de kurulu bir iştiraki üzerinden yapılan ödemeler İsviçre'deki bir hesaba aktarıldı. Савчук підписав договір. 警方搜查了港口的仓库。";
+    let ev = c.add_pasted_text("Haber", news);
+    let snippet = |c: &Case, query: &str| c.search_all(query).into_iter().find(|h| h.item == bananalyst_core::case::ItemRef::Evidence(ev)).map(|h| h.snippet);
+    for word in news.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        for query in [word.to_string(), word.to_lowercase(), word.to_uppercase()] {
+            // "Yıldız" is "YILDIZ" in capitals, which is "yildiz" in lower case.
+            let found = snippet(&c, &query);
+            assert!(found.is_some() || (query != word && word.contains('ı')), "{query}");
+        }
+    }
+    assert_eq!(snippet(&c, "istanbul").unwrap(), format!("{}\u{2026}", news.chars().take(96).collect::<String>()), "as it is typed on most keyboards");
+    let around = snippet(&c, "aktarıldı").unwrap();
+    assert_eq!(around, "\u{2026}ödemeler İsviçre'deki bir hesaba aktarıldı. Савчук підписав договір. 警方搜查了港口的仓库。");
+
+    let q = c.add_question("ẞẞẞẞẞẞẞẞ \u{212a}\u{212a}\u{212a}\u{212a} 日本語 target 日本語");
+    let _ = c.add_hypothesis(q, "İİİİİİİİİİ target").unwrap();
+    let found: Vec<String> = c.search_all("target").into_iter().map(|h| h.snippet).collect();
+    assert_eq!(found, ["ẞẞẞẞẞẞẞẞ \u{212a}\u{212a}\u{212a}\u{212a} 日本語 target 日本語", "İİİİİİİİİİ target"]);
+}
+
+#[test]
+fn the_search_reads_long_texts_and_older_encodings() {
+    let mut c = Case::new("Search", "");
+    let found = |c: &Case, query: &str| -> Vec<String> { c.search_all(query).into_iter().map(|h| h.title).collect() };
+    // Each letter has two bytes, and the first character puts them across even positions.
+    let page = |words: usize| format!("!{} Савчук", "звіт".repeat(words)).into_bytes();
+    let add = |c: &mut Case, title: &str, bytes: Vec<u8>| {
+        let id = c.add_pasted_text(title, title);
+        let i = c.evidence.iter().position(|ev| ev.id == id).unwrap();
+        let ev = c.evidence.remove(i);
+        c.add_evidence(ev, bytes);
+    };
+    add(&mut c, "Long page", page(60_000));
+    assert_eq!(found(&c, "савчук"), ["Long page"], "the name is at the end of a page of 470 KB");
+    add(&mut c, "Old page", b"M\xfcller met Marlene Quist".to_vec());
+    assert_eq!(found(&c, "marlene"), ["Old page"]);
+    assert_eq!(c.texts_searched_in_part(), 0);
+
+    let limit = canvas::MAX_SEARCHED_BYTES;
+    add(&mut c, "Very long page", page(limit / 8));
+    add(&mut c, "Picture", vec![0; limit + 1]);
+    assert_eq!(found(&c, "звіт"), ["Long page", "Very long page"], "read up to a letter that is cut in two");
+    assert_eq!(found(&c, "савчук"), ["Long page"]);
+    assert_eq!(c.texts_searched_in_part(), 1, "the picture is no text");
+}

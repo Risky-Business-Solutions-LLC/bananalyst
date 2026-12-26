@@ -21,6 +21,31 @@ fn md_escape(s: &str) -> String {
     out.replace('\n', " ")
 }
 
+/// The text of a piece of the report: without the marks for bold, italics and
+/// code, and with the characters that `md_escape` escaped as themselves.
+pub fn plain_text(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut chars = markdown.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next_if(char::is_ascii_punctuation).unwrap_or(c)),
+            '`' => {}
+            '*' if chars.next_if_eq(&'*').is_some() => {}
+            // The report puts whole paragraphs in italics.
+            '_' if out.is_empty() || chars.peek().is_none() => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The text of each cell in a row of a table.
+pub fn table_cells(row: &str) -> Vec<String> {
+    // "\|" is part of a cell.
+    let row = row.trim().replace("\\|", "\0");
+    row.trim_matches('|').split('|').map(|c| plain_text(c.trim()).replace('\0', "|")).collect()
+}
+
 struct Notes {
     order: Vec<Id>,
 }

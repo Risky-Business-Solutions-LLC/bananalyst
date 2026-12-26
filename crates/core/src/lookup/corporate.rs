@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::names::{number_in_name, own_name, same_organisation, settle, unsettled_note, Found};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::extract;
 use crate::model::*;
@@ -87,25 +88,69 @@ pub fn parse_sec_cik(raw: &str) -> Option<String> {
     }
 }
 
-/// Extract distinct candidate 10-digit CIKs from an EFTS search response.
+/// Every distinct filer in an EFTS search response, as (10-digit CIK, display
+/// name). One filing can have several filers.
 pub fn sec_efts_ciks(v: &Value) -> Vec<(String, String)> {
     let mut seen: Vec<(String, String)> = Vec::new();
     for hit in v["hits"]["hits"].as_array().into_iter().flatten() {
         let src = &hit["_source"];
-        let Some(cik_raw) = src["ciks"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()) else { continue };
-        let Some(cik) = parse_sec_cik(cik_raw) else { continue };
-        if seen.iter().any(|(c, _)| c == &cik) {
-            continue;
+        for (i, cik_raw) in src["ciks"].as_array().into_iter().flatten().enumerate() {
+            let Some(cik) = cik_raw.as_str().and_then(parse_sec_cik) else { continue };
+            if seen.iter().any(|(c, _)| c == &cik) {
+                continue;
+            }
+            let name = src["display_names"][i].as_str().unwrap_or(&cik).to_string();
+            seen.push((cik, name));
         }
-        let name = src["display_names"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|x| x.as_str())
-            .unwrap_or(&cik)
-            .to_string();
-        seen.push((cik, name));
     }
     seen
+}
+
+/// The company's own name in an EDGAR display name: "Apple Inc." for
+/// "Apple Inc.  (AAPL)  (CIK 0000320193)", and "BANK OF AMERICA CORP" for
+/// "BANK OF AMERICA CORP /DE/  (BAC)  (CIK 0000070858)".
+pub fn sec_filer_name(display: &str) -> &str {
+    let s = display.split("(CIK ").next().unwrap_or(display);
+    let s = s.split("  (").next().unwrap_or(s).trim().trim_end_matches(['/', '\\']);
+    match s.rsplit_once(['/', '\\']) {
+        Some((name, state)) if state.len() <= 3 && state.bytes().all(|b| b.is_ascii_uppercase()) => name.trim_end(),
+        _ => s.trim_end(),
+    }
+}
+
+/// The CIK an item stands for: its own value, or the one added to its name.
+fn cik_of(value: &str) -> Option<String> {
+    parse_sec_cik(value).or_else(|| number_in_name(value, "CIK ").and_then(parse_sec_cik))
+}
+
+/// Find the filer that a full-text search by name is about: the only one that
+/// carries the searched name. The search also returns companies whose filings
+/// just mention it, so without exactly one such filer nothing is attached to
+/// the item, and the filers become possible matches.
+fn sec_filer_by_name(v: &Value, input: &RunInput, ev: usize, out: &mut LookupOutput) -> Option<String> {
+    let filers = sec_efts_ciks(v);
+    if filers.is_empty() {
+        out.notes.push(format!("SEC EDGAR found no US public filer matching '{}'.", input.value));
+        return None;
+    }
+    let (candidates, same) = match settle(filers, |(_, display)| same_organisation(sec_filer_name(display), &input.value)) {
+        Found::One((cik, _)) => return Some(cik),
+        Found::Unsettled { candidates, same } => (candidates, same),
+    };
+    let names: Vec<&str> = candidates.iter().map(|(_, display)| sec_filer_name(display)).collect();
+    let listed = candidates.len().min(6);
+    out.notes.push(unsettled_note("SEC EDGAR", input.value.trim(), same, listed, candidates.len()));
+    for (cik, display) in candidates.iter().take(listed) {
+        out.results.push(
+            Draft::entity(EntityKind::Organisation, &own_name(sec_filer_name(display), &format!("CIK {cik}"), &names, same_organisation))
+                .prop("sec.cik", cik)
+                .prop("source", "SEC EDGAR")
+                .link("possible_match", Direction::Incoming, input_ref(input))
+                .evidence(ev)
+                .quote(&format!("SEC EDGAR match: {display}")),
+        );
+    }
+    None
 }
 
 fn format_sec_address(addr: &Value) -> Option<String> {
@@ -299,7 +344,7 @@ impl Lookup for SecEdgar {
     fn run_one(&self, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
         let mut out = LookupOutput::default();
         let headers = [("User-Agent", SEC_USER_AGENT)];
-        let cik = if let Some(c) = parse_sec_cik(&input.value) {
+        let cik = if let Some(c) = cik_of(&input.value) {
             c
         } else {
             let q = format!("\"{}\"", input.value.trim());
@@ -313,23 +358,8 @@ impl Lookup for SecEdgar {
                 return Err(format!("SEC EDGAR search returned HTTP {}", r.status));
             }
             let v = parse_json(&r, "SEC EDGAR search")?;
-            let ciks = sec_efts_ciks(&v);
-            if ciks.is_empty() {
-                out.notes.push(format!("SEC EDGAR found no US public filer matching '{}'.", input.value));
-                return Ok(out);
-            }
-            // If multiple distinct filers match, propose the alternatives as possible matches too.
-            for (alt_cik, alt_name) in ciks.iter().skip(1).take(5) {
-                out.results.push(
-                    Draft::entity(EntityKind::Organisation, alt_name)
-                        .prop("sec.cik", alt_cik)
-                        .prop("source", "SEC EDGAR")
-                        .link("possible_match", Direction::Incoming, input_ref(input))
-                        .evidence(ev_search)
-                        .quote(&format!("SEC EDGAR match: {alt_name} (CIK {alt_cik})")),
-                );
-            }
-            ciks[0].0.clone()
+            let Some(cik) = sec_filer_by_name(&v, input, ev_search, &mut out) else { return Ok(out) };
+            cik
         };
 
         let sub_url = format!("https://data.sec.gov/submissions/CIK{cik}.json");
@@ -1020,7 +1050,7 @@ impl Lookup for SecEdgarFilings {
     fn run_one(&self, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
         let mut out = LookupOutput::default();
         let headers = [("User-Agent", SEC_USER_AGENT)];
-        let cik = if let Some(c) = parse_sec_cik(&input.value) {
+        let cik = if let Some(c) = cik_of(&input.value) {
             c
         } else {
             let q = format!("\"{}\"", input.value.trim());
@@ -1029,17 +1059,13 @@ impl Lookup for SecEdgarFilings {
                 encode_component(&q)
             );
             let r = net.get_with(&self.spec.source, &search_url, "application/json", &headers, self.spec.min_interval).map_err(|e| e.to_string())?;
-            let _ev_search = out.add_evidence(RawEvidence::from_http(&format!("SEC EDGAR governance search for {}", input.value), &r));
+            let ev_search = out.add_evidence(RawEvidence::from_http(&format!("SEC EDGAR governance search for {}", input.value), &r));
             if r.status != 200 {
                 return Err(format!("SEC EDGAR search returned HTTP {}", r.status));
             }
             let v = parse_json(&r, "SEC EDGAR search")?;
-            let ciks = sec_efts_ciks(&v);
-            let Some((top_cik, _)) = ciks.into_iter().next() else {
-                out.notes.push(format!("SEC EDGAR found no filer matching '{}' with governance/holdings filings.", input.value));
-                return Ok(out);
-            };
-            top_cik
+            let Some(cik) = sec_filer_by_name(&v, input, ev_search, &mut out) else { return Ok(out) };
+            cik
         };
 
         let sub_url = format!("https://data.sec.gov/submissions/CIK{cik}.json");

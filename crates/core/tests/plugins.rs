@@ -82,7 +82,7 @@ mod process {
             10,
             1 << 20,
         );
-        let out = p.execute("run-1", &inputs("harborlane.example")).unwrap();
+        let out = p.execute("run-1", &inputs("harborlane.example"), None).unwrap();
         assert_eq!(out.results.len(), 1);
     }
 
@@ -92,7 +92,7 @@ mod process {
         let marker = std::env::temp_dir().join(format!("bananalyst-pwned-{}", std::process::id()));
         let value = format!("x.example; touch {}", marker.display());
         let p = plugin(r#"cat >/dev/null; echo '{"type":"done","status":"ok"}'"#, 10, 1 << 20);
-        let _ = p.execute("run-2", &inputs(&value));
+        let _ = p.execute("run-2", &inputs(&value), None);
         assert!(!marker.exists());
     }
 
@@ -100,14 +100,14 @@ mod process {
     fn slow_plugins_are_stopped() {
         let p = plugin("sleep 30", 1, 1 << 20);
         let start = std::time::Instant::now();
-        assert!(matches!(p.execute("run-3", &inputs("a.example")), Err(PluginError::Timeout(1))));
+        assert!(matches!(p.execute("run-3", &inputs("a.example"), None), Err(PluginError::Timeout(1))));
         assert!(start.elapsed().as_secs() < 10);
     }
 
     #[test]
     fn chatty_plugins_are_stopped() {
         let p = plugin("cat >/dev/null; while :; do echo '{\"type\":\"log\",\"message\":\"spam spam spam spam\"}'; done", 20, 4096);
-        assert!(matches!(p.execute("run-4", &inputs("a.example")), Err(PluginError::TooMuchOutput(4096))));
+        assert!(matches!(p.execute("run-4", &inputs("a.example"), None), Err(PluginError::TooMuchOutput(4096))));
     }
 
     #[test]
@@ -118,7 +118,7 @@ mod process {
             10,
             1 << 20,
         );
-        assert!(p.execute("run-5", &inputs("a.example")).is_ok());
+        assert!(p.execute("run-5", &inputs("a.example"), None).is_ok());
     }
 }
 
@@ -130,7 +130,7 @@ fn example_plugin_follows_the_protocol() {
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/parent-domains");
     let p = PluginLookup::load(&dir).unwrap();
-    let out = p.execute("run-ex", &[RunInput::new(None, EntityKind::Domain, "mail.pay.harborlane.example")]).unwrap();
+    let out = p.execute("run-ex", &[RunInput::new(None, EntityKind::Domain, "mail.pay.harborlane.example")], None).unwrap();
     assert_eq!(out.results.len(), 2);
     assert_eq!(out.evidence.len(), 1);
     assert!(out.notes.iter().any(|n| n.starts_with("manifest_sha256=")));

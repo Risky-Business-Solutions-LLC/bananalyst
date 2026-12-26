@@ -8,14 +8,14 @@ use bananalyst_core::util::{rfc3339, sanitize_display, short_hash, shorten};
 use eframe::egui::{self, RichText};
 use egui_phosphor::regular as icon;
 
-use crate::app::{Action, App, InspectorTab};
+use crate::app::{Action, App, InspectorTab, TextBox, Typed};
 use crate::style::{self, c};
 
 const PREVIEW_BYTES: usize = 64 * 1024;
 
 pub struct Out<'a> {
     pub acts: &'a mut Vec<Action>,
-    pub notes: &'a mut std::collections::HashMap<ItemRef, String>,
+    pub typing: &'a mut std::collections::HashMap<TextBox, Typed>,
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -42,10 +42,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let mut acts = Vec::new();
-    let mut notes = std::mem::take(&mut app.notes);
-    body(app, &mut Out { acts: &mut acts, notes: &mut notes }, ui);
+    let mut typing = std::mem::take(&mut app.typing);
+    body(app, &mut Out { acts: &mut acts, typing: &mut typing }, ui);
     app.actions.extend(acts);
-    app.notes = notes;
+    app.typing = typing;
 }
 
 fn body(app: &App, out: &mut Out, ui: &mut egui::Ui) {
@@ -245,19 +245,24 @@ fn grading_controls(_app: &App, out: &mut Out, ui: &mut egui::Ui, item: ItemRef,
     }
 }
 
+/// A box for a text of the case. What is typed goes into the case when the
+/// analyst leaves the box (`App::store_typing`).
+fn text_box(app: &App, out: &mut Out, ui: &mut egui::Ui, which: TextBox, current: &str, edit: impl for<'t> FnOnce(&'t mut String) -> egui::TextEdit<'t>) {
+    let mut typed = out.typing.remove(&which).unwrap_or_else(|| Typed { text: current.to_string(), frame: 0 });
+    // With an id of its own the box keeps the cursor when something above it changes.
+    if ui.add(edit(&mut typed.text).id(egui::Id::new(which))).has_focus() {
+        typed.frame = app.frames;
+    }
+    if typed.text != current {
+        out.typing.insert(which, typed);
+    }
+}
+
 fn notes_editor(app: &App, out: &mut Out, ui: &mut egui::Ui, item: ItemRef, current: &str) {
-    let p = app.pal;
-    style::section(ui, &p, "Analyst notes");
-    let buf = out.notes.entry(item).or_insert_with(|| current.to_string());
-    let resp = ui.add(egui::TextEdit::multiline(buf).desired_rows(3).desired_width(f32::INFINITY).hint_text("Your notes (saved when you leave the box)"));
-    if resp.lost_focus() && buf != current {
-        let text = buf.clone();
-        out.acts.push(Action::Notes(item, text));
-    }
-    if !resp.has_focus() && buf != current && !resp.lost_focus() {
-        // The case changed underneath (e.g. another item was edited): refresh.
-        *buf = current.to_string();
-    }
+    style::section(ui, &app.pal, "Analyst notes");
+    text_box(app, out, ui, TextBox::Notes(item), current, |text| {
+        egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY).hint_text("Your notes (saved when you leave the box)")
+    });
 }
 
 fn provenance_block(app: &App, out: &mut Out, ui: &mut egui::Ui, case: &Case, provs: &[Provenance]) {
@@ -540,11 +545,7 @@ fn relationship(app: &App, out: &mut Out, ui: &mut egui::Ui, case: &Case, r: &Re
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Label");
-        let buf = out.notes.entry(ItemRef::Relationship(r.id)).or_insert_with(|| rel::label(&r.kind));
-        let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(220.0));
-        if resp.lost_focus() && *buf != rel::label(&r.kind) {
-            out.acts.push(Action::SetLinkLabel(r.id, buf.clone()));
-        }
+        text_box(app, out, ui, TextBox::LinkLabel(r.id), &rel::label(&r.kind), |text| egui::TextEdit::singleline(text).desired_width(220.0));
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Weight");
@@ -758,10 +759,10 @@ fn evidence(app: &App, out: &mut Out, ui: &mut egui::Ui, case: &Case, ev: &Evide
         }
         if case.settings.ai_enabled {
             if ui.button(format!("{} Extract with AI", icon::SPARKLE)).on_hover_text("Open the Assistant and extract quote-verified entities and links from this evidence").clicked() {
-                out.acts.push(Action::AiExtract(ev.id));
+                out.acts.push(Action::AiExtract { evidence_id: ev.id, from: 0 });
             }
             if ui.button(format!("{} Translate", icon::GLOBE)).on_hover_text("Translate this evidence using the AI assistant without altering original bytes").clicked() {
-                out.acts.push(Action::AiTranslate { evidence_id: ev.id, target_language: app.assistant.language().to_string() });
+                out.acts.push(Action::AiTranslate { evidence_id: ev.id, from: 0, target_language: app.assistant.language().to_string() });
             }
         }
     });

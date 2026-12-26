@@ -18,6 +18,7 @@
 //!    actually contains the proposed entity/endpoint values — Trojan quotes,
 //!    hallucinated quotes, and fabricated IDs are dropped.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
@@ -34,13 +35,21 @@ use crate::extract::mask_cards_in;
 use crate::lookup::LookupSpec;
 use crate::model::*;
 use crate::net::Net;
-use crate::util::{sanitize_display, sha256_hex, shorten};
+use crate::util::{sanitize_display, sha256_hex, shorten, truncate_utf8};
 use crate::websearch::{self, SearchBundle, SearchHit, SearchKind, SearchQuery};
 
-/// Maximum UTF-8 bytes sent per evidence item in an AI prompt.
+/// Maximum UTF-8 bytes sent per evidence item in an AI prompt. A longer text
+/// is read in parts, and every answer says which part it is about.
 pub const MAX_AI_EVIDENCE_BYTES: usize = 24 * 1024;
 /// Maximum total context bytes sent across all evidence items in a single prompt.
 pub const MAX_AI_TOTAL_BYTES: usize = 48 * 1024;
+/// Maximum evidence items sent in a single prompt.
+const MAX_AI_EVIDENCE_ITEMS: usize = 6;
+/// With less room than this left in a prompt, a text is left out of it.
+const MIN_AI_EVIDENCE_BYTES: usize = 512;
+/// The longest answer to accept from Claude, in tokens: room for the thinking
+/// of newer models and for the translation of a full part.
+const ANTHROPIC_MAX_TOKENS: usize = 32_000;
 /// Maximum bytes stored in an `EvidenceKind::AiOutput` forensic record.
 pub const MAX_AI_AUDIT_BLOB_BYTES: usize = 256 * 1024;
 
@@ -109,9 +118,9 @@ impl AiBackend {
             AiBackend::Ollama => "llama3.2",
             AiBackend::LmStudio => "local-model",
             AiBackend::LlamaCpp => "local-model",
-            AiBackend::OpenAi => "gpt-4o-mini",
-            AiBackend::Anthropic => "claude-sonnet-4-20250514",
-            AiBackend::Gemini => "gemini-2.5-flash",
+            AiBackend::OpenAi => "gpt-6-luna",
+            AiBackend::Anthropic => "claude-sonnet-5-6",
+            AiBackend::Gemini => "gemini-3.5-flash-lite",
             AiBackend::CustomOpenAi => "",
         }
     }
@@ -177,6 +186,8 @@ pub enum AiError {
     Transport(String),
     #[error("Could not read structured JSON from the model: {0}")]
     Parse(String),
+    #[error("The model's answer broke off before it was complete, so nothing was taken from it. Try again, or use a model with room for longer answers.")]
+    CutOff,
     #[error("{0}")]
     EmptyContext(String),
 }
@@ -254,12 +265,14 @@ pub fn check_policy(settings: &CaseSettings, config: &AiConfig) -> Result<bool, 
     Ok(loopback)
 }
 
+/// The client for AI servers on this computer. A large model reads for minutes
+/// before its first word and may write for longer, so the limit is on silence
+/// and not on the whole answer. The analyst can cancel at any time.
 fn build_loopback_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(180)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(600)))
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent(crate::net::USER_AGENT)
@@ -312,6 +325,21 @@ pub trait AiTransport {
     }
 }
 
+/// The context to ask Ollama for, in tokens. Ollama cuts a prompt that does not
+/// fit without saying so, and on most computers it starts a model with room for
+/// 4,096 tokens. A model that is loaded with enough room keeps its size, because
+/// another one would make Ollama load the model again.
+fn ollama_context(prompt_bytes: usize, loaded: Option<u64>) -> Option<u64> {
+    const OLLAMA_DEFAULT: u64 = 4096;
+    // Plain text has about four bytes to a token, a list of addresses about
+    // two. What is left over is room for the answer.
+    let needed = (prompt_bytes as u64 / 2 + 2048).next_power_of_two();
+    match loaded {
+        Some(loaded) if loaded >= needed => Some(loaded),
+        _ => (needed > OLLAMA_DEFAULT).then_some(needed),
+    }
+}
+
 /// Production streaming HTTP transport:
 /// - `Ollama`: uses native `/api/chat` NDJSON streaming with `think: false` + `format: "json"`
 ///   for fast structured tasks (automatically retrying without `think` on older Ollama servers).
@@ -326,6 +354,16 @@ impl HttpTransport<'_> {
         self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
+    /// The context a model runs with, if Ollama has it loaded.
+    fn ollama_loaded_context(agent: &ureq::Agent, root: &str, model: &str) -> Option<u64> {
+        let request = agent.get(format!("{root}/api/ps")).config().timeout_global(Some(Duration::from_secs(5))).build();
+        let mut resp = request.call().ok()?;
+        let running: Value = serde_json::from_reader(resp.body_mut().as_reader().take(1024 * 1024)).ok()?;
+        let tagged = |name: &str| if name.contains(':') { name.to_string() } else { format!("{name}:latest") };
+        let is_model = |m: &&Value| m.get("name").and_then(Value::as_str).is_some_and(|name| tagged(name) == tagged(model));
+        running.get("models")?.as_array()?.iter().find(is_model)?.get("context_length")?.as_u64()
+    }
+
     fn ollama_chat_stream(
         &self,
         config: &AiConfig,
@@ -338,10 +376,16 @@ impl HttpTransport<'_> {
         let trimmed = config.base_url.trim().trim_end_matches('/');
         let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
         let url = format!("{root}/api/chat");
+        let agent = build_loopback_agent();
+        let loaded = Self::ollama_loaded_context(&agent, root, config.model.trim());
+        let mut options = json!({ "temperature": 0.1 });
+        if let Some(tokens) = ollama_context(system.len() + user.len(), loaded) {
+            options["num_ctx"] = json!(tokens);
+        }
         let mut payload = json!({
             "model": config.model.trim(),
             "stream": true,
-            "options": { "temperature": 0.1 },
+            "options": options,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user }
@@ -359,7 +403,6 @@ impl HttpTransport<'_> {
             thinking_delta: String::new(),
             content_delta: String::new(),
         });
-        let agent = build_loopback_agent();
         let mut resp = agent
             .post(&url)
             .header("Content-Type", "application/json")
@@ -416,6 +459,44 @@ impl HttpTransport<'_> {
     }
 }
 
+impl HttpTransport<'_> {
+    /// Send one streaming request: the HTTP status and the whole answer. Each
+    /// line of a successful answer goes to `on_line` as it arrives.
+    fn post_stream(&self, url: &str, headers: &[(&str, String)], payload: &Value, on_line: &mut dyn FnMut(&str)) -> Result<(u16, String), AiError> {
+        let body = serde_json::to_vec(payload).expect("json");
+        if !is_loopback_url(url).map_err(AiError::InvalidEndpoint)? {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            return self.net.ai_post_stream(url, &headers, &body, self.cancel.as_deref(), on_line).map_err(|e| AiError::Transport(e.to_string()));
+        }
+        let agent = build_loopback_agent();
+        let mut req = agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json");
+        for (k, v) in headers {
+            req = req.header(*k, v.as_str());
+        }
+        let mut resp = req.send(&body[..]).map_err(|e| AiError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let mut reader = BufReader::new(resp.body_mut().as_reader().take(4 * 1024 * 1024));
+        let mut all = String::new();
+        let mut line = String::new();
+        loop {
+            if self.is_cancelled() {
+                return Err(AiError::Transport("cancelled".into()));
+            }
+            line.clear();
+            if reader.read_line(&mut line).map_err(|e| AiError::Transport(e.to_string()))? == 0 {
+                return Ok((status, all));
+            }
+            if (200..=299).contains(&status) {
+                on_line(&line);
+            }
+            all.push_str(&line);
+        }
+    }
+}
+
 impl AiTransport for HttpTransport<'_> {
     fn complete(&self, config: &AiConfig, system: &str, user: &str, api_key: Option<&str>) -> Result<String, AiError> {
         self.complete_streaming(config, system, user, api_key, true, &|_| {})
@@ -456,12 +537,12 @@ impl AiTransport for HttpTransport<'_> {
         }
 
         // OpenAI-compatible & Anthropic SSE streaming path.
-        let (url, body, headers): (String, Vec<u8>, Vec<(&str, String)>) = match config.backend {
+        let (url, mut payload, headers): (String, Value, Vec<(&str, String)>) = match config.backend {
             AiBackend::Anthropic => {
                 let u = normalize_v1_url(&config.base_url, "/messages");
                 let payload = json!({
                     "model": config.model.trim(),
-                    "max_tokens": 2048,
+                    "max_tokens": ANTHROPIC_MAX_TOKENS,
                     "temperature": 0.1,
                     "stream": true,
                     "system": system,
@@ -471,7 +552,7 @@ impl AiTransport for HttpTransport<'_> {
                 if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
                     hdrs.push(("x-api-key", k.to_string()));
                 }
-                (u, serde_json::to_vec(&payload).expect("json"), hdrs)
+                (u, payload, hdrs)
             }
             _ => {
                 let u = normalize_v1_url(&config.base_url, "/chat/completions");
@@ -488,7 +569,7 @@ impl AiTransport for HttpTransport<'_> {
                 if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
                     hdrs.push(("Authorization", format!("Bearer {k}")));
                 }
-                (u, serde_json::to_vec(&payload).expect("json"), hdrs)
+                (u, payload, hdrs)
             }
         };
 
@@ -499,6 +580,7 @@ impl AiTransport for HttpTransport<'_> {
         });
 
         let mut streamed_content = String::new();
+        let mut stop_reason = String::new();
         let is_anthropic = config.backend == AiBackend::Anthropic;
         let mut handle_line = |line: &str| {
             let trimmed = line.trim();
@@ -507,6 +589,10 @@ impl AiTransport for HttpTransport<'_> {
                 return;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+            let reason = if is_anthropic { v.pointer("/delta/stop_reason") } else { v.pointer("/choices/0/finish_reason") };
+            if let Some(reason) = reason.and_then(Value::as_str) {
+                stop_reason = reason.to_string();
+            }
             if is_anthropic {
                 if v.get("type").and_then(Value::as_str) == Some("content_block_delta") {
                     if let Some(delta) = v.get("delta") {
@@ -545,47 +631,22 @@ impl AiTransport for HttpTransport<'_> {
             }
         };
 
-        let (status, raw_all) = if loopback {
-            let agent = build_loopback_agent();
-            let mut req = agent
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream, application/json");
-            for (k, v) in &headers {
-                req = req.header(*k, v.as_str());
-            }
-            let mut resp = req.send(&body[..]).map_err(|e| AiError::Transport(e.to_string()))?;
-            let st = resp.status().as_u16();
-            let mut reader = BufReader::new(resp.body_mut().as_reader().take(4 * 1024 * 1024));
-            let mut all = String::new();
-            let mut line = String::new();
-            loop {
-                if self.is_cancelled() {
-                    return Err(AiError::Transport("cancelled".into()));
-                }
-                line.clear();
-                let n = reader.read_line(&mut line).map_err(|e| AiError::Transport(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                if (200..=299).contains(&st) {
-                    handle_line(&line);
-                }
-                all.push_str(&line);
-            }
-            (st, all)
-        } else {
-            let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            self.net
-                .ai_post_stream(&url, &hdr_refs, &body, self.cancel.as_deref(), &mut handle_line)
-                .map_err(|e| AiError::Transport(e.to_string()))?
-        };
+        let (mut status, mut raw_all) = self.post_stream(&url, &headers, &payload, &mut handle_line)?;
+        // Newer cloud models refuse any temperature but their own. Older and
+        // local ones quote more reliably with a low one, so it is sent first.
+        if status == 400 && raw_all.to_ascii_lowercase().contains("temperature") {
+            payload.as_object_mut().expect("object").remove("temperature");
+            (status, raw_all) = self.post_stream(&url, &headers, &payload, &mut handle_line)?;
+        }
 
         if !(200..=299).contains(&status) {
             return Err(AiError::Transport(format!("HTTP {status}: {}", shorten(&sanitize_display(&raw_all), 240))));
         }
         if !streamed_content.trim().is_empty() {
             return Ok(streamed_content);
+        }
+        if !stop_reason.is_empty() {
+            return Err(AiError::Parse(format!("the model ended without an answer ({})", sanitize_display(&stop_reason))));
         }
         // Fallback if server returned non-streamed JSON despite `stream: true`.
         let v: Value = serde_json::from_str(&raw_all).map_err(|e| AiError::Parse(format!("invalid API JSON: {e}")))?;
@@ -652,7 +713,7 @@ pub fn probe_models(config: &AiConfig, net: &Net, api_key: Option<&str>) -> Resu
     for url in urls {
         let res = if loopback {
             let agent = build_loopback_agent();
-            let mut req = agent.get(&url).header("Accept", "application/json");
+            let mut req = agent.get(&url).config().timeout_global(Some(Duration::from_secs(60))).build().header("Accept", "application/json");
             for (k, v) in &headers {
                 req = req.header(*k, v.as_str());
             }
@@ -764,20 +825,30 @@ pub fn verify_verbatim_quote(haystack: &str, quote: &str) -> Option<(usize, usiz
         let end = start + trimmed.len();
         return Some((start, end, haystack[start..end].to_string()));
     }
-    let norm_quote = collapse_ws(trimmed);
-    if norm_quote.len() < 3 {
-        return None;
+    let (start, end) = find_words(haystack, trimmed)
+        .or_else(|| find_words(&haystack.to_ascii_lowercase(), &trimmed.to_ascii_lowercase()))?;
+    Some((start, end, haystack[start..end].to_string()))
+}
+
+/// Where the words of a quote follow each other in a text, whatever spaces and
+/// line breaks are between them.
+fn find_words(text: &str, quote: &str) -> Option<(usize, usize)> {
+    let mut words = quote.split_whitespace();
+    let first = words.next()?;
+    let mut from = 0;
+    while let Some(found) = text[from..].find(first) {
+        let start = from + found;
+        let end = words.clone().try_fold(start + first.len(), |end, word| {
+            let next = text[end..].trim_start();
+            let gap = text.len() - end - next.len();
+            (gap > 0 && next.starts_with(word)).then_some(end + gap + word.len())
+        });
+        if let Some(end) = end {
+            return Some((start, end));
+        }
+        from = start + first.chars().next().map_or(1, char::len_utf8);
     }
-    let (norm_hay, char_spans) = collapse_ws_with_spans(haystack);
-    let pos = norm_hay
-        .find(&norm_quote)
-        .or_else(|| norm_hay.to_ascii_lowercase().find(&norm_quote.to_ascii_lowercase()))?;
-    let char_start = norm_hay[..pos].chars().count();
-    let char_len = norm_quote.chars().count();
-    let orig_start = char_spans.get(char_start)?.0;
-    let orig_end = char_spans.get(char_start + char_len - 1)?.1;
-    let slice = haystack.get(orig_start..orig_end)?;
-    Some((orig_start, orig_end, slice.to_string()))
+    None
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -800,31 +871,6 @@ fn collapse_ws(s: &str) -> String {
     out
 }
 
-fn collapse_ws_with_spans(s: &str) -> (String, Vec<(usize, usize)>) {
-    let mut out = String::with_capacity(s.len());
-    let mut spans = Vec::with_capacity(s.len());
-    let mut in_ws = false;
-    for (byte_idx, ch) in s.char_indices() {
-        let end = byte_idx + ch.len_utf8();
-        if ch.is_whitespace() {
-            if !in_ws && !out.is_empty() {
-                out.push(' ');
-                spans.push((byte_idx, end));
-                in_ws = true;
-            }
-        } else {
-            out.push(ch);
-            spans.push((byte_idx, end));
-            in_ws = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-        spans.pop();
-    }
-    (out, spans)
-}
-
 fn strip_think_tags(s: &str) -> String {
     let mut out = s.to_string();
     while let Some(start) = out.find("<think>") {
@@ -840,6 +886,8 @@ fn strip_think_tags(s: &str) -> String {
 
 /// Extract the first valid JSON object from a model's response (stripping
 /// `<think>...</think>` reasoning blocks, markdown fences, or commentary).
+/// An object that breaks off is an error: the complete objects inside it are
+/// only a part of the answer.
 pub fn extract_json_value(raw: &str) -> Result<Value, AiError> {
     let cleaned = strip_think_tags(raw);
     let trimmed = cleaned.trim();
@@ -862,6 +910,7 @@ pub fn extract_json_value(raw: &str) -> Result<Value, AiError> {
             let mut depth = 0usize;
             let mut in_str = false;
             let mut esc = false;
+            let mut complete = false;
             for (j, &b) in bytes[i..].iter().enumerate() {
                 if in_str {
                     if esc {
@@ -882,12 +931,16 @@ pub fn extract_json_value(raw: &str) -> Result<Value, AiError> {
                                 if let Ok(v) = serde_json::from_str::<Value>(candidate) {
                                     return Ok(v);
                                 }
+                                complete = true;
                                 break;
                             }
                         }
                         _ => {}
                     }
                 }
+            }
+            if !complete && trimmed[i + 1..].trim_start().starts_with('"') {
+                return Err(AiError::CutOff);
             }
         }
         i += 1;
@@ -901,17 +954,6 @@ fn random_boundary_nonce() -> String {
     hex::encode(b)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn wrap_untrusted(nonce: &str, tag: &str, text: &str, mask_cards: bool) -> String {
     let clean = sanitize_display(text);
     let masked = if mask_cards { mask_cards_in(&clean) } else { clean };
@@ -923,12 +965,76 @@ fn wrap_untrusted(nonce: &str, tag: &str, text: &str, mask_cards: bool) -> Strin
 // Workflow snapshots & verified outcomes
 // ---------------------------------------------------------------------------
 
+fn kilobytes(bytes: usize) -> usize {
+    bytes.div_ceil(1024)
+}
+
+/// How much of an evidence text the model was given, in bytes of that text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvidenceRead {
+    pub evidence_id: Id,
+    pub title: String,
+    pub start: usize,
+    /// Where the part ends, or 0 when there was no room for the text at all.
+    pub end: usize,
+    pub total: usize,
+}
+
+impl EvidenceRead {
+    pub fn is_whole(&self) -> bool {
+        self.start == 0 && self.end == self.total
+    }
+
+    /// Where to read on, if the text goes on after this part.
+    pub fn rest(&self) -> Option<usize> {
+        (self.end > 0 && self.end < self.total).then_some(self.end)
+    }
+
+    /// Which part of a longer text was read, such as "the first 24 KB".
+    pub fn part(&self) -> Option<String> {
+        let (start, end) = (kilobytes(self.start), kilobytes(self.end));
+        if self.is_whole() || self.end == 0 {
+            None
+        } else if self.start == 0 {
+            Some(format!("the first {end} KB"))
+        } else if self.end == self.total {
+            Some(format!("the last {} KB", kilobytes(self.end - self.start)))
+        } else {
+            Some(format!("the part from {start} to {end} KB"))
+        }
+    }
+
+    /// What to tell the analyst when the model did not get the whole text.
+    pub fn notice(&self) -> Option<String> {
+        if self.is_whole() {
+            return None;
+        }
+        let (title, total) = (shorten(&sanitize_display(&self.title), 60), kilobytes(self.total));
+        Some(match self.part() {
+            Some(part) => format!("Read only {part} of \u{201c}{title}\u{201d} ({total} KB)."),
+            None => format!("There was no room to read \u{201c}{title}\u{201d} ({total} KB)."),
+        })
+    }
+
+    /// Tells the model that it sees a part of a longer text.
+    fn prompt_note(&self) -> String {
+        if self.is_whole() {
+            return String::new();
+        }
+        format!(
+            "This is one part of a longer text (bytes {} to {} of {}). It may begin or end in the middle. Work on this part only, and do not guess what the rest says.\n",
+            self.start, self.end, self.total
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EvidenceSlice {
     pub tag: String,
     pub id: Id,
     pub title: String,
     pub text: String,
+    pub read: EvidenceRead,
 }
 
 #[derive(Clone, Debug)]
@@ -1182,7 +1288,8 @@ pub enum AiTaskSnapshot {
         claim_text: String,
         confidence: Confidence,
         stance_context: Vec<String>,
-        quotes: Vec<String>,
+        /// The attached quotes, and whether each stands in a cited text.
+        quotes: Vec<(String, bool)>,
         evidences: Vec<StressTestEvidenceSlice>,
     },
     ChatTurn {
@@ -1213,7 +1320,9 @@ pub struct StressTestEvidenceSlice {
     pub is_file_capture: bool,
     pub c2pa_ai_generated: bool,
     pub analyst_notes: String,
-    pub text: Option<String>,
+    pub text: Option<EvidenceSlice>,
+    /// It has a text, but there was no room for it.
+    pub left_out: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1261,6 +1370,8 @@ pub struct StressTestSourceRef {
     pub kind_label: String,
     pub grade_code: String,
     pub readable_text: bool,
+    /// It has a text, but there was no room for it.
+    pub left_out: bool,
 }
 
 /// Advisory-only fresh-context SIFT fact-check of a Claim against its cited
@@ -1299,6 +1410,8 @@ pub struct AiJob {
     pub config: AiConfig,
     pub mask_cards: bool,
     pub task: AiTaskSnapshot,
+    /// The evidence texts the task is about, and how much of each it sends.
+    pub read: Vec<EvidenceRead>,
 }
 
 /// Audit metadata attached to every completed AI run.
@@ -1320,6 +1433,15 @@ pub struct AiRunAudit {
     pub verified_count: usize,
     pub dropped_count: usize,
     pub duration_ms: u64,
+    /// The evidence texts this run was about, and how much of each was sent.
+    pub read: Vec<EvidenceRead>,
+}
+
+impl AiRunAudit {
+    /// One line for each evidence text that was not read in full.
+    pub fn read_notices(&self) -> impl Iterator<Item = String> + '_ {
+        self.read.iter().filter_map(EvidenceRead::notice)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1354,6 +1476,7 @@ fn build_run_audit(
         verified_count,
         dropped_count,
         duration_ms,
+        read: Vec::new(),
     }
 }
 
@@ -1501,7 +1624,22 @@ impl AiOutcome {
 // Snapshot builders (read directly from Case on UI thread)
 // ---------------------------------------------------------------------------
 
-fn read_text_evidence(case: &Case, evidence_id: Id, tag: &str, max_bytes: usize) -> Result<EvidenceSlice, AiError> {
+/// Where to end a part of at most `max` bytes: after a line or a word, if one
+/// ends in the last quarter, so that no name or number is cut in two.
+fn part_end(text: &str, max: usize) -> usize {
+    let part = truncate_utf8(text, max);
+    if part.len() == text.len() {
+        return part.len();
+    }
+    let after = |is_break: fn(char) -> bool| {
+        let last = part.char_indices().rev().find(|(_, c)| is_break(*c)).map(|(i, c)| i + c.len_utf8());
+        last.filter(|&end| end >= part.len() / 4 * 3)
+    };
+    after(|c| c == '\n').or_else(|| after(char::is_whitespace)).unwrap_or(part.len())
+}
+
+/// The text of an evidence item, or why the assistant can't read it.
+fn evidence_text(case: &Case, evidence_id: Id) -> Result<(&Evidence, Cow<'_, str>), AiError> {
     let ev = case
         .evidence_item(evidence_id)
         .ok_or_else(|| AiError::EmptyContext("Selected evidence was not found in this case.".into()))?;
@@ -1515,12 +1653,47 @@ fn read_text_evidence(case: &Case, evidence_id: Id, tag: &str, max_bytes: usize)
             ev.title
         )));
     }
-    let lossy = String::from_utf8_lossy(bytes);
-    let text = truncate_utf8(&lossy, max_bytes).to_string();
-    if text.trim().is_empty() {
-        return Err(AiError::EmptyContext(format!("\u{201c}{}\u{201d} contains no readable text.", ev.title)));
-    }
-    Ok(EvidenceSlice { tag: tag.to_string(), id: ev.id, title: ev.title.clone(), text })
+    Ok((ev, String::from_utf8_lossy(bytes)))
+}
+
+/// The part of an evidence text that starts at byte `from`, at most
+/// `max_bytes` of it.
+fn read_text_evidence(case: &Case, evidence_id: Id, tag: &str, from: usize, max_bytes: usize) -> Result<EvidenceSlice, AiError> {
+    let (ev, text) = evidence_text(case, evidence_id)?;
+    let all = text.trim_end();
+    let mut start = from;
+    let part = loop {
+        let rest = all.get(start..).unwrap_or("");
+        let part = &rest[..part_end(rest, max_bytes)];
+        if part.is_empty() {
+            return Err(AiError::EmptyContext(format!("\u{201c}{}\u{201d} contains no readable text.", ev.title)));
+        }
+        if !part.trim().is_empty() {
+            break part;
+        }
+        start += part.len();
+    };
+    Ok(EvidenceSlice {
+        tag: tag.to_string(),
+        id: ev.id,
+        title: ev.title.clone(),
+        text: part.to_string(),
+        read: EvidenceRead { evidence_id: ev.id, title: ev.title.clone(), start, end: start + part.len(), total: all.len() },
+    })
+}
+
+/// Says that there was no room for this evidence item, if it has a text.
+fn left_out(case: &Case, evidence_id: Id) -> Option<EvidenceRead> {
+    let (ev, text) = evidence_text(case, evidence_id).ok()?;
+    let total = text.trim_end().len();
+    (total > 0).then(|| EvidenceRead { evidence_id: ev.id, title: ev.title.clone(), start: 0, end: 0, total })
+}
+
+/// The start of the first line that begins between two positions of a text, or
+/// the first position when none does.
+fn line_start(text: &str, from: usize, to: usize) -> usize {
+    let from = truncate_utf8(text, from).len();
+    text[from..to].find('\n').map_or(from, |i| from + i + 1)
 }
 
 fn to_entity_slices(case: &Case, chosen: Vec<&Entity>, max: usize) -> Vec<EntitySlice> {
@@ -1663,23 +1836,35 @@ fn collect_case_entities(case: &Case, preferred: &[Id], max: usize) -> Vec<Entit
     to_entity_slices(case, chosen, max)
 }
 
-pub fn build_extract_job(case: &Case, config: AiConfig, mask_cards: bool, evidence_id: Id) -> Result<AiJob, AiError> {
-    let evidence = read_text_evidence(case, evidence_id, "E1", MAX_AI_EVIDENCE_BYTES)?;
+/// Extract from the part of the evidence text that starts at byte `from`: 0, or
+/// where the part before ended ([`EvidenceRead::rest`]).
+pub fn build_extract_job(case: &Case, config: AiConfig, mask_cards: bool, evidence_id: Id, from: usize) -> Result<AiJob, AiError> {
+    let evidence = read_text_evidence(case, evidence_id, "E1", from, MAX_AI_EVIDENCE_BYTES)?;
     Ok(AiJob {
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read: vec![evidence.read.clone()],
         task: AiTaskSnapshot::ExtractEvidence { evidence },
     })
 }
 
-pub fn build_translate_job(case: &Case, config: AiConfig, mask_cards: bool, evidence_id: Id, target_language: &str) -> Result<AiJob, AiError> {
-    let evidence = read_text_evidence(case, evidence_id, "E1", MAX_AI_EVIDENCE_BYTES)?;
+/// Translate the part of the evidence text that starts at byte `from`.
+pub fn build_translate_job(
+    case: &Case,
+    config: AiConfig,
+    mask_cards: bool,
+    evidence_id: Id,
+    from: usize,
+    target_language: &str,
+) -> Result<AiJob, AiError> {
+    let evidence = read_text_evidence(case, evidence_id, "E1", from, MAX_AI_EVIDENCE_BYTES)?;
     let lang = if target_language.trim().is_empty() { "English" } else { target_language.trim() };
     Ok(AiJob {
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read: vec![evidence.read.clone()],
         task: AiTaskSnapshot::TranslateEvidence { evidence, target_language: lang.to_string() },
     })
 }
@@ -1703,22 +1888,40 @@ pub fn build_stress_test_claim_job(case: &Case, config: AiConfig, mask_cards: bo
         }
     }
 
+    let mut quotes: Vec<(String, bool)> = cl
+        .quotes
+        .iter()
+        .filter_map(|q| q.quote.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| (s.to_string(), false)))
+        .collect();
+
     let mut evidences = Vec::new();
+    let mut read = Vec::new();
     let mut total_bytes = 0usize;
-    for eid in ev_ids.into_iter().take(6) {
+    for eid in ev_ids {
         let Some(ev) = case.evidence_item(eid) else { continue };
-        let tag = format!("E{}", evidences.len() + 1);
-        let remaining = MAX_AI_TOTAL_BYTES.saturating_sub(total_bytes);
-        let text = if remaining >= 512 {
-            read_text_evidence(case, eid, &tag, remaining.min(MAX_AI_EVIDENCE_BYTES))
-                .ok()
-                .map(|s| {
-                    total_bytes += s.text.len();
-                    s.text
-                })
-        } else {
-            None
+        let room = MAX_AI_TOTAL_BYTES.saturating_sub(total_bytes).min(MAX_AI_EVIDENCE_BYTES);
+        let full = evidence_text(case, eid).map(|(_, text)| text).unwrap_or_default();
+        let mut first_quote: Option<(usize, usize)> = None;
+        for (quote, found) in &mut quotes {
+            if let Some((start, end, _)) = verify_verbatim_quote(&full, quote) {
+                *found = true;
+                first_quote = Some(first_quote.map_or((start, end), |first| first.min((start, end))));
+            }
+        }
+        // Of a long text, the model gets the part with the first quote in it.
+        let from = match first_quote {
+            Some((start, end)) if end > room / 2 => line_start(&full, start.saturating_sub(room / 4), start),
+            _ => 0,
         };
+        let tag = format!("E{}", evidences.len() + 1);
+        let fits = evidences.len() < MAX_AI_EVIDENCE_ITEMS && room >= MIN_AI_EVIDENCE_BYTES;
+        let text = if fits { read_text_evidence(case, eid, &tag, from, room).ok() } else { None };
+        let missing = if fits { None } else { left_out(case, eid) };
+        total_bytes += text.as_ref().map_or(0, |s| s.text.len());
+        read.extend(text.as_ref().map(|s| s.read.clone()).or_else(|| missing.clone()));
+        if evidences.len() == MAX_AI_EVIDENCE_ITEMS {
+            continue;
+        }
         evidences.push(StressTestEvidenceSlice {
             tag,
             id: ev.id,
@@ -1732,6 +1935,7 @@ pub fn build_stress_test_claim_job(case: &Case, config: AiConfig, mask_cards: bo
             c2pa_ai_generated: ev.c2pa.as_ref().is_some_and(|c| c.ai_generated),
             analyst_notes: ev.notes.clone(),
             text,
+            left_out: missing.is_some(),
         });
     }
 
@@ -1751,16 +1955,11 @@ pub fn build_stress_test_claim_job(case: &Case, config: AiConfig, mask_cards: bo
         })
         .collect();
 
-    let quotes: Vec<String> = cl
-        .quotes
-        .iter()
-        .filter_map(|q| q.quote.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-        .collect();
-
     Ok(AiJob {
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read,
         task: AiTaskSnapshot::StressTestClaim {
             claim_id: cl.id,
             claim_text: cl.text.clone(),
@@ -1772,11 +1971,14 @@ pub fn build_stress_test_claim_job(case: &Case, config: AiConfig, mask_cards: bo
     })
 }
 
+/// Draft claims from these evidence items and those behind the entities. The
+/// first item is read from byte `from`, the others from their start.
 pub fn build_claims_job(
     case: &Case,
     config: AiConfig,
     mask_cards: bool,
     evidence_ids: &[Id],
+    from: usize,
     entity_ids: &[Id],
     hypothesis_id: Option<Id>,
 ) -> Result<AiJob, AiError> {
@@ -1788,16 +1990,20 @@ pub fn build_claims_job(
             }
         }
     }
-    let mut evidences = Vec::new();
+    let mut evidences: Vec<EvidenceSlice> = Vec::new();
+    let mut read = Vec::new();
     let mut total_bytes = 0usize;
-    for id in ev_ids.into_iter().take(6) {
-        let remaining = MAX_AI_TOTAL_BYTES.saturating_sub(total_bytes);
-        if remaining < 512 {
-            break;
+    for id in ev_ids {
+        let room = MAX_AI_TOTAL_BYTES.saturating_sub(total_bytes).min(MAX_AI_EVIDENCE_BYTES);
+        if evidences.len() == MAX_AI_EVIDENCE_ITEMS || room < MIN_AI_EVIDENCE_BYTES {
+            read.extend(left_out(case, id));
+            continue;
         }
         let tag = format!("E{}", evidences.len() + 1);
-        if let Ok(slice) = read_text_evidence(case, id, &tag, remaining.min(MAX_AI_EVIDENCE_BYTES)) {
+        let from = if evidence_ids.first() == Some(&id) { from } else { 0 };
+        if let Ok(slice) = read_text_evidence(case, id, &tag, from, room) {
             total_bytes += slice.text.len();
+            read.push(slice.read.clone());
             evidences.push(slice);
         }
     }
@@ -1817,6 +2023,7 @@ pub fn build_claims_job(
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read,
         task: AiTaskSnapshot::DraftClaims { evidences, entities, hypothesis },
     })
 }
@@ -1861,6 +2068,7 @@ pub fn build_plan_job_with_evidence(
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read: Vec::new(),
         task: AiTaskSnapshot::ProposePlan {
             entities,
             catalog,
@@ -1886,6 +2094,7 @@ pub fn build_chat_job(
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read: Vec::new(),
         task: AiTaskSnapshot::ChatTurn {
             user_message: user_message.trim().to_string(),
             history: history.iter().rev().take(6).rev().cloned().collect(),
@@ -1912,6 +2121,7 @@ pub fn build_analyze_search_job(
         settings: case.settings.clone(),
         config,
         mask_cards,
+        read: Vec::new(),
         task: AiTaskSnapshot::AnalyzeSearch {
             user_message: user_message.trim().to_string(),
             queries,
@@ -2234,12 +2444,16 @@ pub fn execute_job_with(
     });
 
     let mut audit = build_run_audit(&job.config, host, loopback, &workflow, &prompt_combined, &raw_response, 0, 0, duration_ms);
+    audit.read = job.read.clone();
 
     let parsed = extract_json_value(&raw_response)?;
 
     match &job.task {
         AiTaskSnapshot::ExtractEvidence { evidence } => {
-            let (entities, relationships, dropped) = verify_entities_and_links(&parsed, &evidence.text);
+            let (mut entities, mut relationships, dropped) = verify_entities_and_links(&parsed, &evidence.text);
+            for span in entities.iter_mut().map(|e| &mut e.span).chain(relationships.iter_mut().map(|r| &mut r.span)) {
+                *span = (span.0 + evidence.read.start, span.1 + evidence.read.start);
+            }
             audit.verified_count = entities.len() + relationships.len();
             audit.dropped_count = dropped;
             Ok(AiOutcome::Extracted(AiExtractionOutcome {
@@ -2282,7 +2496,7 @@ pub fn execute_job_with(
                                     evidence_id: ev.id,
                                     evidence_title: ev.title.clone(),
                                     quote: verified_q,
-                                    span: (start, end),
+                                    span: (start + ev.read.start, end + ev.read.start),
                                 });
                             }
                         }
@@ -2418,11 +2632,7 @@ pub fn execute_job_with(
 
             // Deterministic Rust SIFT & Admiralty guardrails (defeats prompt injection inside
             // ungraded F6 web pages or fabricated/non-verbatim claim quotes):
-            let readable_texts: Vec<&str> = evidences.iter().filter_map(|e| e.text.as_deref()).collect();
-            let unverified_quotes = quotes
-                .iter()
-                .filter(|q| readable_texts.is_empty() || !readable_texts.iter().any(|hay| verify_verbatim_quote(hay, q).is_some()))
-                .count();
+            let unverified_quotes = quotes.iter().filter(|(_, found)| !found).count();
             if unverified_quotes > 0 {
                 if verdict == ClaimStressVerdict::WellSupported {
                     verdict = ClaimStressVerdict::Overstated;
@@ -2489,7 +2699,8 @@ pub fn execute_job_with(
                     title: e.title.clone(),
                     kind_label: e.kind_label.clone(),
                     grade_code: e.grade_code.clone(),
-                    readable_text: e.text.is_some(),
+                    readable_text: e.text.is_some() || e.left_out,
+                    left_out: e.left_out,
                 })
                 .collect();
 
@@ -2806,7 +3017,7 @@ fn analyze_search_bundle(
     on_progress: &dyn Fn(AiProgress),
 ) -> Result<AiOutcome, AiError> {
     let engine_stats = bundle.engine_stats.clone();
-    let search_warnings = bundle.warnings.clone();
+    let mut search_warnings = bundle.warnings.clone();
     let title = format!(
         "Web/news search: {}",
         bundle.queries.iter().map(|q| q.query.as_str()).collect::<Vec<_>>().join("; ")
@@ -2854,6 +3065,15 @@ fn analyze_search_bundle(
         })));
     }
 
+    let results = &bundle.evidence_text[..part_end(&bundle.evidence_text, MAX_AI_TOTAL_BYTES)];
+    if results.len() < bundle.evidence_text.len() {
+        search_warnings.push(format!(
+            "The assistant read only the first {} KB of {} KB of search results",
+            kilobytes(results.len()),
+            kilobytes(bundle.evidence_text.len())
+        ));
+    }
+
     let nonce = random_boundary_nonce();
     let system = format!(
         "You are an open-ended OSINT research assistant. \
@@ -2872,7 +3092,7 @@ fn analyze_search_bundle(
          Use short entity kind codes: person, organisation, domain, ip_address, url, email, phone, location, bitcoin_address, ethereum_address, crypto_address, social_account, company_number, vessel, aircraft, other.\n\
          Output JSON schema:\n\
          {{\"summary\":\"concise summary citing [S1], [S2]...\",\"entities\":[{{\"kind\":\"organisation\",\"value\":\"...\",\"quote\":\"exact substring\"}}],\"relationships\":[{{\"from_kind\":\"organisation\",\"from_value\":\"...\",\"to_kind\":\"person\",\"to_value\":\"...\",\"relation\":\"...\",\"quote\":\"exact substring\"}}]}}\n\n{}",
-        wrap_untrusted(&nonce, "SEARCH", truncate_utf8(&bundle.evidence_text, MAX_AI_EVIDENCE_BYTES), job.mask_cards),
+        wrap_untrusted(&nonce, "SEARCH", results, job.mask_cards),
     );
     let prompt_combined = format!("SYSTEM:\n{system}\n\nUSER:\n{user}");
     on_progress(AiProgress {
@@ -2900,9 +3120,11 @@ fn analyze_search_bundle(
             let (e, r, d) = verify_entities_and_links(&parsed, &bundle.evidence_text);
             (summary, e, r, d)
         }
-        Err(_) => {
+        Err(e) => {
             let fallback = sanitize_display(strip_think_tags(&raw_response).trim());
-            let summary = if fallback.is_empty() {
+            let summary = if e == AiError::CutOff {
+                format!("Captured {} search result(s). {e}", bundle.hits.len())
+            } else if fallback.is_empty() {
                 format!("Captured {} search result(s).", bundle.hits.len())
             } else {
                 fallback
@@ -2977,7 +3199,8 @@ fn build_prompts(task: &AiTaskSnapshot, nonce: &str, mask_cards: bool) -> (Strin
                  RULE: Every entity and relationship MUST include a `quote` copied VERBATIM from the evidence text that contains the proposed value(s).\n\
                  JSON schema:\n\
                  {{\"entities\":[{{\"kind\":\"person\",\"value\":\"Jane Doe\",\"label\":\"Jane Doe\",\"quote\":\"exact substring\"}}],\
-                 \"relationships\":[{{\"from_kind\":\"person\",\"from_value\":\"Jane Doe\",\"to_kind\":\"organisation\",\"to_value\":\"Acme Ltd\",\"relation\":\"director of\",\"quote\":\"exact substring\"}}]}}\n\n{}",
+                 \"relationships\":[{{\"from_kind\":\"person\",\"from_value\":\"Jane Doe\",\"to_kind\":\"organisation\",\"to_value\":\"Acme Ltd\",\"relation\":\"director of\",\"quote\":\"exact substring\"}}]}}\n\n{}{}",
+                evidence.read.prompt_note(),
                 wrap_untrusted(nonce, &evidence.tag, &evidence.text, mask_cards),
             );
             (security_preamble, user)
@@ -3009,9 +3232,10 @@ fn build_prompts(task: &AiTaskSnapshot, nonce: &str, mask_cards: bool) -> (Strin
             }
             for ev in evidences {
                 ctx.push_str(&format!(
-                    "Evidence {} ({}):\n{}\n\n",
+                    "Evidence {} ({}):\n{}{}\n\n",
                     ev.tag,
                     clean_single_line(&ev.title, 120, mask_cards),
+                    ev.read.prompt_note(),
                     wrap_untrusted(nonce, &ev.tag, &ev.text, mask_cards)
                 ));
             }
@@ -3062,7 +3286,8 @@ fn build_prompts(task: &AiTaskSnapshot, nonce: &str, mask_cards: bool) -> (Strin
             let user = format!(
                 "Translate the evidence below faithfully into {lang}. Preserve names, identifiers, dates, and numbers verbatim.\n\
                  JSON schema:\n\
-                 {{\"source_language\":\"...\",\"translation\":\"...\",\"notes\":[\"optional note\"]}}\n\n{}",
+                 {{\"source_language\":\"...\",\"translation\":\"...\",\"notes\":[\"optional note\"]}}\n\n{}{}",
+                evidence.read.prompt_note(),
                 wrap_untrusted(nonce, &evidence.tag, &evidence.text, mask_cards),
             );
             (security_preamble, user)
@@ -3089,8 +3314,9 @@ fn build_prompts(task: &AiTaskSnapshot, nonce: &str, mask_cards: bool) -> (Strin
             }
             if !quotes.is_empty() {
                 meta.push_str("Attached supporting quotes:\n");
-                for q in quotes {
-                    meta.push_str(&format!("- \"{}\"\n", clean_single_line(q, 320, mask_cards)));
+                for (quote, found) in quotes {
+                    let checked = if *found { "stands word for word in the cited evidence" } else { "not found in the cited evidence" };
+                    meta.push_str(&format!("- \"{}\" ({checked})\n", clean_single_line(quote, 320, mask_cards)));
                 }
             }
             meta.push_str("Cited sources and Admiralty grades (A1=highest, F6=ungraded):\n");
@@ -3099,7 +3325,9 @@ fn build_prompts(task: &AiTaskSnapshot, nonce: &str, mask_cards: bool) -> (Strin
                 if ev.is_attestation {
                     flags.push("first-hand investigator attestation");
                 }
-                if ev.is_file_capture && ev.text.is_none() {
+                if ev.left_out {
+                    flags.push("text left out of this check for lack of room");
+                } else if ev.is_file_capture && ev.text.is_none() {
                     flags.push("attached binary file/screenshot — inspect analyst notes below");
                 }
                 if ev.is_ai_output {
@@ -3125,13 +3353,14 @@ fn build_prompts(task: &AiTaskSnapshot, nonce: &str, mask_cards: bool) -> (Strin
             for ev in evidences {
                 if let Some(txt) = &ev.text {
                     ev_block.push_str(&format!(
-                        "Evidence {} ({}, grade {}):\n{}\n\n",
+                        "Evidence {} ({}, grade {}):\n{}{}\n\n",
                         ev.tag,
                         clean_single_line(&ev.title, 120, mask_cards),
                         ev.grade_code,
-                        wrap_untrusted(nonce, &ev.tag, txt, mask_cards)
+                        txt.read.prompt_note(),
+                        wrap_untrusted(nonce, &ev.tag, &txt.text, mask_cards)
                     ));
-                } else if !ev.analyst_notes.trim().is_empty() {
+                } else if !ev.left_out && !ev.analyst_notes.trim().is_empty() {
                     ev_block.push_str(&format!(
                         "Evidence {} ({}, binary file/screenshot, grade {}) — analyst description:\n{}\n\n",
                         ev.tag,
@@ -3241,9 +3470,72 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_is_found_whatever_is_between_its_words() {
+        let hay = "\u{fc}ber Z\u{fc}rich\u{a0}Transit \u{2014} Z\u{fc}rich\n\t Freight  AG: ha ha ha\nhalt, 10101 crates";
+        let found = |quote: &str| verify_verbatim_quote(hay, quote).map(|(start, end, text)| {
+            assert_eq!(&hay[start..end], text);
+            text
+        });
+        assert_eq!(found("Z\u{fc}rich Freight AG").as_deref(), Some("Z\u{fc}rich\n\t Freight  AG"), "the second one, after a false start");
+        assert_eq!(found("z\u{fc}rich FREIGHT\nag").as_deref(), Some("Z\u{fc}rich\n\t Freight  AG"), "capitals do not matter");
+        assert_eq!(found("ha  ha halt").as_deref(), Some("ha ha\nhalt"), "the search goes on inside a false start");
+        assert_eq!(found("101  crates").as_deref(), Some("101 crates"), "also inside its first word");
+        assert_eq!(found("rich  Tran").as_deref(), Some("rich\u{a0}Tran"), "a quote may start and end inside a word");
+        for wrong in ["Z\u{fc}rich AG", "Freight AGha", "ZurichFreight", "Freight AG :", "Freight AG: ha ha ha halt halt"] {
+            assert_eq!(found(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
     fn extract_json_value_strips_think_blocks_and_fences() {
         let with_think = "<think>Let me consider {this brace} carefully...</think>\n```json\n{\"summary\": \"ok\", \"claims\": []}\n```";
         let v = extract_json_value(with_think).unwrap();
         assert_eq!(v["summary"], "ok");
+    }
+
+    #[test]
+    fn only_silence_ends_the_wait_for_an_answer() {
+        for agent in [build_loopback_agent(), Net::new().ai_agent()] {
+            let config = agent.config();
+            assert_eq!((config.timeouts().global, config.timeouts().recv_body), (None, None), "a slow model may write for as long as it needs");
+            assert!(config.timeout_per_read().is_some(), "a server that went silent does not hold the request forever");
+        }
+    }
+
+    #[test]
+    fn search_results_that_do_not_fit_are_counted() {
+        struct Reply(&'static str, std::cell::RefCell<String>);
+        impl AiTransport for Reply {
+            fn complete(&self, _: &AiConfig, _: &str, user: &str, _: Option<&str>) -> Result<String, AiError> {
+                *self.1.borrow_mut() = user.to_string();
+                Ok(self.0.into())
+            }
+        }
+        let ask = |lines: usize, reply: &'static str| {
+            let queries = vec![SearchQuery { kind: SearchKind::News, query: "ledger".into(), recent_only: false, rationale: String::new() }];
+            let hit = SearchHit { tag: "S1".into(), source: "Bing News".into(), title: "Ledger".into(), url: "https://news.example/1".into(), published: None, snippet: String::new() };
+            let bundle = SearchBundle {
+                queries: queries.clone(),
+                hits: vec![hit],
+                warnings: vec!["Bing Web: HTTP 429".into()],
+                engine_stats: Vec::new(),
+                evidence_text: (1..=lines).map(|n| format!("{n:04}: The ledger of that week had missing pages, the witness said.\n")).collect(),
+                source_urls: Vec::new(),
+            };
+            let job = build_analyze_search_job(&Case::new("Search", ""), AiConfig::default(), true, "What is known?", queries, &[]).unwrap();
+            let transport = Reply(reply, Default::default());
+            let out = analyze_search_bundle(&job, true, "localhost".into(), Instant::now(), "What is known?", &[], bundle, &transport, None, &|_| {});
+            let AiOutcome::Chat(out) = out.unwrap() else { panic!("expected Chat") };
+            (*out, transport.1.into_inner())
+        };
+        let summary = r#"{"summary":"Pages were missing.","entities":[],"relationships":[]}"#;
+        let (out, sent) = ask(1000, summary);
+        assert_eq!(out.search_warnings, ["Bing Web: HTTP 429", "The assistant read only the first 48 KB of 66 KB of search results"]);
+        assert!(sent.contains("0700: ") && !sent.contains("0750: "));
+        let (out, sent) = ask(700, summary);
+        assert_eq!(out.search_warnings, ["Bing Web: HTTP 429"]);
+        assert!(sent.contains("0001: ") && sent.contains("0700: "), "all of it is sent");
+        let (out, _) = ask(1, &summary[..30]);
+        assert!(out.reply_text.starts_with("Captured 1 search result(s). The model's answer broke off"), "{}", out.reply_text);
     }
 }

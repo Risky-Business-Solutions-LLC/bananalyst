@@ -441,7 +441,8 @@ impl App {
                     if r.lost_focus() {
                         let name = buf.clone();
                         self.renaming = None;
-                        self.actions.push(Action::RenameCase(name));
+                        // First: the click that ended it may have been on New Case.
+                        self.actions.insert(0, Action::RenameCase(name));
                     }
                 }
                 None => {
@@ -539,8 +540,11 @@ impl App {
                     continue;
                 }
                 let h = health.iter().find(|(k, _)| *k == &s.source || k.starts_with(&format!("{}:", s.source))).map(|(_, h)| h.clone());
+                let refusal = self.proxy_refusal(l.as_ref());
                 let (text, color) = if case.settings.quiet_mode && s.contacts_target {
                     ("blocked (Quiet mode)".to_string(), p.text_muted)
+                } else if refusal.is_some() {
+                    ("blocked (proxy)".to_string(), p.text_muted)
                 } else {
                     match h {
                         Some(SourceHealth::Ok) => ("ok".into(), p.text),
@@ -554,7 +558,7 @@ impl App {
                     ui.label(RichText::new(text).color(c(color)));
                 })
                 .response
-                .on_hover_text(&s.contact_note);
+                .on_hover_text(refusal.as_deref().unwrap_or(&s.contact_note));
             }
             let enabled = self.tools.enabled_count();
             ui.horizontal(|ui| {
@@ -595,6 +599,9 @@ impl App {
                 }
             } else if doc.is_sample {
                 ui.label(muted("Sample case".into())).on_hover_text("Built-in fictional case. Use Case > Save a Copy to keep edits.");
+            } else if let Some((_, error)) = &doc.save_failed {
+                ui.label(RichText::new(format!("{} Not saved", icon::WARNING)).color(c(p.risk)))
+                    .on_hover_text(format!("{}\n{error}\nBananalyst keeps trying. Case > Save a Copy\u{2026} saves it somewhere else.", doc.path.display()));
             } else {
                 let saved = if doc.dirty { "Saving\u{2026}" } else { "Saved" };
                 ui.label(muted(saved.into())).on_hover_text(doc.path.display().to_string());
@@ -812,7 +819,8 @@ impl App {
             return;
         }
         let p = self.pal;
-        egui::Area::new(egui::Id::new("toasts")).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
+        // Above an open dialog, which may be what the message is about.
+        egui::Area::new(egui::Id::new("toasts")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
             for (m, _, tone) in self.toasts.iter().rev().take(3) {
                 let stroke = if *tone == Tone::Problem { c(p.risk) } else { c(p.border_strong) };
                 egui::Frame::new()
@@ -853,12 +861,13 @@ impl eframe::App for App {
         self.canvas.reduce_motion = self.prefs.reduce_motion;
         self.poll_background();
         self.maintain_doc_safeguards();
+        self.tell_about_kept_copy();
         self.refresh_watch();
         self.shortcuts(&ctx);
         if self.pending_startup_update_check && self.frames >= 4 && self.busy.is_none() && self.dialog.is_none() {
             self.pending_startup_update_check = false;
             if !self.quiet() {
-                self.start_update_check(false, &ctx);
+                self.start_update_check(false);
             }
         }
         self.record_window_bounds(&ctx, false);
@@ -1000,16 +1009,17 @@ impl eframe::App for App {
 
         if ctx.input(|i| i.viewport().close_requested()) {
             self.record_window_bounds(&ctx, true);
-            self.flush_save();
-            self.release_current_lock();
+            if self.ready_to_quit() {
+                self.release_current_lock();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint();
+            }
         }
         if self.engine.running() > 0 || self.busy.is_some() || self.canvas.animating || !self.canvas.recent.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if let Some(d) = &self.doc {
-            if d.dirty && !d.saving {
-                let wait = Duration::from_millis(820).saturating_sub(d.changed_at.elapsed());
-                ctx.request_repaint_after(wait.max(Duration::from_millis(20)));
-            }
+        } else if let Some(wait) = self.doc.as_ref().and_then(|d| d.autosave_in()) {
+            ctx.request_repaint_after(wait + Duration::from_millis(20));
         }
         self.frames += 1;
         if let Some(path) = self.demo.screenshot.clone() {
@@ -1028,6 +1038,10 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_on_exit();
     }
 }
 

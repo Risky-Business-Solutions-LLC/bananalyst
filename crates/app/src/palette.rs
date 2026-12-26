@@ -113,7 +113,7 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
                 continue;
             }
             let usable: Vec<ItemRef> = selected.iter().filter(|e| bananalyst_core::model::accepts_item(&s.accepts, e.kind, &e.value)).map(|e| ItemRef::Entity(e.id)).collect();
-            if app.quiet() && s.contacts_target {
+            if (app.quiet() && s.contacts_target) || app.proxy_refusal(l.as_ref()).is_some() {
                 continue;
             }
             let kinds: Vec<&str> = s.accepts.iter().map(|k| k.label()).collect();

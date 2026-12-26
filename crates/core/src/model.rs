@@ -11,11 +11,14 @@
 //! fields, and files from later versions keep loading here (unknown enum
 //! variants fall back to an `Other` value where that is safe).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::util::{add_decimals, compare_decimals};
 
 pub type Id = Uuid;
 
@@ -629,6 +632,12 @@ pub mod rel {
     pub const CONTROLS: &str = "controls";
     pub const OWNS: &str = "owns";
     pub const SENT_FUNDS: &str = "sent_funds";
+    /// A payment in a transaction that failed: no money moved.
+    pub const ATTEMPTED_PAYMENT: &str = "attempted_payment";
+    /// A transfer of nothing, as fraudsters send to get a look-alike address
+    /// into somebody's history.
+    pub const ZERO_VALUE_TRANSFER: &str = "zero_value_transfer";
+    pub const CONTRACT_CALL: &str = "contract_call";
 
     /// Plain-language label for a relationship kind.
     pub fn label(kind: &str) -> String {
@@ -644,6 +653,9 @@ pub mod rel {
             CONTACT_EMAIL => "contact email".into(),
             CONTACT_PHONE => "contact phone".into(),
             SENT_FUNDS => "sent funds to".into(),
+            ATTEMPTED_PAYMENT => "attempted payment to".into(),
+            ZERO_VALUE_TRANSFER => "zero-value transfer to".into(),
+            CONTRACT_CALL => "called contract".into(),
             other => other.replace('_', " "),
         }
     }
@@ -697,6 +709,20 @@ pub struct Relationship {
     pub created_at: DateTime<Utc>,
 }
 
+/// The property of a link between an address and a transaction that names one
+/// part of its amount, and the party on the other side: "500 USDC to <address>".
+pub const AMOUNT_PART: &str = "amount.part";
+
+/// The property of a link that says when, as a year or month, for sources that
+/// know no day: "2018".
+pub const PERIOD: &str = "period";
+
+/// The number in such a part, and the rest of it: the asset and the other party.
+fn amount_part(p: &Property) -> Option<(&str, &str)> {
+    let part = p.value.split_once(' ').filter(|_| p.key == AMOUNT_PART);
+    part.filter(|(number, _)| compare_decimals(number, "0").is_some())
+}
+
 impl Relationship {
     pub fn new(kind: &str, from: Id, to: Id, provenance: Provenance) -> Relationship {
         Relationship {
@@ -723,6 +749,80 @@ impl Relationship {
 
     pub fn ai_generated(&self) -> bool {
         self.provenance.first().map(Provenance::is_ai).unwrap_or(false)
+    }
+
+    /// Whether this link states the same fact as another one of its kind
+    /// between the same two items. Money paid on another day, or another sum,
+    /// is another payment. One transaction happens at one time, and when an
+    /// amount names its parts, another list may show other parts of it.
+    pub fn same_fact(&self, other: &Relationship, in_transaction: bool) -> bool {
+        let in_parts = |r: &Relationship| r.properties.iter().any(|p| amount_part(p).is_some());
+        let period = |r: &Relationship| r.properties.iter().find(|p| p.key == PERIOD).map(|p| p.value.clone());
+        match (&self.amount, &other.amount) {
+            (Some(a), Some(b)) if in_transaction => a == b || (a.asset == b.asset && (in_parts(self) || in_parts(other))),
+            (a, b) => a == b && self.occurred_at == other.occurred_at && period(self) == period(other),
+        }
+    }
+
+    /// Take over what another account of the same fact says. What moved in a
+    /// transaction is the sum of its parts, and a part that two accounts show
+    /// counts once.
+    pub fn learn(&mut self, amount: Option<Amount>, at: Option<DateTime<Utc>>, properties: Vec<Property>) {
+        if at.is_some() && (self.occurred_at.is_none() || self.amount.is_none()) {
+            self.occurred_at = at;
+        }
+        for new in properties {
+            let known = self.properties.iter_mut().find(|p| match (amount_part(p), amount_part(&new)) {
+                (Some((_, what)), Some((_, other))) => what == other,
+                _ => p.key == new.key && p.value == new.value,
+            });
+            match known {
+                Some(p) => {
+                    if let (Some((old, _)), Some((more, _))) = (amount_part(p), amount_part(&new)) {
+                        if compare_decimals(more, old) == Some(Ordering::Greater) {
+                            *p = new;
+                        }
+                    }
+                }
+                None => self.properties.push(new),
+            }
+        }
+        if let Some(mut amount) = amount {
+            let parts = self.properties.iter().filter_map(amount_part).map(|(n, _)| n.to_string());
+            if let Some(sum) = parts.reduce(|a, b| add_decimals(&a, &b).unwrap_or(a)) {
+                amount.value = sum;
+            }
+            self.amount = Some(amount);
+        }
+    }
+
+    /// Take over everything that another link holds that states the same fact.
+    pub fn absorb(&mut self, other: Relationship) {
+        self.learn(other.amount, other.occurred_at, other.properties);
+        for p in other.provenance {
+            if !self.provenance.iter().any(|x| x.id == p.id) {
+                self.provenance.push(p);
+            }
+        }
+        let notes = other.notes.trim();
+        if !notes.is_empty() && !self.notes.contains(notes) {
+            if !self.notes.trim().is_empty() {
+                self.notes.push_str("\n\n");
+            }
+            self.notes.push_str(notes);
+        }
+        if self.review.status == ReviewStatus::Unreviewed {
+            self.review = other.review;
+        }
+        if self.graded_by.is_none() && other.graded_by.is_some() {
+            (self.grading, self.graded_by, self.graded_at) = (other.grading, other.graded_by, other.graded_at);
+        }
+        if self.graded_by.is_none() {
+            self.suggested_grading = self.suggested_grading.or(other.suggested_grading);
+        }
+        self.valid_from = self.valid_from.or(other.valid_from);
+        self.valid_until = self.valid_until.or(other.valid_until);
+        self.weight = self.weight.or(other.weight);
     }
 }
 

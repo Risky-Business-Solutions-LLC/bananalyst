@@ -126,7 +126,7 @@ fn no_brreg_parses_real_equinor_enhet_and_roller_fixtures() {
     assert_eq!(parse_no_orgnr("Equinor"), None);
 
     let input = RunInput::new(None, EntityKind::CompanyNumber, "923609016");
-    let ds = brreg_enhet_parse(&fixture_json("no_brreg_enhet.json"), &input);
+    let ds = brreg_enhet_parse(&fixture_json("no_brreg_enhet.json"), &input, &[]);
     assert!(has_entity(&ds, EntityKind::Organisation, "EQUINOR ASA"));
     assert!(has_entity(&ds, EntityKind::Location, "STAVANGER"));
     assert!(has_entity(&ds, EntityKind::Domain, "equinor.com"));
@@ -148,7 +148,7 @@ fn no_brreg_parses_real_equinor_enhet_and_roller_fixtures() {
     let out = NorwayBrreg::new().run_one(&input, &net).unwrap();
     assert_eq!(out.evidence.len(), 2);
     assert!(has_entity(&out.results, EntityKind::Person, "Anders Opedal"));
-    assert!(brreg_enhet_parse(&json!({}), &input).is_empty());
+    assert!(brreg_enhet_parse(&json!({}), &input, &[]).is_empty());
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn uk_companies_house_parses_company_officers_psc_and_enforces_key() {
         ]
     });
 
-    let c = uk_ch_company_parse(&company_v, &input);
+    let c = uk_ch_company_parse(&company_v, &input, &[]);
     assert!(has_entity(&c, EntityKind::Organisation, "TESCO PLC"));
     assert!(has_entity(&c, EntityKind::Location, "Welwyn Garden City"));
     let o = uk_ch_officers_parse(&off_v, "TESCO PLC");
@@ -215,7 +215,7 @@ fn uk_companies_house_parses_company_officers_psc_and_enforces_key() {
     assert!(has_prop(&p, "uk_ch.natures_of_control", "25-to-50-percent"));
 
     // Negative controls.
-    assert!(uk_ch_company_parse(&json!({}), &input).is_empty());
+    assert!(uk_ch_company_parse(&json!({}), &input, &[]).is_empty());
     assert!(uk_ch_officers_parse(&json!({}), "X").is_empty());
     assert!(uk_ch_psc_parse(&json!({}), "X").is_empty());
 }
@@ -225,6 +225,8 @@ fn gfw_vessels_parses_identity_flag_owners_and_enforces_token() {
     assert_eq!(normalize_vessel_query("IMO 9074729"), "9074729");
     assert_eq!(normalize_vessel_query("MMSI 353136000"), "353136000");
     assert_eq!(normalize_vessel_query("EVER GIVEN"), "EVER GIVEN");
+    assert_eq!(normalize_vessel_query("EVER GIVEN (IMO 9811000)"), "9811000");
+    assert_eq!(normalize_vessel_query("IMOGENE 7"), "IMOGENE 7");
 
     let input = RunInput::new(None, EntityKind::Vessel, "IMO 9074729");
     assert!(GlobalFishingWatch::new().run_one(&input, &Net::offline()).is_err());
@@ -240,8 +242,10 @@ fn gfw_vessels_parses_identity_flag_owners_and_enforces_token() {
                 "transmissionDateFrom": "2020-01-15T00:00:00Z",
                 "transmissionDateTo": "2026-11-01T12:00:00Z"
             }],
-            "registryInfo": [{
-                "shiptypes": ["CARGO"]
+            "registryInfo": [],
+            "combinedSourcesInfo": [{
+                "vesselId": "1",
+                "shiptypes": [{"name": "CARGO", "source": "AIS", "yearFrom": 2020, "yearTo": 2026}]
             }],
             "registryOwners": [{
                 "name": "NORTHERN MARITIME SHIPPING SA",
@@ -250,12 +254,14 @@ fn gfw_vessels_parses_identity_flag_owners_and_enforces_token() {
             }]
         }]
     });
-    let ds = gfw_vessels_parse(&v, &input, 5);
+    let (ds, note) = gfw_vessels_parse(&v, &input, 5);
+    assert_eq!(note, None);
     assert!(has_prop(&ds, "vessel.name", "ARCTIC EXPLORER"));
+    assert!(has_prop(&ds, "vessel.types", "CARGO"));
     assert!(has_entity(&ds, EntityKind::Vessel, "353136000"));
     assert!(has_entity(&ds, EntityKind::Location, "PAN"));
     assert!(has_entity(&ds, EntityKind::Organisation, "NORTHERN MARITIME SHIPPING SA"));
-    assert!(gfw_vessels_parse(&json!({"entries": []}), &input, 5).is_empty());
+    assert_eq!(gfw_vessels_parse(&json!({"entries": []}), &input, 5), (vec![], None));
 }
 
 #[test]

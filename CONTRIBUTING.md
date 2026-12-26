@@ -17,6 +17,8 @@ files, and standalone protocol plugins follow [`PLUGIN_PROTOCOL.md`](PLUGIN_PROT
 * Declare `contacts_target: true` whenever a tool sends packets directly to a target domain, IP, or
   mail server (so **Quiet mode** blocks it automatically).
 * Keep active/intrusive tools disabled by default (`enabled_by_default: false`).
+* Add `proxy` (or `offline`) only after watching the tool's connections and seeing that none goes
+  around the proxy. Without it the tool is blocked in cases that use Tor or a proxy.
 * Add a sanitised, fictional sample output fixture in `crates/core/tests/fixtures/tools/` and a
   parser test in `crates/core/tests/tools.rs`.
 

@@ -242,12 +242,33 @@ pub struct LookupInfo {
     pub group: String,
     pub accepts: Vec<EntityKind>,
     pub contacts_target: bool,
+    /// Why the case's proxy stops it, if it does.
+    pub proxy_refusal: Option<String>,
     pub auto_run: bool,
     /// True when `split_email_lookups` is on and this multi-kind lookup should
     /// skip `Email` items during batch *Run all suitable lookups* (`occrp-aleph`).
     pub skip_email_auto_run: bool,
     pub needs_key: bool,
     pub tip: String,
+}
+
+impl LookupInfo {
+    /// Why it cannot run in this case now, if it cannot.
+    fn blocked(&self, quiet: bool) -> Option<&str> {
+        if quiet && self.contacts_target {
+            Some("Blocked: Quiet mode is on and this lookup contacts the target.")
+        } else {
+            self.proxy_refusal.as_deref()
+        }
+    }
+
+    /// Whether "Run all suitable lookups" runs it on one of these items.
+    fn runs_in_batch(&self, quiet: bool, mut items: impl Iterator<Item = (EntityKind, String)>) -> bool {
+        self.auto_run
+            && !self.needs_key
+            && self.blocked(quiet).is_none()
+            && items.any(|(k, v)| !(self.skip_email_auto_run && k == EntityKind::Email) && accepts_item(&self.accepts, k, &v))
+    }
 }
 
 /// What a drawn node stands for.
@@ -460,15 +481,8 @@ pub fn lookup_list(case: &Case, ui: &mut egui::Ui, items: &[ItemRef], quiet: boo
         ui.label(RichText::new("No lookup accepts these items yet.").small().color(c(p.text_muted)));
         return;
     }
-    let runnable = suitable
-        .iter()
-        .filter(|l| {
-            l.auto_run
-                && !l.needs_key
-                && !(quiet && l.contacts_target)
-                && ents.iter().any(|e| !(l.skip_email_auto_run && e.kind == EntityKind::Email) && accepts_item(&l.accepts, e.kind, &e.value))
-        })
-        .count();
+    let runnable = suitable.iter().filter(|l| l.runs_in_batch(quiet, ents.iter().map(|e| (e.kind, e.value.clone())))).count();
+    let stopped_by_proxy = suitable.iter().any(|l| l.proxy_refusal.is_some());
     if ui
         .add_enabled(runnable > 0, egui::Button::new(RichText::new(format!("{} Run all suitable lookups ({runnable})", icon::LIGHTNING)).strong()))
         .on_hover_text("Run every lookup and tool that accepts these items and is allowed now")
@@ -489,7 +503,7 @@ pub fn lookup_list(case: &Case, ui: &mut egui::Ui, items: &[ItemRef], quiet: boo
         let row = |ui: &mut egui::Ui| {
             for l in list {
                 let usable: Vec<ItemRef> = ents.iter().filter(|e| accepts_item(&l.accepts, e.kind, &e.value)).map(|e| ItemRef::Entity(e.id)).collect();
-                let blocked = quiet && l.contacts_target;
+                let blocked = l.blocked(quiet);
                 let name = shorten(&l.name, 30);
                 let label = if l.contacts_target {
                     format!("{} {name} ({}) \u{2014} contacts target", icon::WARNING_CIRCLE, usable.len())
@@ -498,8 +512,8 @@ pub fn lookup_list(case: &Case, ui: &mut egui::Ui, items: &[ItemRef], quiet: boo
                 } else {
                     format!("{} {name} ({})", icon::PLAY, usable.len())
                 };
-                let r = ui.add_enabled(!blocked, egui::Button::new(label)).on_hover_text(&l.tip);
-                let r = if blocked { r.on_disabled_hover_text("Blocked: Quiet mode is on and this lookup contacts the target.") } else { r };
+                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(label)).on_hover_text(&l.tip);
+                let r = if let Some(why) = blocked { r.on_disabled_hover_text(why) } else { r };
                 if r.clicked() {
                     acts.push(Action::RunLookup(l.id.clone(), usable));
                     ui.close();
@@ -515,24 +529,20 @@ pub fn lookup_list(case: &Case, ui: &mut egui::Ui, items: &[ItemRef], quiet: boo
     if quiet {
         ui.label(RichText::new(format!("{} Quiet mode is on: lookups that contact the target are blocked.", icon::EAR_SLASH)).small().color(c(p.text_muted)));
     }
+    if stopped_by_proxy {
+        let through = case.settings.proxy_url.as_deref().map(bananalyst_core::net::proxy_name).unwrap_or_default();
+        ui.label(RichText::new(format!("{} This case uses {through}: lookups that cannot go through it are blocked.", icon::SHIELD_CHECK)).small().color(c(p.text_muted)));
+    }
 }
 
 /// "Run all suitable lookups" on its own, for the top of menus.
 pub fn run_all_button(case: &Case, ui: &mut egui::Ui, items: &[ItemRef], quiet: bool, acts: &mut Vec<Action>, lookups: &[LookupInfo]) {
     let ents: Vec<(EntityKind, String)> = items.iter().filter_map(|i| if let ItemRef::Entity(id) = i { case.entity(*id).map(|e| (e.kind, e.value.clone())) } else { None }).collect();
-    let runnable = lookups
-        .iter()
-        .filter(|l| {
-            l.auto_run
-                && !l.needs_key
-                && !(quiet && l.contacts_target)
-                && ents.iter().any(|(k, v)| !(l.skip_email_auto_run && *k == EntityKind::Email) && accepts_item(&l.accepts, *k, v))
-        })
-        .count();
+    let runnable = lookups.iter().filter(|l| l.runs_in_batch(quiet, ents.iter().cloned())).count();
     let r = ui
         .add_enabled(runnable > 0, egui::Button::new(RichText::new(format!("{} Run all suitable lookups ({runnable})", icon::LIGHTNING)).strong()))
         .on_hover_text("Run every lookup and tool that accepts these items and is allowed now")
-        .on_disabled_hover_text("No lookup accepts these items, or Quiet mode blocks them all");
+        .on_disabled_hover_text("No lookup accepts these items, or Quiet mode or the case's proxy blocks them all");
     if r.clicked() {
         acts.push(Action::RunAll(items.to_vec()));
         ui.close();

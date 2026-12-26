@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::names::{number_in_name, own_name, same_name, same_organisation, settle, unsettled_note, Found};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -76,12 +77,18 @@ impl Default for Gleif {
     }
 }
 
-/// One GLEIF record as an organisation draft (without links).
-pub fn gleif_record(rec: &Value) -> Option<Draft> {
+fn gleif_name(rec: &Value) -> &str {
+    rec["attributes"]["entity"]["legalName"]["name"].as_str().unwrap_or_default()
+}
+
+/// One GLEIF record as an organisation draft (without links). `names` are the
+/// names in the same answer: entities that share one stay apart.
+pub fn gleif_record(rec: &Value, names: &[&str]) -> Option<Draft> {
     let a = &rec["attributes"];
     let lei = a["lei"].as_str().or(rec["id"].as_str())?;
-    let name = a["entity"]["legalName"]["name"].as_str().unwrap_or(lei);
-    let mut d = Draft::entity(EntityKind::Organisation, name).prop("lei", lei).prop("source", "GLEIF");
+    let name = Some(gleif_name(rec)).filter(|n| !n.is_empty()).unwrap_or(lei);
+    let item = own_name(name, &format!("LEI {lei}"), names, same_organisation);
+    let mut d = Draft::entity(EntityKind::Organisation, &item).prop("lei", lei).prop("source", "GLEIF");
     let addr = &a["entity"]["legalAddress"];
     let lines: Vec<&str> = addr["addressLines"].as_array().map(|l| l.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
     let full = [lines.join(", "), addr["postalCode"].as_str().unwrap_or("").into(), addr["city"].as_str().unwrap_or("").into(), addr["country"].as_str().unwrap_or("").into()]
@@ -126,7 +133,7 @@ impl Lookup for Gleif {
         let accept = "application/vnd.api+json";
         let mut out = LookupOutput::default();
         let value = input.value.trim();
-        let lei = if crate::detect::lei_valid(value) { Some(value.to_string()) } else { None };
+        let lei = [Some(value), number_in_name(value, "LEI ")].into_iter().flatten().find(|l| crate::detect::lei_valid(l)).map(str::to_string);
         let url = match (&lei, input.kind) {
             (Some(l), _) => format!("{base}/{l}"),
             (None, EntityKind::CompanyNumber) => format!("{base}?filter[entity.registeredAs]={}&page[size]={}", encode_component(value), result_limit().clamp(1, 20)),
@@ -139,12 +146,23 @@ impl Lookup for Gleif {
         }
         let v = parse_json(&r, "GLEIF")?;
         let ev = out.add_evidence(RawEvidence::from_http("GLEIF records", &r));
-        let records = gleif_records(&v);
-        // With an LEI (or a single match) the input is that entity: add its
-        // details to it and follow parents and children.
-        let single = records.len() == 1;
+        // With an LEI or a company number, a single record is the input's own.
+        // A search by name also finds longer names, so there only the one
+        // record with the same name counts. Then its details are added to the
+        // input, and its parents and children are followed.
+        let by_name = lei.is_none() && input.kind != EntityKind::CompanyNumber;
+        let (records, single) = match settle(gleif_records(&v), |r| !by_name || same_organisation(gleif_name(r), value)) {
+            Found::One(rec) => (vec![rec], true),
+            Found::Unsettled { candidates, same } => {
+                if by_name && !candidates.is_empty() {
+                    out.notes.push(unsettled_note("GLEIF", value, same, candidates.len(), candidates.len()));
+                }
+                (candidates, false)
+            }
+        };
+        let names: Vec<&str> = records.iter().map(gleif_name).collect();
         for rec in &records {
-            let Some(d) = gleif_record(rec) else { continue };
+            let Some(d) = gleif_record(rec, &names) else { continue };
             let lei_of = rec["attributes"]["lei"].as_str().unwrap_or("").to_string();
             if single {
                 if let ProposedItem::Entity { properties, value: org_name, .. } = &d.item {
@@ -178,8 +196,10 @@ impl Lookup for Gleif {
                         }
                         let Ok(v2) = parse_json(&r2, "GLEIF") else { continue };
                         let ev2 = out.add_evidence(RawEvidence::from_http(&format!("GLEIF {rel_name}"), &r2));
-                        for rec2 in gleif_records(&v2).iter().take(result_limit()) {
-                            if let Some(d2) = gleif_record(rec2) {
+                        let related = gleif_records(&v2);
+                        let names: Vec<&str> = related.iter().map(gleif_name).collect();
+                        for rec2 in related.iter().take(result_limit()) {
+                            if let Some(d2) = gleif_record(rec2, &names) {
                                 // The parent is linked from the input; a child links to it.
                                 let d2 = match dir {
                                     Direction::Outgoing => d2.link(kind, Direction::Incoming, input_ref(input)),
@@ -233,9 +253,13 @@ impl Default for OpenSanctions {
     }
 }
 
-/// Matches from an OpenSanctions search response.
+/// Matches from an OpenSanctions search response. A name alone does not make
+/// someone the person on a list, so every match is an item of its own, also
+/// when it carries the searched name.
 pub fn opensanctions_matches(v: &Value, input: &RunInput) -> Vec<Draft> {
     let mut out = Vec::new();
+    let mut taken = vec![input.value.as_str()];
+    taken.extend(v["results"].as_array().into_iter().flatten().filter_map(|m| m["caption"].as_str()));
     for m in v["results"].as_array().into_iter().flatten() {
         let Some(id) = m["id"].as_str() else { continue };
         let caption = m["caption"].as_str().unwrap_or(id);
@@ -247,7 +271,7 @@ pub fn opensanctions_matches(v: &Value, input: &RunInput) -> Vec<Draft> {
         };
         let datasets: Vec<&str> = m["datasets"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
         let topics: Vec<&str> = m["properties"]["topics"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
-        let mut d = Draft::entity(kind, caption)
+        let mut d = Draft::entity(kind, &own_name(caption, &format!("OpenSanctions {id}"), &taken, same_name(kind)))
             .prop("opensanctions.id", id)
             .prop("opensanctions.schema", schema)
             .prop("opensanctions.datasets", &datasets.join(", "))
@@ -490,7 +514,7 @@ mod tests {
             "entity": {"legalName": {"name": "Sample Holding SE"}, "legalAddress": {"addressLines": ["1 Sample Street"], "city": "Frankfurt", "country": "DE", "postalCode": "60311"},
                        "jurisdiction": "DE", "status": "ACTIVE"}, "registration": {"status": "ISSUED"}}}]});
         let recs = gleif_records(&v);
-        let d = gleif_record(&recs[0]).unwrap();
+        let d = gleif_record(&recs[0], &[]).unwrap();
         match d.item {
             ProposedItem::Entity { value, properties, .. } => {
                 assert_eq!(value, "Sample Holding SE");

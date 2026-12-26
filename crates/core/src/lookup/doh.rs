@@ -21,6 +21,7 @@ use crate::model::{EntityKind, RunInput};
 use crate::net::Net;
 
 pub const ID: &str = "dns-doh";
+pub const NAME: &str = "DNS via DNS-over-HTTPS resolver";
 pub const DEFAULT_RESOLVER: &str = "https://dns.quad9.net/dns-query";
 /// Shown wherever this lookup is offered (wording agreed with the analyst).
 pub const NOTE: &str = "Your IP is hidden, but the target's name servers may still see the query.";
@@ -34,7 +35,7 @@ impl DohLookup {
         DohLookup {
             spec: LookupSpec {
                 id: ID.into(),
-                name: "DNS via DNS-over-HTTPS resolver".into(),
+                name: NAME.into(),
                 version: "1".into(),
                 description: "The same records as DNS, asked through the case's DNS-over-HTTPS resolver.".into(),
                 accepts: vec![EntityKind::Domain, EntityKind::IpAddress],

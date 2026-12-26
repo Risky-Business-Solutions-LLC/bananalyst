@@ -16,17 +16,20 @@ pub mod cyber;
 pub mod dns;
 pub mod doh;
 pub mod identity;
+pub mod names;
 pub mod offline;
 pub mod open_intel;
 pub mod rdap;
 pub mod sources;
 pub mod threat_intel;
+mod transfers;
 pub mod tron_sol;
 pub mod us_disclosures;
 pub mod wayback;
 
+use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -201,6 +204,28 @@ pub trait Lookup: Send + Sync {
     fn needs_api_key(&self) -> bool {
         false
     }
+    /// Why this lookup may not run in a case whose traffic goes through
+    /// `proxy`, in words for the analyst. None when everything it sends goes
+    /// through the proxy (as with [`Net`]), or when it sends nothing at all.
+    /// A lookup that sends anything by another way must say no here and call
+    /// [`case_proxy`] before it starts.
+    fn refuses_proxy(&self, _proxy: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The proxy of the open case, if it has one. An error when this lookup
+/// cannot be sent through it: running it anyway would show the analyst's own
+/// address.
+pub fn case_proxy(lookup: &dyn Lookup, net: &Net) -> Result<Option<String>, String> {
+    if let Some(why) = net.proxy_fault() {
+        return Err(why);
+    }
+    let proxy = net.proxy_url();
+    match proxy.as_deref().and_then(|p| lookup.refuses_proxy(p)) {
+        Some(why) => Err(why),
+        None => Ok(proxy),
+    }
 }
 
 /// The input as an entity reference for links.
@@ -302,9 +327,24 @@ impl Registry {
     }
 }
 
+/// Run a lookup on one input. A panic inside it (say, on an answer nobody
+/// expected) becomes an error for this input: one bad answer must never end
+/// the app, or leave a run that never finishes.
+pub fn run_guarded(lookup: &dyn Lookup, input: &RunInput, net: &Net) -> Result<LookupOutput, String> {
+    crate::util::guarded("this lookup", || lookup.run_one(input, net))
+}
+
 pub enum JobEvent {
     Finished { run_id: Id, output: LookupOutput },
     Failed { run_id: Id, message: String },
+}
+
+impl JobEvent {
+    pub fn run_id(&self) -> Id {
+        match self {
+            JobEvent::Finished { run_id, .. } | JobEvent::Failed { run_id, .. } => *run_id,
+        }
+    }
 }
 
 /// Runs lookups in the background on a thread pool sized to the CPU.
@@ -314,7 +354,7 @@ pub struct Engine {
     tx: Sender<JobEvent>,
     rx: Receiver<JobEvent>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
-    running: Arc<std::sync::atomic::AtomicUsize>,
+    running: Arc<Mutex<HashSet<Id>>>,
 }
 
 impl Engine {
@@ -327,7 +367,7 @@ impl Engine {
             .build()
             .expect("thread pool");
         let (tx, rx) = channel();
-        Engine { pool, net, tx, rx, notify: None, running: Arc::new(Default::default()) }
+        Engine { pool, net, tx, rx, notify: None, running: Arc::default() }
     }
 
     /// Called (from a worker thread) whenever a job finishes, e.g. to wake the UI.
@@ -336,7 +376,13 @@ impl Engine {
     }
 
     pub fn running(&self) -> usize {
-        self.running.load(std::sync::atomic::Ordering::SeqCst)
+        self.running.lock().expect("running lock").len()
+    }
+
+    /// The runs whose results are still to come. A run leaves this list only
+    /// after its event can be polled.
+    pub fn running_ids(&self) -> HashSet<Id> {
+        self.running.lock().expect("running lock").clone()
     }
 
     /// Start a run. Built-in lookups share the I/O thread pool; external CLI
@@ -347,7 +393,7 @@ impl Engine {
         let (net, tx, notify, running) = (self.net.clone(), self.tx.clone(), self.notify.clone(), self.running.clone());
         let limit = ticket.result_limit;
         let is_external = ticket.lookup_id.starts_with("tool:") || ticket.lookup_id.starts_with("plugin:");
-        running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        running.lock().expect("running lock").insert(ticket.run_id);
         let job = move || {
             let parts: Vec<(String, Result<LookupOutput, String>)> = if is_external {
                 ticket
@@ -355,7 +401,7 @@ impl Engine {
                     .iter()
                     .map(|i| {
                         LIMIT.with(|l| l.set(limit));
-                        (i.value.clone(), lookup.run_one(i, &net))
+                        (i.value.clone(), run_guarded(lookup.as_ref(), i, &net))
                     })
                     .collect()
             } else {
@@ -364,7 +410,7 @@ impl Engine {
                     .par_iter()
                     .map(|i| {
                         LIMIT.with(|l| l.set(limit));
-                        (i.value.clone(), lookup.run_one(i, &net))
+                        (i.value.clone(), run_guarded(lookup.as_ref(), i, &net))
                     })
                     .collect()
             };
@@ -383,7 +429,7 @@ impl Engine {
                 JobEvent::Finished { run_id: ticket.run_id, output: out }
             };
             let _ = tx.send(event);
-            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            running.lock().expect("running lock").remove(&ticket.run_id);
             if let Some(n) = notify {
                 n();
             }

@@ -74,6 +74,8 @@ standards and library documentation are listed; no commercial product was studie
 | ThreatFox API | abuse.ch ThreatFox | <https://threatfox.abuse.ch/api/> |
 | mempool.space API | Bitcoin REST API | <https://mempool.space/docs/api/rest> |
 | Blockscout API | Explorer REST API v2 (eth.blockscout.com) | <https://docs.blockscout.com/devs/apis/rest> |
+| USDT contracts | Token contracts published by Tether | <https://tether.to/en/supported-protocols/> |
+| USDC contracts | Token contracts published by Circle | <https://developers.circle.com/stablecoins/usdc-contract-addresses> |
 | Common-input heuristic | S. Nakamoto, "Bitcoin: A Peer-to-Peer Electronic Cash System", 2008, section 10 (Privacy) | <https://bitcoin.org/bitcoin.pdf> |
 | RFC 4180 | CSV format | <https://www.rfc-editor.org/info/rfc4180/> |
 | PDF 1.4 | Adobe PDF Reference, third edition (file structure, Type 1 standard fonts) | <https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/pdfreference1.4.pdf> |

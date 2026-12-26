@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use super::cyber::parse_asn;
 use super::identity::clean_http_url;
+use super::names::{own_name, same_name, same_organisation, settle, unsettled_note, Found};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -155,7 +156,9 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_utf8(s: &str) -> String {
+/// Undo percent-encoding. Works on bytes, so text with other scripts next to
+/// a `%` is kept as it is. A `%` that starts no valid pair stays a `%`.
+pub(super) fn percent_decode_utf8(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -222,22 +225,25 @@ pub fn littlesis_search_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec
     let me = input_ref(input);
     let mut out = Vec::new();
     let mut top: Option<(u64, EntityKind, String)> = None;
+    let names: Vec<&str> = items.iter().filter_map(|i| non_empty(&i["attributes"], "name")).collect();
 
     for item in items.iter().take(limit.clamp(1, 5)) {
         let attrs = &item["attributes"];
         let Some(name) = non_empty(attrs, "name") else { continue };
         let id = item["id"].as_u64().or_else(|| attrs["id"].as_u64());
         let kind = littlesis_kind(non_empty(attrs, "primary_ext").unwrap_or("Org"));
-        let ent_ref = EntityRef::Key { kind, value: name.to_string() };
+        let mark = id.map(|i| format!("LittleSis {i}")).unwrap_or_default();
+        let own = own_name(name, &mark, &names, same_name(kind));
+        let ent_ref = EntityRef::Key { kind, value: own.clone() };
 
-        let mut d = Draft::entity(kind, name)
+        let mut d = Draft::entity(kind, &own)
             .link("possible_match", Direction::Incoming, me.clone())
             .prop("source", "LittleSis")
             .quote(&format!("LittleSis: {name}"));
         if let Some(eid) = id {
             d = d.prop("littlesis.id", &eid.to_string());
             if top.is_none() {
-                top = Some((eid, kind, name.to_string()));
+                top = Some((eid, kind, own.clone()));
             }
         }
         if let Some(blurb) = non_empty(attrs, "blurb") {
@@ -290,44 +296,72 @@ pub fn littlesis_search_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec
     (out, top)
 }
 
-pub fn littlesis_rels_parse(v: &Value, anchor_kind: EntityKind, anchor_name: &str, limit: usize) -> Vec<Draft> {
-    let Some(items) = v["data"].as_array() else { return Vec::new() };
-    let anchor_ref = EntityRef::Key { kind: anchor_kind, value: anchor_name.to_string() };
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    for rel in items.iter().take(limit.clamp(1, 20)) {
+/// The relationships of one LittleSis entity, and whether it has more than
+/// these. A relationship goes from its first party ("entity" in the answer) to
+/// its second ("related"), and the anchor can be either of them.
+pub fn littlesis_rels_parse(v: &Value, anchor: &(u64, EntityKind, String), limit: usize) -> (Vec<Draft>, bool) {
+    struct Party<'a> {
+        attrs: &'a Value,
+        id: u64,
+        kind: EntityKind,
+        name: String,
+        direction: Direction,
+    }
+    let (anchor_id, anchor_kind, anchor_name) = anchor;
+    let mut parties: Vec<Party> = Vec::new();
+    for rel in v["data"].as_array().into_iter().flatten() {
         let attrs = &rel["attributes"];
-        let Some(rel_url) = non_empty(rel, "related") else { continue };
-        let Some((rkind, rname)) = littlesis_rel_from_url(rel_url) else { continue };
-        let cat = attrs["category_id"].as_u64().unwrap_or(12);
-        let link = littlesis_category_link(cat);
-        if !seen.insert((rkind, rname.to_ascii_lowercase(), link)) {
-            continue;
-        }
-        let desc = non_empty(attrs, "description")
-            .or_else(|| non_empty(attrs, "description1"))
+        let (Some(first), Some(second)) = (attrs["entity1_id"].as_u64(), attrs["entity2_id"].as_u64()) else { continue };
+        let (id, url, direction) = match (first == *anchor_id, second == *anchor_id) {
+            (true, false) => (second, "related", Direction::Incoming),
+            (false, true) => (first, "entity", Direction::Outgoing),
+            _ => continue,
+        };
+        let Some((kind, name)) = non_empty(rel, url).and_then(littlesis_rel_from_url) else { continue };
+        parties.push(Party { attrs, id, kind, name, direction });
+    }
+    let limit = limit.clamp(1, 20);
+    let more = parties.len() > limit || v["meta"]["pageCount"].as_u64().is_some_and(|n| n > 1);
+    parties.truncate(limit);
+
+    // Two parties of one name stay two items.
+    let mut named: Vec<(u64, &str)> = parties.iter().map(|p| (p.id, p.name.as_str())).chain([(*anchor_id, anchor_name.as_str())]).collect();
+    named.sort();
+    named.dedup();
+    let names: Vec<&str> = named.into_iter().map(|(_, name)| name).collect();
+
+    let anchor_ref = EntityRef::Key { kind: *anchor_kind, value: anchor_name.clone() };
+    let mut out = Vec::new();
+    for p in &parties {
+        let link = littlesis_category_link(p.attrs["category_id"].as_u64().unwrap_or(12));
+        let desc = non_empty(p.attrs, "description")
+            .or_else(|| non_empty(p.attrs, "description1"))
             .unwrap_or(link);
-        let mut d = Draft::entity(rkind, &rname)
-            .link(link, Direction::Incoming, anchor_ref.clone())
+        let mut d = Draft::entity(p.kind, &own_name(&p.name, &format!("LittleSis {}", p.id), &names, same_name(p.kind)))
+            .link(link, p.direction, anchor_ref.clone())
+            .prop("littlesis.id", &p.id.to_string())
             .prop("littlesis.relationship", &crate::util::shorten(desc, 200))
             .prop("source", "LittleSis")
             .quote(&crate::util::shorten(desc, 220));
-        if let Some(sd) = non_empty(attrs, "start_date") {
-            d = set_occurred_at(d, sd);
-        }
-        if let Some(amt) = attrs["amount"].as_i64().filter(|&a| a > 0) {
-            let cur = non_empty(attrs, "currency").unwrap_or("USD");
-            if let ProposedItem::Entity { links, .. } = &mut d.item {
-                if let Some(l) = links.last_mut() {
+        let start = non_empty(p.attrs, "start_date").unwrap_or("");
+        d = set_occurred_at(d, start);
+        if let ProposedItem::Entity { links, .. } = &mut d.item {
+            if let Some(l) = links.last_mut() {
+                // "2018-06-00" is June 2018, and "2018-00-00" the year.
+                if !start.is_empty() && !is_iso_date(start) {
+                    l.properties.push((PERIOD.into(), start.trim_end_matches("-00").to_string()));
+                }
+                if let Some(amt) = p.attrs["amount"].as_i64().filter(|&a| a > 0) {
                     l.properties.push(("amount.value".into(), amt.to_string()));
-                    l.properties.push(("amount.asset".into(), cur.to_string()));
+                    l.properties.push(("amount.asset".into(), non_empty(p.attrs, "currency").unwrap_or("USD").to_ascii_uppercase()));
                 }
             }
         }
-        out.push(d);
+        if !out.contains(&d) {
+            out.push(d);
+        }
     }
-    out
+    (out, more)
 }
 
 impl Lookup for LittleSis {
@@ -352,15 +386,18 @@ impl Lookup for LittleSis {
         for d in drafts {
             out.results.push(d.evidence(ev));
         }
-        if let Some((eid, kind, name)) = top {
+        if let Some(anchor) = top {
+            let (eid, _, name) = &anchor;
             let rurl = format!("https://littlesis.org/api/entities/{eid}/relationships?page=1");
             if let Ok(rr) = net.get(&self.spec.source, &rurl, "application/json", self.spec.min_interval) {
                 if rr.status == 200 {
                     if let Ok(rv) = parse_json(&rr, "LittleSis relationships") {
                         let ev2 = out.add_evidence(RawEvidence::from_http(&format!("LittleSis relationships for {name} (#{eid})"), &rr));
-                        for d in littlesis_rels_parse(&rv, kind, &name, result_limit()) {
-                            out.results.push(d.evidence(ev2));
+                        let (drafts, more) = littlesis_rels_parse(&rv, &anchor, result_limit());
+                        if more {
+                            out.notes.push(format!("LittleSis lists more relationships of {name} than the {} added here: https://littlesis.org/entities/{eid}", drafts.len()));
                         }
+                        out.results.extend(drafts.into_iter().map(|d| d.evidence(ev2)));
                     }
                 }
             }
@@ -404,15 +441,67 @@ impl Default for PeeringDb {
     }
 }
 
-pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft> {
-    let Some(items) = v["data"].as_array() else { return Vec::new() };
+/// The networks one operator runs, as PeeringDB lists them.
+struct PeeringDbOperator<'a> {
+    /// Networks of one operator share its organisation number.
+    org_id: Option<u64>,
+    networks: Vec<(u64, &'a Value)>,
+}
+
+/// Networks, and a note when a search by name did not settle whose they are.
+/// The search finds every network whose name contains the searched one, so an
+/// operator is taken for the searched organisation only when a network of its
+/// carries the same name and no other operator's does.
+pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec<Draft>, Option<String>) {
     let me = input_ref(input);
     let mut out = Vec::new();
+    let mut note = None;
 
-    for rec in items.iter().take(limit.clamp(1, 5)) {
+    let mut operators: Vec<PeeringDbOperator> = Vec::new();
+    for rec in v["data"].as_array().into_iter().flatten() {
         let Some(asn) = rec["asn"].as_u64() else { continue };
+        let org_id = rec["org_id"].as_u64();
+        match operators.iter_mut().find(|o| org_id.is_some() && o.org_id == org_id) {
+            Some(o) => o.networks.push((asn, rec)),
+            None => operators.push(PeeringDbOperator { org_id, networks: vec![(asn, rec)] }),
+        }
+    }
+    let by_name = input.kind == EntityKind::Organisation && parse_asn(&input.value).is_none();
+    let mut owner: Vec<(&str, u64)> = Vec::new();
+    if by_name {
+        let is_same = |o: &PeeringDbOperator| {
+            o.networks.iter().any(|(_, rec)| ["name", "name_long", "aka"].iter().any(|k| non_empty(rec, k).is_some_and(|n| same_organisation(n, &input.value))))
+        };
+        match settle(operators, is_same) {
+            Found::One(o) => operators = vec![o],
+            Found::Unsettled { candidates, same } => {
+                let listed = candidates.len().min(limit.clamp(1, 5));
+                if listed > 0 {
+                    note = Some(unsettled_note("PeeringDB", input.value.trim(), same, listed, candidates.len()));
+                }
+                operators = candidates;
+                owner = operators.iter().map(|o| (non_empty(o.networks[0].1, "name").unwrap_or(""), o.networks[0].0)).collect();
+            }
+        }
+    }
+    let names: Vec<&str> = owner.iter().map(|o| o.0).collect();
+    let networks = operators.iter().enumerate().flat_map(|(i, o)| o.networks.iter().map(move |n| (i, n.0, n.1)));
+
+    for (i, asn, rec) in networks.take(limit.clamp(1, 5)) {
         let asn_str = format!("AS{asn}");
         let name = non_empty(rec, "name").unwrap_or(&asn_str);
+        // Not certain to be the searched organisation: an item of its own.
+        let operator = owner.get(i).map(|(operator, first_asn)| {
+            let operator = if operator.is_empty() { asn_str.as_str() } else { operator };
+            let item = own_name(operator, &format!("AS{first_asn}"), &names, same_organisation);
+            out.push(
+                Draft::entity(EntityKind::Organisation, &item)
+                    .link("possible_match", Direction::Incoming, me.clone())
+                    .prop("source", "PeeringDB")
+                    .quote(&format!("PeeringDB operator of {asn_str}: {operator}")),
+            );
+            EntityRef::Key { kind: EntityKind::Organisation, value: item }
+        });
 
         let mut props = vec![
             ("peeringdb.asn".into(), asn_str.clone()),
@@ -457,9 +546,10 @@ pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dra
             );
             EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() }
         } else {
+            let operator = operator.unwrap_or_else(|| me.clone());
             let mut net_d = Draft::entity(EntityKind::Network, &asn_str)
                 .label(&format!("{asn_str} ({name})"))
-                .link("operates_asn", Direction::Incoming, me.clone())
+                .link("operates_asn", Direction::Incoming, operator.clone())
                 .prop("network.type", "ASN")
                 .prop("source", "PeeringDB")
                 .quote(&format!("PeeringDB: {asn_str} — {name}"));
@@ -467,7 +557,7 @@ pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dra
                 net_d = net_d.prop(&k, &val);
             }
             out.push(net_d);
-            me.clone()
+            operator
         };
 
         if let Some(web) = non_empty(rec, "website").and_then(|u| clean_http_url(u, true)) {
@@ -485,7 +575,7 @@ pub fn peeringdb_net_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Dra
             }
         }
     }
-    out
+    (out, note)
 }
 
 impl Lookup for PeeringDb {
@@ -509,9 +599,9 @@ impl Lookup for PeeringDb {
         let v = parse_json(&r, "PeeringDB")?;
         let mut out = LookupOutput::default();
         let ev = out.add_evidence(RawEvidence::from_http(&format!("PeeringDB lookup for {q}"), &r));
-        for d in peeringdb_net_parse(&v, input, result_limit()) {
-            out.results.push(d.evidence(ev));
-        }
+        let (drafts, note) = peeringdb_net_parse(&v, input, result_limit());
+        out.results.extend(drafts.into_iter().map(|d| d.evidence(ev)));
+        out.notes.extend(note);
         if out.results.is_empty() {
             out.notes.push("PeeringDB returned no matching network records.".into());
         }

@@ -645,6 +645,7 @@ impl Case {
             "verified_count": audit.verified_count,
             "dropped_count": audit.dropped_count,
             "duration_ms": audit.duration_ms,
+            "evidence_read": audit.read,
             "prompt": audit.prompt_text,
             "response": audit.raw_response,
         }))
@@ -679,7 +680,10 @@ impl Case {
             suggested_grading: None,
             graded_by: None,
             graded_at: None,
-            notes: format!("AI transcript ({} verified, {} dropped)", audit.verified_count, audit.dropped_count),
+            notes: std::iter::once(format!("AI transcript ({} verified, {} dropped).", audit.verified_count, audit.dropped_count))
+                .chain(audit.read_notices())
+                .collect::<Vec<_>>()
+                .join(" "),
             from_cache: false,
         };
         let ev_id = self.add_evidence(ev, payload);
@@ -698,6 +702,7 @@ impl Case {
                 "verified_count": audit.verified_count,
                 "dropped_count": audit.dropped_count,
                 "duration_ms": audit.duration_ms,
+                "evidence_read": audit.read,
             }),
         );
         ev_id
@@ -785,7 +790,7 @@ impl Case {
             status: RunStatus::Finished,
             evidence_ids: vec![out.evidence_id],
             results,
-            notes: vec![
+            notes: [
                 format!("ai_provider={}", out.audit.provider),
                 format!("ai_model={}", out.audit.model),
                 format!("ai_prompt_sha256={}", out.audit.prompt_sha256),
@@ -793,7 +798,10 @@ impl Case {
                     "{} verified proposal(s); {} dropped (quote not found verbatim in evidence)",
                     out.audit.verified_count, out.dropped_unverified
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(out.audit.read_notices())
+            .collect(),
         };
         let run_id = run.id;
         let count = run.results.len();
@@ -897,10 +905,11 @@ impl Case {
         );
         prov.evidence_ids = vec![out.evidence_id];
         prov.raw_sha256 = Some(orig_sha.clone());
+        let part = out.audit.read.iter().find_map(|read| read.part()).map(|part| format!(" of {part}")).unwrap_or_default();
         let ev = Evidence {
             id: new_id(),
             kind: EvidenceKind::AiOutput,
-            title: format!("AI translation ({} to {}): {}", out.source_language, out.target_language, orig_title),
+            title: format!("AI translation{part} ({} to {}): {}", out.source_language, out.target_language, orig_title),
             source_id: Some(source_id),
             sha256: String::new(),
             size: 0,
@@ -919,9 +928,10 @@ impl Case {
             graded_by: None,
             graded_at: None,
             notes: format!(
-                "AI-generated translation of evidence {} (SHA-256 {}). Original bytes are untouched.{}",
+                "AI-generated translation of evidence {} (SHA-256 {}). Original bytes are untouched.{}{}",
                 out.evidence_id,
                 orig_sha,
+                out.audit.read_notices().map(|notice| format!(" {notice}")).collect::<String>(),
                 if out.notes.is_empty() { String::new() } else { format!(" Notes: {}", out.notes.join("; ")) }
             ),
             from_cache: false,
@@ -1738,11 +1748,20 @@ impl Case {
     }
 
     pub fn fail_run(&mut self, run_id: Id, message: &str) {
-        if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
-            run.status = RunStatus::Failed { message: message.to_string() };
-            run.finished_at = Some(Utc::now());
-        }
+        let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) else { return };
+        run.status = RunStatus::Failed { message: message.to_string() };
+        run.finished_at = Some(Utc::now());
         self.log_system("lookup_failed", json!({"run_id": run_id, "error": message}));
+    }
+
+    /// Lookups that had not finished when the case was closed will never do
+    /// so, except those in `still_running`: mark them, instead of showing them
+    /// as running for ever.
+    pub fn end_lost_runs(&mut self, still_running: &std::collections::HashSet<Id>) {
+        let lost: Vec<Id> = self.runs.iter().filter(|r| r.status == RunStatus::Running && !still_running.contains(&r.id)).map(|r| r.id).collect();
+        for id in lost {
+            self.fail_run(id, "the case was closed before this lookup finished. Run it again to get its results");
+        }
     }
 
     fn run_provenance(&self, idx: usize) -> Provenance {
@@ -1925,43 +1944,37 @@ impl Case {
 
     fn upsert_relationship(&mut self, kind: &str, from: Id, to: Id, props: &[(String, String)], prov: Provenance, suggested: Option<Grading>) {
         let pid = prov.id;
-        let r = match self.relationships.iter_mut().find(|r| r.kind == kind && r.from == from && r.to == to) {
+        let mut new = Relationship::new(kind, from, to, prov);
+        new.suggested_grading = suggested;
+        // Amounts and times go into the link's own fields (for the Timeline
+        // and Money Flow views).
+        let given = |key: &str| props.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        new.amount = given("amount.value").map(|value| Amount { value, asset: given("amount.asset").unwrap_or_default() });
+        new.occurred_at = given("occurred_at").and_then(|v| DateTime::parse_from_rfc3339(&v).ok()).map(|t| t.with_timezone(&Utc));
+        let own_field = |key: &str| matches!(key, "amount.value" | "amount.asset") || (key == "occurred_at" && new.occurred_at.is_some());
+        new.properties = props.iter().filter(|(k, _)| !own_field(k)).map(|(k, v)| Property { key: k.clone(), value: v.clone(), from: Some(pid) }).collect();
+
+        let in_transaction = self.is_transaction(from) || self.is_transaction(to);
+        let known = self
+            .relationships
+            .iter_mut()
+            .filter(|r| r.kind == kind && r.from == from && r.to == to)
+            // A link without an amount says the same, only less of it.
+            .filter(|r| r.same_fact(&new, in_transaction) || r.amount.is_none() || new.amount.is_none())
+            .min_by_key(|r| (r.amount != new.amount || r.occurred_at != new.occurred_at, !r.same_fact(&new, in_transaction), r.review.status == ReviewStatus::Rejected));
+        match known {
             Some(r) => {
-                if !r.provenance.iter().any(|p| p.method == prov.method) {
-                    r.provenance.push(prov);
+                if r.provenance.iter().any(|p| p.method == new.provenance[0].method) {
+                    new.provenance.clear();
                 }
-                r
+                r.absorb(new);
             }
-            None => {
-                self.push_relationship(Relationship::new(kind, from, to, prov));
-                self.relationships.last_mut().expect("pushed")
-            }
-        };
-        if r.graded_by.is_none() && r.suggested_grading.is_none() {
-            r.suggested_grading = suggested;
+            None => self.push_relationship(new),
         }
-        for (k, v) in props {
-            // Amounts and times of transfers go into the link's own fields
-            // (for the Timeline and Money Flow views).
-            match k.as_str() {
-                "amount.value" => {
-                    let asset = props.iter().find(|(k, _)| k == "amount.asset").map(|(_, a)| a.clone()).unwrap_or_default();
-                    r.amount = Some(Amount { value: v.clone(), asset });
-                    continue;
-                }
-                "amount.asset" => continue,
-                "occurred_at" => {
-                    if let Ok(t) = DateTime::parse_from_rfc3339(v) {
-                        r.occurred_at = Some(t.with_timezone(&Utc));
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            if !r.properties.iter().any(|p| &p.key == k && &p.value == v) {
-                r.properties.push(Property { key: k.clone(), value: v.clone(), from: Some(pid) });
-            }
-        }
+    }
+
+    pub(crate) fn is_transaction(&self, id: Id) -> bool {
+        self.entity(id).is_some_and(|e| e.kind == EntityKind::Transaction)
     }
 
     pub fn pending_results(&self) -> usize {
@@ -2156,10 +2169,13 @@ impl Case {
             }
         }
 
-        // 3. Remap sources.
+        // 3. Remap sources. One that both cases have stays one.
         let mut source_map: HashMap<Id, Id> = HashMap::new();
         for s in &other.sources {
-            let sid = self.source_for(s.kind, &s.name, &s.reference);
+            let sid = self.source_for(s.kind, &s.reference, &s.name);
+            if let Some(source) = self.sources.iter_mut().find(|x| x.id == sid) {
+                source.suggested_grade = source.suggested_grade.or(s.suggested_grade);
+            }
             source_map.insert(s.id, sid);
         }
 
@@ -2291,9 +2307,10 @@ impl Case {
             }
         }
 
-        // 6. Merge relationships (deduplicating identical (from, to, kind, occurred_at, amount)).
+        // 6. Merge relationships (those that state the same fact become one).
         let mut rel_map: HashMap<Id, Id> = HashMap::new();
         let mut relationships_added = 0usize;
+        let own_links = self.relationships.len();
         for r in &other.relationships {
             if r.review.status == ReviewStatus::Rejected {
                 continue;
@@ -2310,34 +2327,27 @@ impl Case {
             }
             remapped_provs.push(make_merge_prov());
 
-            if let Some(existing_idx) = self.relationships.iter().position(|x| {
+            let in_transaction = self.is_transaction(from) || self.is_transaction(to);
+            let mut cloned = Relationship { id: new_id(), from, to, provenance: remapped_provs, ..r.clone() };
+            for prop in &mut cloned.properties {
+                prop.from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
+            }
+            let existing = self.relationships[..own_links].iter_mut().find(|x| {
                 x.review.status != ReviewStatus::Rejected
                     && x.from == from
                     && x.to == to
                     && x.kind == r.kind
-                    && x.occurred_at == r.occurred_at
-                    && x.amount == r.amount
-            }) {
-                let existing = &mut self.relationships[existing_idx];
-                for prop in &r.properties {
-                    let mapped_from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
-                    if !existing.properties.iter().any(|p| p.key == prop.key && p.value == prop.value) {
-                        existing.properties.push(Property { key: prop.key.clone(), value: prop.value.clone(), from: mapped_from });
-                    }
+                    && x.same_fact(r, in_transaction)
+            });
+            if let Some(existing) = existing {
+                let notes = r.notes.trim();
+                if !notes.is_empty() {
+                    cloned.notes = if existing.notes.contains(notes) { String::new() } else { format!("[From {source_label}] {notes}") };
                 }
-                existing.provenance.extend(remapped_provs);
                 rel_map.insert(r.id, existing.id);
+                existing.absorb(cloned);
             } else {
-                let mut cloned = r.clone();
-                let old_id = cloned.id;
-                cloned.id = new_id();
-                cloned.from = from;
-                cloned.to = to;
-                cloned.provenance = remapped_provs;
-                for prop in &mut cloned.properties {
-                    prop.from = prop.from.and_then(|pid| prov_id_map.get(&pid).copied());
-                }
-                rel_map.insert(old_id, cloned.id);
+                rel_map.insert(r.id, cloned.id);
                 self.push_relationship(cloned);
                 relationships_added += 1;
             }

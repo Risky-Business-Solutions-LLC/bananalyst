@@ -2,7 +2,7 @@
   "protocol": "bananalyst-tool/1",
   "id": "yt-dlp",
   "name": "yt-dlp (social profile & media metadata)",
-  "version": "1",
+  "version": "2",
   "description": "Reads public metadata JSON for YouTube, TikTok, Instagram and X profiles/posts (channel/uploader name, bio, follower count, upload date and linked websites) without downloading any media or scraping arbitrary websites.",
   "docs": "https://github.com/yt-dlp/yt-dlp",
   "install_hint": "pipx install yt-dlp  (or brew install yt-dlp, or press Install)",
@@ -32,6 +32,13 @@
     "default,-generic",
     "{input}"
   ],
+  "proxy": {
+    "args": [
+      "--proxy",
+      "{proxy}"
+    ],
+    "env": true
+  },
   "output": {
     "format": "builtin",
     "parser": "yt_dlp"

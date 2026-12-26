@@ -106,6 +106,16 @@ pub fn is_tor_proxy(url: &str) -> bool {
     }
 }
 
+/// What to call a proxy in a message: "Tor", or its address without the user
+/// name and password.
+pub fn proxy_name(url: &str) -> String {
+    if is_tor_proxy(url) {
+        "Tor".into()
+    } else {
+        format!("the proxy {}", redact_proxy_url(url))
+    }
+}
+
 /// Resolver that skips local DNS completely for `socks5h://` proxies (such as
 /// Tor), ensuring hostnames are resolved strictly on the proxy side.
 #[derive(Debug, Default)]
@@ -430,12 +440,14 @@ pub fn has_secret_header(headers: &[(&str, &str)]) -> bool {
     })
 }
 
+/// The client for AI services on the internet. A long answer may take as long
+/// as it needs, as long as something keeps arriving.
 fn build_ai_cloud_agent(proxy_url: Option<&str>, user_agent: &str) -> Result<ureq::Agent, String> {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(180)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(300)))
         .http_status_as_error(false)
         .max_redirects(0)
         .https_only(true)
@@ -539,15 +551,17 @@ pub struct Net {
     agent: RwLock<ureq::Agent>,
     auth_agent: RwLock<ureq::Agent>,
     ai_agent: RwLock<ureq::Agent>,
-    limiter: RateLimiter,
+    limiter: Arc<RateLimiter>,
     cache: Mutex<HashMap<String, CachedResponse>>,
-    health: Mutex<HashMap<String, SourceHealth>>,
+    health: Arc<Mutex<HashMap<String, SourceHealth>>>,
     /// When false, nothing is sent over the network (used by tests).
     online: bool,
     /// DNS-over-HTTPS resolver for the open case.
     doh: Mutex<String>,
     /// Active proxy URL (if configured for the open case).
     proxy_url: Mutex<Option<String>>,
+    /// Why nothing may be sent: the proxy of the case cannot be used.
+    proxy_fault: Mutex<Option<String>>,
 }
 
 impl Net {
@@ -559,32 +573,62 @@ impl Net {
             agent: RwLock::new(agent),
             auth_agent: RwLock::new(auth_agent),
             ai_agent: RwLock::new(ai_agent),
-            limiter: RateLimiter::default(),
+            limiter: Arc::default(),
             cache: Mutex::new(HashMap::new()),
-            health: Mutex::new(HashMap::new()),
+            health: Arc::default(),
             online: true,
             doh: Mutex::new(crate::lookup::doh::DEFAULT_RESOLVER.to_string()),
             proxy_url: Mutex::new(None),
+            proxy_fault: Mutex::new(None),
         })
+    }
+
+    /// A client for the case that is opened next. Work that is still running
+    /// or waiting keeps this one, with the proxy of the case it belongs to.
+    /// The pauses between requests to a source and what is known about the
+    /// state of the sources are shared.
+    pub fn for_next_case(&self) -> Arc<Net> {
+        let mut next = Arc::try_unwrap(Net::new()).ok().expect("fresh Arc");
+        next.limiter = self.limiter.clone();
+        next.health = self.health.clone();
+        next.online = self.online;
+        Arc::new(next)
     }
 
     /// Reconfigure the active HTTP client for a case's outbound proxy and
     /// User-Agent profile. Applies immediately to all subsequent requests.
+    /// With a proxy that cannot be used, nothing is sent any more: sending
+    /// without it would show the analyst's own address.
     pub fn configure(&self, proxy_url: Option<&str>, user_agent: &str) -> Result<(), String> {
         let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let ua = if user_agent.trim().is_empty() { USER_AGENT } else { user_agent.trim() };
-        let new_agent = build_agent(clean_proxy.as_deref(), ua)?;
-        let new_auth_agent = build_auth_lookup_agent(clean_proxy.as_deref(), ua)?;
-        let new_ai_agent = build_ai_cloud_agent(clean_proxy.as_deref(), ua)?;
-        *self.agent.write().expect("agent lock") = new_agent;
-        *self.auth_agent.write().expect("auth agent lock") = new_auth_agent;
-        *self.ai_agent.write().expect("ai agent lock") = new_ai_agent;
+        let build = |p: Option<&str>| Ok::<_, String>((build_agent(p, ua)?, build_auth_lookup_agent(p, ua)?, build_ai_cloud_agent(p, ua)?));
+        let built = build(clean_proxy.as_deref());
+        *self.proxy_fault.lock().expect("proxy lock") =
+            built.as_ref().err().map(|e| format!("the proxy of this case cannot be used ({e}), so nothing is sent. Correct it in Settings > This Case"));
         *self.proxy_url.lock().expect("proxy lock") = clean_proxy;
+        let (agent, auth_agent, ai_agent) = built?;
+        *self.agent.write().expect("agent lock") = agent;
+        *self.auth_agent.write().expect("auth agent lock") = auth_agent;
+        *self.ai_agent.write().expect("ai agent lock") = ai_agent;
         Ok(())
     }
 
     pub fn proxy_url(&self) -> Option<String> {
         self.proxy_url.lock().expect("proxy lock").clone()
+    }
+
+    /// Why nothing may be sent at the moment, if the proxy of the case cannot
+    /// be used.
+    pub fn proxy_fault(&self) -> Option<String> {
+        self.proxy_fault.lock().expect("proxy lock").clone()
+    }
+
+    fn may_send(&self) -> Result<(), NetError> {
+        if !self.online {
+            return Err(NetError::Refused("network access is disabled".into()));
+        }
+        self.proxy_fault().map_or(Ok(()), |why| Err(NetError::Refused(why)))
     }
 
     fn agent(&self) -> ureq::Agent {
@@ -595,7 +639,7 @@ impl Net {
         self.auth_agent.read().expect("auth agent lock").clone()
     }
 
-    fn ai_agent(&self) -> ureq::Agent {
+    pub(crate) fn ai_agent(&self) -> ureq::Agent {
         self.ai_agent.read().expect("ai agent lock").clone()
     }
 
@@ -674,9 +718,7 @@ impl Net {
 
     /// Fetch without the cache (used by Capture, which always wants a fresh copy).
     pub fn fetch(&self, source: &str, url: &str, accept: &str, interval: Duration, max_bytes: u64) -> Result<HttpResponse, NetError> {
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         let parsed: ureq::http::Uri = url.parse().map_err(|_| NetError::Refused(format!("not a valid URL: {url}")))?;
         match parsed.scheme_str() {
             Some("http") | Some("https") => {}
@@ -750,9 +792,7 @@ impl Net {
                 truncated: false,
             });
         }
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         self.limiter.wait(source, interval);
         let retrieved_at = Utc::now();
         let client = if keyed { self.auth_agent() } else { self.agent() };
@@ -794,9 +834,7 @@ impl Net {
                 truncated: false,
             });
         }
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         self.limiter.wait(source, interval);
         let retrieved_at = Utc::now();
         let client = if keyed { self.auth_agent() } else { self.agent() };
@@ -816,9 +854,7 @@ impl Net {
     /// `max_redirects(0)`) so API requests honor the case's configured proxy
     /// without exposing Bearer keys over cleartext HTTP or following redirects.
     pub fn ai_request(&self, method_post: bool, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<(u16, String), NetError> {
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         let parsed: ureq::http::Uri = url.parse().map_err(|_| NetError::Refused(format!("not a valid URL: {url}")))?;
         if parsed.scheme_str() != Some("https") {
             return Err(NetError::Refused("non-loopback AI endpoints must use https://".into()));
@@ -858,9 +894,7 @@ impl Net {
     ) -> Result<(u16, String), NetError> {
         use std::io::BufRead;
         use std::sync::atomic::Ordering;
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         let parsed: ureq::http::Uri = url.parse().map_err(|_| NetError::Refused(format!("not a valid URL: {url}")))?;
         if parsed.scheme_str() != Some("https") {
             return Err(NetError::Refused("non-loopback AI endpoints must use https://".into()));
@@ -883,7 +917,9 @@ impl Net {
             if n == 0 {
                 break;
             }
-            on_line(&line);
+            if (200..=299).contains(&status) {
+                on_line(&line);
+            }
             all.push_str(&line);
         }
         Ok((status, all))
@@ -927,9 +963,7 @@ impl Net {
 
     /// POST bytes (used for RFC 3161 time-stamp requests).
     pub fn post(&self, source: &str, url: &str, content_type: &str, body: &[u8], interval: Duration) -> Result<(u16, Vec<u8>), NetError> {
-        if !self.online {
-            return Err(NetError::Refused("network access is disabled".into()));
-        }
+        self.may_send()?;
         self.limiter.wait(source, interval);
         let mut resp = self
             .agent()
@@ -973,6 +1007,28 @@ mod tests {
         let other = Instant::now();
         rl.wait("y", Duration::from_millis(40));
         assert!(other.elapsed() < Duration::from_millis(30));
+    }
+
+    #[test]
+    fn the_next_case_gets_a_client_of_its_own() {
+        const TOR: &str = "socks5h://127.0.0.1:9050";
+        let first = Net::offline();
+        first.configure(Some(TOR), USER_AGENT).unwrap();
+        first.set_doh_url("https://doh.example/dns-query");
+        let cached = CachedResponse { status: 200, headers: vec![], body: b"{}".to_vec(), final_url: "https://a.example/".into(), retrieved_at: Utc::now() };
+        first.seed_cache(HashMap::from([("GET https://a.example/".to_string(), cached)]));
+        let get = |net: &Net| net.get("a", "https://a.example/", "*/*", Duration::ZERO).map(|r| r.from_cache);
+
+        let next = first.for_next_case();
+        assert_eq!((next.proxy_url(), next.doh_url()), (None, crate::lookup::doh::DEFAULT_RESOLVER.to_string()));
+        assert!(get(&next).is_err() && get(&first).unwrap(), "answers stay with their case");
+        next.configure(None, USER_AGENT).unwrap();
+        assert_eq!(first.proxy_url().as_deref(), Some(TOR), "work of the first case keeps its proxy");
+        // The pause between requests to one source counts across cases.
+        first.limiter.wait("a", Duration::from_millis(80));
+        let start = Instant::now();
+        next.limiter.wait("a", Duration::ZERO);
+        assert!(start.elapsed() >= Duration::from_millis(60));
     }
 
     #[test]

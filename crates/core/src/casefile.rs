@@ -65,6 +65,7 @@ use rand::RngCore;
 use zeroize::Zeroizing;
 
 use crate::case::Case;
+use crate::model::Id;
 use crate::util::sha256_raw;
 
 const MAGIC: &[u8; 8] = b"BNNLCASE";
@@ -663,17 +664,28 @@ fn write_atomic(bytes: &[u8], path: &Path) -> Result<(), CaseFileError> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = put_in_place(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Give a new file the place of an old one, in one step. Windows can refuse
+/// this while another program has one of them open, such as a virus scanner or
+/// a program that syncs the folder, so it gets a second to finish.
+fn put_in_place(new: &Path, old: &Path) -> std::io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match std::fs::rename(new, old) {
+            // Access denied, sharing violation, lock violation.
+            Err(e) if cfg!(windows) && tries > 0 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Write a plain case atomically.
@@ -748,6 +760,57 @@ pub fn create_backup(path: &Path) -> Result<std::path::PathBuf, CaseFileError> {
     let bak = backup_path(path);
     write_atomic(&bytes, &bak)?;
     Ok(bak)
+}
+
+/// Encrypt the readable backups of a case that has just been protected, with
+/// the key of the case: the `.bak` next to it, and ones in the same folder
+/// that still carry a name the case had before. Returns each backup that was
+/// readable, with the reason when it still is.
+pub fn protect_backups(path: &Path, case_id: Id, key: &CaseKey) -> Vec<(std::path::PathBuf, Result<(), CaseFileError>)> {
+    let own = backup_path(path);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut found = vec![own.clone()];
+    if let Ok(files) = std::fs::read_dir(dir) {
+        found.extend(files.flatten().map(|f| f.path()).filter(|p| *p != own && p.to_string_lossy().ends_with(".bcase.bak") && plain_case_id(p) == Some(case_id)));
+    }
+    let encrypt = |bak: &Path| -> Result<bool, CaseFileError> {
+        let bytes = Zeroizing::new(std::fs::read(bak)?);
+        if is_encrypted(&bytes) {
+            return Ok(false);
+        }
+        save_to_path(&open_plain(&bytes)?, key, bak)?;
+        Ok(true)
+    };
+    found
+        .into_iter()
+        .filter(|bak| bak.exists())
+        .filter_map(|bak| match encrypt(&bak) {
+            Ok(false) => None,
+            Ok(true) => Some((bak, Ok(()))),
+            Err(e) => Some((bak, Err(e))),
+        })
+        .collect()
+}
+
+/// The id of the case in a plain case file, read without its evidence.
+fn plain_case_id(path: &Path) -> Option<Id> {
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    struct OnlyId {
+        id: Id,
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    // Container: marker, version, SHA-256, length. Then the payload: marker,
+    // length of the case data, case data.
+    let mut head = [0u8; 8 + 2 + 32 + 8 + 8 + 8];
+    file.read_exact(&mut head).ok()?;
+    if &head[..8] != PLAIN_MAGIC || &head[50..58] != PAYLOAD_MAGIC {
+        return None;
+    }
+    let len = u64::from_le_bytes(head[58..].try_into().ok()?);
+    let mut json = Zeroizing::new(Vec::new());
+    file.take(len.min(MAX_JSON_BYTES)).read_to_end(&mut json).ok()?;
+    serde_json::from_slice::<OnlyId>(&json).ok().map(|c| c.id)
 }
 
 /// Lock files older than this (in seconds) are treated as stale from a prior crash.

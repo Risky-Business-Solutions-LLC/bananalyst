@@ -2,7 +2,7 @@
   "protocol": "bananalyst-tool/1",
   "id": "maigret",
   "name": "Maigret",
-  "version": "1",
+  "version": "2",
   "description": "Finds accounts with a username on many websites and reads public profile details. Results are possible accounts: check each profile.",
   "docs": "https://github.com/soxoj/maigret",
   "install_hint": "pipx install maigret  (or press Install: own environment, all dependencies)",
@@ -22,6 +22,12 @@
     "--timeout",
     "15"
   ],
+  "proxy": {
+    "args": [
+      "--proxy",
+      "{proxy}"
+    ]
+  },
   "output": {
     "format": "builtin",
     "parser": "maigret"

@@ -7,7 +7,7 @@
 //! records an undo checkpoint first.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -21,11 +21,12 @@ use bananalyst_core::lookup::{Engine, JobEvent, Lookup, Registry};
 use bananalyst_core::model::*;
 use bananalyst_core::net::Net;
 use bananalyst_core::theme::Palette;
+use bananalyst_core::util::guarded;
 use bananalyst_core::{bundle, plugin};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use crate::canvas::{self, LookupInfo};
-use crate::dialogs::Dialog;
+use crate::dialogs::{Answer, Dialog};
 use crate::prefs::{self, Prefs};
 use crate::style;
 use crate::{assistant, palette, plugins, queue, table, views};
@@ -153,6 +154,28 @@ impl SelectTool {
     ];
 }
 
+/// A text box of the Inspector whose text goes into the case when the analyst
+/// leaves the box.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TextBox {
+    Notes(ItemRef),
+    LinkLabel(Id),
+}
+
+/// What was typed in such a box and is not in the case yet.
+pub struct Typed {
+    pub text: String,
+    /// The last frame in which the cursor was in the box.
+    pub frame: u64,
+}
+
+/// Why the open case is not in its file.
+enum Unsaved {
+    /// Another program changed the file.
+    ChangedOnDisk(PathBuf),
+    Failed(String),
+}
+
 /// How a case is stored on disk.
 #[derive(Clone)]
 pub enum Protection {
@@ -162,7 +185,18 @@ pub enum Protection {
     Key(CaseKey),
 }
 
+/// Write a case to a file, encrypted if it is protected.
+fn write_to(case: &Case, protection: &Protection, path: &Path) -> Result<(), String> {
+    match protection {
+        Protection::None => casefile::save_plain(case, path),
+        Protection::Key(k) => casefile::save_to_path(case, k, path),
+    }
+    .map_err(|e| e.to_string())
+}
+
 pub struct Doc {
+    /// Which opening of a case this is. Work in the background belongs to one.
+    pub opening: u64,
     pub case: Case,
     pub protection: Protection,
     pub path: PathBuf,
@@ -176,11 +210,32 @@ pub struct Doc {
     pub verified_audit_len: usize,
     pub disk_stamp: Option<casefile::DiskStamp>,
     pub external_conflict: bool,
+    /// The analyst chose the version on disk: this one goes once that is open.
+    pub reload: bool,
+    /// When and why the last save failed.
+    pub save_failed: Option<(Instant, String)>,
     pub lock_refreshed_at: Instant,
     pub external_checked_at: Instant,
 }
 
+/// A case that was open before, for work that was started in it.
+pub struct ClosedCase {
+    id: Id,
+    path: PathBuf,
+    name: String,
+    /// Lookups that had not finished yet.
+    runs: HashSet<Id>,
+}
+
+/// What came out of work that was started for one case.
+pub enum CaseWork {
+    Captured(Result<CaptureOutput, String>),
+    RenderedCaptured(Box<Result<bananalyst_core::web_capture::RenderedCaptureOutput, String>>),
+    Timestamped { evidence_id: Id, result: Result<(TimestampToken, Vec<u8>), String> },
+}
+
 struct SaveJob {
+    opening: u64,
     case: Case,
     protection: Protection,
     path: PathBuf,
@@ -189,8 +244,8 @@ struct SaveJob {
 }
 
 /// Dedicated single-threaded background writer so autosaves never freeze the
-/// UI thread. Keeps an in-flight counter so `flush_save` can wait cleanly
-/// before closing or switching cases.
+/// UI thread. Keeps an in-flight counter so that a save before closing or
+/// switching cases can wait for it.
 pub struct SaveWorker {
     tx: Sender<SaveJob>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
@@ -203,18 +258,16 @@ impl SaveWorker {
         let state = in_flight.clone();
         let _ = std::thread::Builder::new().name("case-saver".into()).spawn(move || {
             while let Ok(job) = rx.recv() {
-                let save_res = match &job.protection {
-                    Protection::None => casefile::save_plain(&job.case, &job.path),
-                    Protection::Key(k) => casefile::save_to_path(&job.case, k, &job.path),
-                };
-                let chain = job.case.audit.verify_from(job.verified_audit_len).map_err(|e| e.to_string());
+                // The window waits for every save, so a fault must not end this thread.
+                let result = guarded("saving", || write_to(&job.case, &job.protection, &job.path));
+                let chain = guarded("checking the audit log", || job.case.audit.verify_from(job.verified_audit_len).map_err(|e| e.to_string()));
                 let audit_len = job.case.audit.len();
                 let _ = bg_tx.send(Bg::Saved {
-                    path: job.path,
+                    opening: job.opening,
                     epoch: job.epoch,
                     audit_len,
                     chain,
-                    result: save_res.map_err(|e| e.to_string()),
+                    result,
                 });
                 {
                     let (lock, cvar) = &*state;
@@ -261,6 +314,24 @@ impl Doc {
     pub fn encrypted(&self) -> bool {
         matches!(self.protection, Protection::Key(_))
     }
+
+    /// Whether another program has changed the file since this window read or
+    /// wrote it.
+    fn changed_on_disk(&self) -> bool {
+        self.external_conflict || (!self.saving && matches!((self.disk_stamp, casefile::disk_stamp(&self.path)), (Some(ours), Some(now)) if ours != now))
+    }
+
+    /// How long until the next autosave, if there is something to save: shortly
+    /// after a change, and after a save that failed not before a while.
+    pub fn autosave_in(&self) -> Option<Duration> {
+        if !self.dirty || self.saving || self.is_sample || self.external_conflict {
+            return None;
+        }
+        Some(match &self.save_failed {
+            Some((at, _)) => Duration::from_secs(10).saturating_sub(at.elapsed()),
+            None => Duration::from_millis(800).saturating_sub(self.changed_at.elapsed()),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -274,6 +345,7 @@ pub enum Action {
     SaveCopy,
     RevealCase,
     CloseCase,
+    Quit,
     RenameCase(String),
     Protect,
     ChangeMasterPassphrase,
@@ -329,7 +401,6 @@ pub enum Action {
     SecondReview(ItemRef, String),
     Grade(ItemRef, Grading),
     AcceptSuggestedGrade(ItemRef),
-    Notes(ItemRef, String),
     Extract(Id),
     NewQuestion,
     NewHypothesis(Id),
@@ -388,13 +459,14 @@ pub enum Action {
     ExportSvg,
     // AI Assistant (Milestone 3B & 4)
     AiEnableLocal,
-    AiExtract(Id),
-    AiDraftClaims { evidence_ids: Vec<Id>, entity_ids: Vec<Id>, hypothesis_id: Option<Id> },
+    // The assistant reads a long text in parts, each from the byte `from` on.
+    AiExtract { evidence_id: Id, from: usize },
+    AiDraftClaims { evidence_ids: Vec<Id>, from: usize, entity_ids: Vec<Id>, hypothesis_id: Option<Id> },
     AiProposePlan {
         entity_ids: Vec<Id>,
         evidence_id: Option<Id>,
     },
-    AiTranslate { evidence_id: Id, target_language: String },
+    AiTranslate { evidence_id: Id, from: usize, target_language: String },
     AiStressTestClaim(Id),
     AiAppendStressTestToNotes,
     AiChatSend(String),
@@ -408,13 +480,11 @@ pub enum Action {
 
 pub enum Bg {
     Opened(Box<Result<(Case, Protection, PathBuf), String>>),
-    Captured(Result<CaptureOutput, String>),
-    RenderedCaptured(Box<Result<bananalyst_core::web_capture::RenderedCaptureOutput, String>>),
-    Timestamped { evidence_id: Id, result: Result<(TimestampToken, Vec<u8>), String> },
+    ForCase { opening: u64, work: CaseWork },
     AiProgress { seq: u64, progress: bananalyst_core::ai::AiProgress },
     AiFinished { seq: u64, result: Result<bananalyst_core::ai::AiOutcome, String> },
     MasterUnlocked(Result<MasterKey, String>, Option<PathBuf>),
-    Saved { path: PathBuf, epoch: u64, audit_len: usize, chain: Result<(), String>, result: Result<(), String> },
+    Saved { opening: u64, epoch: u64, audit_len: usize, chain: Result<(), String>, result: Result<(), String> },
     /// The background check of installed tools has finished.
     ToolsChecked,
     /// The analyst's own tools that had never been inspected, with what
@@ -504,6 +574,7 @@ impl DemoOpts {
 pub type ImagePreviewEntry = (String, Result<(egui::TextureHandle, [usize; 2]), String>);
 
 pub struct App {
+    pub ctx: egui::Context,
     pub demo: DemoOpts,
     pub frames: u64,
     pub prefs: Prefs,
@@ -512,6 +583,14 @@ pub struct App {
     pub engine: Engine,
     pub tools: plugins::ToolSet,
     pub doc: Option<Doc>,
+    /// The number of the latest opening of a case.
+    pub openings: u64,
+    /// Cases closed since the app started, by opening.
+    pub closed: HashMap<u64, ClosedCase>,
+    /// Results for cases that are closed at the moment. They are added when
+    /// the case is opened again, never to another one.
+    pub late_work: Vec<(u64, CaseWork)>,
+    pub late_runs: Vec<JobEvent>,
     pub view: View,
     pub selection: Vec<ItemRef>,
     pub inspector_tab: InspectorTab,
@@ -528,7 +607,8 @@ pub struct App {
     pub bg_rx: Receiver<Bg>,
     pub saver: SaveWorker,
     pub busy: Option<String>,
-    pub notes: HashMap<ItemRef, String>,
+    /// What the analyst is typing in the Inspector.
+    pub typing: HashMap<TextBox, Typed>,
     pub plugin_messages: Vec<String>,
     pub watch: HashMap<(EntityKind, String), String>,
     /// The master key for protected cases, once unlocked this session.
@@ -580,6 +660,7 @@ impl App {
         let saver = SaveWorker::new(bg_tx.clone(), cc.egui_ctx.clone());
         let pal = Palette::get(prefs.dark);
         let mut app = App {
+            ctx: cc.egui_ctx.clone(),
             demo: demo.clone(),
             frames: 0,
             prefs,
@@ -588,6 +669,10 @@ impl App {
             engine,
             tools: plugins::ToolSet::default(),
             doc: None,
+            openings: 0,
+            closed: HashMap::new(),
+            late_work: Vec::new(),
+            late_runs: Vec::new(),
             view: View::Canvas,
             selection: Vec::new(),
             inspector_tab: InspectorTab::Inspector,
@@ -604,7 +689,7 @@ impl App {
             bg_rx,
             saver,
             busy: None,
-            notes: HashMap::new(),
+            typing: HashMap::new(),
             plugin_messages: Vec::new(),
             watch: HashMap::new(),
             master: None,
@@ -810,6 +895,17 @@ impl App {
         }
     }
 
+    /// Do work in the background. Its result comes back through
+    /// [`App::poll_background`] in any case, also after a fault in the work, so
+    /// that nothing in the window waits for ever.
+    pub fn in_background<T: 'static>(&self, what: &'static str, work: impl FnOnce() -> Result<T, String> + Send + 'static, arrived: impl FnOnce(Result<T, String>) -> Bg + Send + 'static) {
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(arrived(guarded(what, work)));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn toast(&mut self, msg: impl Into<String>, tone: Tone) {
         self.toasts.push((msg.into(), Instant::now(), tone));
     }
@@ -828,6 +924,11 @@ impl App {
 
     pub fn quiet(&self) -> bool {
         self.case().map(|c| c.settings.quiet_mode).unwrap_or(false)
+    }
+
+    /// Why this lookup cannot run in the open case because of its proxy.
+    pub fn proxy_refusal(&self, l: &dyn Lookup) -> Option<String> {
+        self.case().and_then(|c| c.settings.proxy_url.as_deref()).and_then(|p| l.refuses_proxy(p))
     }
 
     /// Entities among the current selection.
@@ -893,6 +994,7 @@ impl App {
                     group: canvas::source_group(&s.source),
                     accepts: s.accepts.clone(),
                     contacts_target: s.contacts_target,
+                    proxy_refusal: self.proxy_refusal(l.as_ref()),
                     auto_run,
                     skip_email_auto_run,
                     needs_key,
@@ -915,7 +1017,9 @@ impl App {
 
     /// A new case in one click: unencrypted, auto-named, ready to paste into.
     pub fn new_case(&mut self) {
-        self.flush_save();
+        if !self.ready_to_leave(Action::NewCase) {
+            return;
+        }
         self.release_current_lock();
         let analyst = if self.prefs.analyst.trim().is_empty() { prefs::default_analyst() } else { self.prefs.analyst.clone() };
         let name = format!("Untitled case {}", chrono::Local::now().format("%Y-%m-%d %H.%M"));
@@ -932,8 +1036,10 @@ impl App {
 
     /// Open one of the built-in fictional sample cases in sandbox mode (does
     /// not touch Recent Cases or disk until the analyst chooses Save a Copy).
-    pub fn open_sample(&mut self, kind: &str) {
-        self.flush_save();
+    pub fn open_sample(&mut self, kind: &'static str) {
+        if !self.ready_to_leave(Action::OpenSample(kind)) {
+            return;
+        }
         self.release_current_lock();
         let analyst = if self.prefs.analyst.trim().is_empty() { "S.A.".to_string() } else { self.prefs.analyst.clone() };
         let case = match kind {
@@ -954,6 +1060,9 @@ impl App {
     /// Open a case file: checks for a concurrent-open lock from another
     /// Bananalyst window first unless `force` is true.
     pub fn open_path(&mut self, path: PathBuf) {
+        if let Some(doc) = &mut self.doc {
+            doc.reload = false;
+        }
         self.open_path_inner(path, false);
     }
 
@@ -966,6 +1075,10 @@ impl App {
                     return;
                 }
             }
+        }
+        // Before the file is read, because it may be the one that is open.
+        if !self.may_open(&path) {
+            return;
         }
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -995,8 +1108,15 @@ impl App {
         }
     }
 
+    /// Whether the case in this file may take the place of the open one.
+    fn may_open(&mut self, path: &Path) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.reload && d.path == path) || self.ready_to_leave(Action::OpenPath(path.to_path_buf()))
+    }
+
     fn opened(&mut self, mut case: Case, protection: Protection, path: PathBuf) {
-        self.flush_save();
+        if !self.may_open(&path) {
+            return;
+        }
         self.release_current_lock();
         case.log("case_opened", serde_json::json!({"file": path.file_name().map(|n| n.to_string_lossy().into_owned()), "encrypted": matches!(protection, Protection::Key(_))}));
         let name = case.name.clone();
@@ -1005,6 +1125,49 @@ impl App {
         self.prefs.last_case = Some(path);
         self.prefs.save();
         self.toast(format!("Opened \u{201c}{name}\u{201d}"), Tone::Info);
+        self.take_late_results();
+    }
+
+    /// Whether work that was started in this opening of a case belongs to the
+    /// case that is open now: the same opening, or the same file opened again.
+    fn is_for_open_case(&self, opening: u64) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        doc.opening == opening || self.closed.get(&opening).is_some_and(|c| c.id == doc.case.id && c.path == doc.path)
+    }
+
+    /// Add what has finished for this case since it was closed.
+    fn take_late_results(&mut self) {
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_work).into_iter().partition(|(opening, _)| self.is_for_open_case(*opening));
+        self.late_work = others;
+        for (_, work) in mine {
+            self.add_work(work);
+        }
+        // In this order, so that a lookup that finishes right now is seen.
+        let going = self.engine.running_ids();
+        self.take_lookup_results();
+        if let Some(doc) = &mut self.doc {
+            doc.case.end_lost_runs(&going);
+        }
+    }
+
+    /// Work that was started for a case is done: add it to that case, or keep
+    /// it until the case is opened again.
+    fn finish_work(&mut self, opening: u64, work: CaseWork) {
+        if self.is_for_open_case(opening) {
+            return self.add_work(work);
+        }
+        let what = match &work {
+            CaseWork::Captured(_) | CaseWork::RenderedCaptured(_) => "web capture",
+            CaseWork::Timestamped { .. } => "time-stamp",
+        };
+        match self.closed.get(&opening) {
+            Some(c) => {
+                let text = format!("The {what} for \u{201c}{}\u{201d} has finished. It will be added when you open that case again.", c.name);
+                self.late_work.push((opening, work));
+                self.toast(text, Tone::Info);
+            }
+            None => self.toast(format!("The {what} was not kept, because it was for a sample case that is closed now."), Tone::Info),
+        }
     }
 
     /// Release the sidecar lock file for the currently open case, if any.
@@ -1017,10 +1180,8 @@ impl App {
     }
 
     /// Save a copy of the currently open case to a new `.bcase` path.
-    /// If saving from a sample case or an externally conflicted case, switches
-    /// the open document to the newly saved file so autosave resumes cleanly.
     pub fn save_copy(&mut self) {
-        let Some((case_snap, protection, default_dir, default_name, switch_to_copy)) = self.doc.as_ref().map(|d| {
+        let Some((default_dir, default_name)) = self.doc.as_ref().map(|d| {
             let dir = if d.is_sample {
                 prefs::cases_dir()
             } else {
@@ -1032,45 +1193,51 @@ impl App {
             } else {
                 format!("{base} (copy).bcase")
             };
-            (d.case.save_snapshot(), d.protection.clone(), dir, name, d.is_sample || d.external_conflict)
+            (dir, name)
         }) else {
             return;
         };
         let _ = std::fs::create_dir_all(&default_dir);
-        let Some(dest) = rfd::FileDialog::new()
+        let dest = rfd::FileDialog::new()
             .set_directory(&default_dir)
             .set_file_name(&default_name)
             .add_filter("Bananalyst case", &["bcase"])
-            .save_file()
-        else {
-            return;
-        };
-        let res = match &protection {
-            Protection::None => casefile::save_plain(&case_snap, &dest),
-            Protection::Key(k) => casefile::save_to_path(&case_snap, k, &dest),
-        };
-        match res {
-            Ok(()) => {
-                if switch_to_copy {
-                    self.release_current_lock();
-                    if let Some(doc) = &mut self.doc {
-                        doc.path = dest.clone();
-                        doc.is_sample = false;
-                        doc.dirty = false;
-                        doc.external_conflict = false;
-                        doc.disk_stamp = casefile::disk_stamp(&dest);
-                        doc.lock_refreshed_at = Instant::now();
-                        doc.external_checked_at = Instant::now();
-                        let _ = casefile::acquire_lock(&dest, std::process::id());
-                    }
-                    self.prefs.note_opened(&dest);
-                    self.prefs.last_case = Some(dest.clone());
-                    self.prefs.save();
-                }
-                self.toast(format!("Saved copy to {}", dest.display()), Tone::Info);
-            }
-            Err(e) => self.toast(format!("Could not save copy: {e}"), Tone::Problem),
+            .save_file();
+        if let Some(dest) = dest {
+            self.save_copy_to(dest);
         }
+    }
+
+    /// Save a copy to this file. If the open case has no file of its own that
+    /// it can be saved to (a sample case, a file that another program changed,
+    /// a folder that is gone), the copy becomes the open case, so that autosave
+    /// resumes cleanly.
+    pub fn save_copy_to(&mut self, dest: PathBuf) {
+        self.store_typing(true);
+        self.saver.wait_idle();
+        let Some(doc) = &self.doc else { return };
+        if let Err(e) = write_to(&doc.case, &doc.protection, &dest) {
+            return self.toast(format!("Could not save copy: {e}"), Tone::Problem);
+        }
+        if doc.is_sample || doc.external_conflict || doc.save_failed.is_some() {
+            self.release_current_lock();
+            if let Some(doc) = &mut self.doc {
+                doc.path = dest.clone();
+                doc.is_sample = false;
+                doc.dirty = false;
+                doc.saving = false;
+                doc.external_conflict = false;
+                doc.save_failed = None;
+                doc.disk_stamp = casefile::disk_stamp(&dest);
+                doc.lock_refreshed_at = Instant::now();
+                doc.external_checked_at = Instant::now();
+                let _ = casefile::acquire_lock(&dest, std::process::id());
+            }
+            self.prefs.note_opened(&dest);
+            self.prefs.last_case = Some(dest.clone());
+            self.prefs.save();
+        }
+        self.toast(format!("Saved copy to {}", dest.display()), Tone::Info);
     }
 
     pub fn reveal_case(&mut self) {
@@ -1086,7 +1253,7 @@ impl App {
 
     /// Rotate the master passphrase in the background so Argon2id never freezes
     /// the UI thread.
-    pub fn start_change_master_passphrase(&mut self, current: String, new_pass: String, update_keychain: bool, ctx: &egui::Context) {
+    pub fn start_change_master_passphrase(&mut self, current: String, new_pass: String, update_keychain: bool) {
         let Some(block) = prefs::load_master_block() else {
             if let Some(d) = &mut self.dialog {
                 d.set_error("No master passphrase is configured yet.".into());
@@ -1094,26 +1261,18 @@ impl App {
             return;
         };
         self.busy = Some("Updating master passphrase\u{2026}".into());
-        let (tx, ctx2) = (self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let res = (|| -> Result<(MasterKey, bool), String> {
-                let mk = MasterKey::unlock(&block, &current).map_err(|_| "Current passphrase or recovery key is incorrect.".to_string())?;
-                let new_mk = mk.change_passphrase(&new_pass).map_err(|e| e.to_string())?;
-                prefs::save_master_block(&new_mk.block()).map_err(|e| format!("Could not save updated master key file: {e}"))?;
-                let kc_ok = if update_keychain {
-                    prefs::set_master_passphrase(&new_pass).is_ok()
-                } else {
-                    true
-                };
-                Ok((new_mk, kc_ok))
-            })();
-            let _ = tx.send(Bg::MasterPassphraseChanged(res));
-            ctx2.request_repaint();
-        });
+        let work = move || {
+            let mk = MasterKey::unlock(&block, &current).map_err(|_| "Current passphrase or recovery key is incorrect.".to_string())?;
+            let new_mk = mk.change_passphrase(&new_pass).map_err(|e| e.to_string())?;
+            prefs::save_master_block(&new_mk.block()).map_err(|e| format!("Could not save updated master key file: {e}"))?;
+            let kc_ok = !update_keychain || prefs::set_master_passphrase(&new_pass).is_ok();
+            Ok((new_mk, kc_ok))
+        };
+        self.in_background("Changing the passphrase", work, Bg::MasterPassphraseChanged);
     }
 
     /// Query GitHub Releases for a newer Bananalyst version in the background.
-    pub fn start_update_check(&mut self, manual: bool, ctx: &egui::Context) {
+    pub fn start_update_check(&mut self, manual: bool) {
         if manual {
             self.dialog = Some(Dialog::UpdateCheck { state: crate::dialogs::UpdateCheckState::Checking });
         }
@@ -1121,12 +1280,12 @@ impl App {
             return;
         }
         self.update_checking = true;
-        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = bananalyst_core::update::check_latest_release(&net, env!("CARGO_PKG_VERSION"));
-            let _ = tx.send(Bg::UpdateChecked { manual, result });
-            ctx2.request_repaint();
-        });
+        let net = self.engine.net.clone();
+        self.in_background(
+            "The update check",
+            move || bananalyst_core::update::check_latest_release(&net, env!("CARGO_PKG_VERSION")),
+            move |result| Bg::UpdateChecked { manual, result },
+        );
     }
 
     /// Refresh the sidecar lock heartbeat and watch for unexpected external
@@ -1188,19 +1347,15 @@ impl App {
 
     /// Open a case protected by its own passphrase (cases from Phase 1).
     pub fn start_open(&mut self, path: PathBuf, passphrase: String, remember: bool) {
-        let tx = self.bg_tx.clone();
         self.busy = Some("Unlocking the case\u{2026}".into());
-        std::thread::spawn(move || {
-            let r = casefile::open_path(&path, &passphrase).map(|(c, k)| (c, Protection::Key(k), path.clone())).map_err(|e| e.to_string());
-            if r.is_ok() && bananalyst_core::casefile::normalise_recovery_key(&passphrase).is_none() {
-                if remember {
-                    let _ = prefs::set_case_passphrase(&path, &passphrase);
-                } else {
-                    let _ = prefs::forget_case_passphrase(&path);
-                }
+        let work = move || {
+            let (case, key) = casefile::open_path(&path, &passphrase).map_err(|e| e.to_string())?;
+            if casefile::normalise_recovery_key(&passphrase).is_none() {
+                let _ = if remember { prefs::set_case_passphrase(&path, &passphrase) } else { prefs::forget_case_passphrase(&path) };
             }
-            let _ = tx.send(Bg::Opened(Box::new(r)));
-        });
+            Ok((case, Protection::Key(key), path))
+        };
+        self.in_background("Opening the case", work, |r| Bg::Opened(Box::new(r)));
     }
 
     /// Try unlocking the master key lazily from the OS Keychain when the
@@ -1212,11 +1367,7 @@ impl App {
         if then_open.is_some() {
             self.busy = Some("Unlocking\u{2026}".into());
         }
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let r = MasterKey::unlock(&block, &secret).map_err(|e| e.to_string());
-            let _ = tx.send(Bg::MasterUnlocked(r, then_open));
-        });
+        self.in_background("Unlocking", move || MasterKey::unlock(&block, &secret).map_err(|e| e.to_string()), move |r| Bg::MasterUnlocked(r, then_open));
         true
     }
 
@@ -1231,11 +1382,7 @@ impl App {
         if then_open.is_some() {
             self.busy = Some("Unlocking\u{2026}".into());
         }
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let r = MasterKey::unlock(&block, &secret).map_err(|e| e.to_string());
-            let _ = tx.send(Bg::MasterUnlocked(r, then_open));
-        });
+        self.in_background("Unlocking", move || MasterKey::unlock(&block, &secret).map_err(|e| e.to_string()), move |r| Bg::MasterUnlocked(r, then_open));
     }
 
     /// Protect the open case with the master passphrase (set it up first if
@@ -1249,11 +1396,50 @@ impl App {
         if doc.encrypted() {
             return self.toast("This case is already protected.", Tone::Info);
         }
-        doc.protection = Protection::Key(CaseKey::for_master(&mk));
+        if doc.external_conflict {
+            self.dialog = Some(Dialog::ExternalChange { path: doc.path.clone() });
+            return;
+        }
+        let key = CaseKey::for_master(&mk);
+        doc.protection = Protection::Key(key.clone());
         doc.case.log("case_protected", serde_json::json!({"cipher": "XChaCha20-Poly1305", "key": "master passphrase"}));
+        if doc.is_sample {
+            return self.toast("The copy you save of this sample case will be encrypted with your master passphrase.", Tone::Info);
+        }
         self.mark_dirty();
-        self.save();
-        self.toast("Protected: this case is now encrypted with your master passphrase.", Tone::Info);
+        let written = self.write_case();
+        let Some(doc) = &mut self.doc else { return };
+        if let Err(e) = written {
+            // The file is still the readable one, so the case must not look protected.
+            doc.protection = Protection::None;
+            doc.case.log("case_protection_failed", serde_json::json!({"error": e}));
+            self.mark_dirty();
+            return self.toast(format!("Not protected: the case could not be saved ({e}). Its file can still be read without a passphrase."), Tone::Problem);
+        }
+        let (mut done, mut readable) = (Vec::new(), Vec::new());
+        for (bak, result) in casefile::protect_backups(&doc.path, doc.case.id, &key) {
+            let name = bak.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match result {
+                Ok(()) => done.push(name),
+                Err(e) => readable.push(format!("\u{201c}{name}\u{201d} ({e})")),
+            }
+        }
+        if !done.is_empty() {
+            doc.case.log("backups_protected", serde_json::json!({"files": done}));
+            self.mark_dirty();
+        }
+        if !readable.is_empty() {
+            return self.toast(
+                format!("This case is now encrypted, but an older backup next to it can still be read without a passphrase: {}. Delete it if you do not need it.", readable.join(", ")),
+                Tone::Problem,
+            );
+        }
+        let what = match done.len() {
+            0 => "this case is".to_string(),
+            1 => "this case and its backup are".to_string(),
+            n => format!("this case and its {n} backups are"),
+        };
+        self.toast(format!("Protected: {what} now encrypted with your master passphrase."), Tone::Info);
     }
 
     /// Set up the master passphrase for the first time. Returns the recovery key.
@@ -1274,13 +1460,37 @@ impl App {
         }
     }
 
+    /// Nothing of the case that was open may show up in, or be sent with, the
+    /// next one. Lookups and captures that are still running go on, with the
+    /// proxy of their own case, and wait for it to be opened again.
+    fn put_case_away(&mut self) {
+        if let Some(doc) = self.doc.take().filter(|d| !d.is_sample) {
+            let going = self.engine.running_ids();
+            let runs: HashSet<Id> = doc.case.runs.iter().map(|r| r.id).filter(|id| going.contains(id)).collect();
+            if !runs.is_empty() {
+                let (lookups, its) = if runs.len() == 1 { ("1 lookup is".to_string(), "Its") } else { (format!("{} lookups are", runs.len()), "Their") };
+                self.toast(format!("{lookups} still running for \u{201c}{}\u{201d}. {its} results will be added when you open that case again.", doc.case.name), Tone::Info);
+            }
+            self.closed.insert(doc.opening, ClosedCase { id: doc.case.id, path: doc.path, name: doc.case.name, runs });
+        }
+        self.engine.net = self.engine.net.for_next_case();
+        self.selection.clear();
+        self.typing.clear();
+        self.renaming = None;
+        // A dialog about this case would act on the next one.
+        if !matches!(self.dialog, Some(Dialog::Plugins(_) | Dialog::Shortcuts | Dialog::QuickStart | Dialog::ReportIssue | Dialog::UpdateCheck { .. } | Dialog::About)) {
+            self.dialog = None;
+        }
+        if self.assistant.leave_case() {
+            self.toast("The assistant's answer was stopped because its case was closed.", Tone::Info);
+        }
+    }
+
     fn install_doc(&mut self, case: Case, protection: Protection, path: PathBuf, is_sample: bool) {
+        self.put_case_away();
         let chain = case.audit.verify().map_err(|e| e.to_string());
         self.apply_case_net(&case.settings);
-        self.engine.net.clear_cache();
         self.engine.net.seed_cache(case.cache_snapshot());
-        self.selection.clear();
-        self.notes.clear();
         if !is_sample && self.demo.demo.is_none() {
             self.prefs.note_opened(&path);
             self.prefs.save();
@@ -1307,7 +1517,9 @@ impl App {
         };
         let verified_audit_len = if chain.is_ok() { case.audit.len() } else { 0 };
         let now = Instant::now();
+        self.openings += 1;
         self.doc = Some(Doc {
+            opening: self.openings,
             case,
             protection,
             path,
@@ -1321,6 +1533,8 @@ impl App {
             verified_audit_len,
             disk_stamp,
             external_conflict: false,
+            reload: false,
+            save_failed: None,
             lock_refreshed_at: now,
             external_checked_at: now,
         });
@@ -1349,15 +1563,16 @@ impl App {
                         }
                     }
                 },
-                Bg::Saved { path, epoch, audit_len, chain, result } => {
+                Bg::Saved { opening, epoch, audit_len, chain, result } => {
                     if let Some(doc) = &mut self.doc {
-                        if doc.path == path {
+                        if doc.opening == opening {
                             doc.saving = false;
                             match result {
                                 Ok(()) => {
                                     if doc.dirty_epoch == epoch {
                                         doc.dirty = false;
                                     }
+                                    doc.save_failed = None;
                                     doc.saved_at = Some(Instant::now());
                                     doc.disk_stamp = casefile::disk_stamp(&doc.path);
                                     if chain.is_ok() {
@@ -1366,7 +1581,11 @@ impl App {
                                     doc.chain = chain;
                                 }
                                 Err(e) => {
-                                    self.toast(format!("Could not save: {e}"), Tone::Problem);
+                                    // Autosave tries again: say it once.
+                                    let known = doc.save_failed.replace((Instant::now(), e.clone())).is_some_and(|(_, last)| last == e);
+                                    if !known {
+                                        self.toast(format!("Could not save: {e}"), Tone::Problem);
+                                    }
                                 }
                             }
                         }
@@ -1480,78 +1699,12 @@ impl App {
                     self.prefs.save();
                     self.reload_tools();
                 }
-                Bg::Captured(r) => {
-                    self.busy = None;
-                    match r {
-                        Ok(out) => {
-                            if let Some(doc) = &mut self.doc {
-                                let status = out.status;
-                                let stamped = out.timestamp.is_some();
-                                let tsa_err = out.timestamp_error.clone();
-                                let id = capture::finish_web_capture(&mut doc.case, out);
-                                self.selection = vec![ItemRef::Evidence(id)];
-                                let mut msg = format!("Captured (HTTP {status}), hashed{}", if stamped { " and time-stamped" } else { "" });
-                                if let Some(e) = tsa_err {
-                                    msg.push_str(&format!(". Time-stamp failed: {e}"));
-                                }
-                                self.mark_dirty();
-                                self.toast(msg, Tone::Info);
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(doc) = &mut self.doc {
-                                doc.case.log("capture_failed", serde_json::json!({"error": e}));
-                            }
-                            self.mark_dirty();
-                            self.toast(format!("Capture failed: {e}"), Tone::Problem);
-                        }
+                Bg::ForCase { opening, work } => {
+                    if !matches!(work, CaseWork::Timestamped { .. }) {
+                        self.busy = None;
                     }
+                    self.finish_work(opening, work);
                 }
-                Bg::RenderedCaptured(r) => {
-                    self.busy = None;
-                    match *r {
-                        Ok(out) => {
-                            if let Some(doc) = &mut self.doc {
-                                let res = capture::finish_rendered_web_capture(&mut doc.case, out);
-                                let focus_id = res.screenshot_id.unwrap_or(res.wacz_id);
-                                self.selection = vec![ItemRef::Evidence(focus_id)];
-                                self.inspector_tab = InspectorTab::Inspector;
-                                let mut parts = vec!["WACZ archive".to_string()];
-                                if res.screenshot_id.is_some() {
-                                    parts.push(if res.screenshot_c2pa_signed {
-                                        "C2PA-signed PNG screenshot".into()
-                                    } else {
-                                        "PNG screenshot".into()
-                                    });
-                                }
-                                parts.push("page text".into());
-                                let mut msg = format!("Preserved {}", parts.join(", "));
-                                if !res.warnings.is_empty() {
-                                    msg.push_str(&format!(" ({})", res.warnings.join("; ")));
-                                }
-                                self.mark_dirty();
-                                self.toast(msg, Tone::Info);
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(doc) = &mut self.doc {
-                                doc.case.log("rendered_capture_failed", serde_json::json!({"error": e}));
-                            }
-                            self.mark_dirty();
-                            self.toast(format!("Rendered capture failed: {e}"), Tone::Problem);
-                        }
-                    }
-                }
-                Bg::Timestamped { evidence_id, result } => match result {
-                    Ok((token, der)) => {
-                        if let Some(doc) = &mut self.doc {
-                            doc.case.attach_timestamp(evidence_id, token, der);
-                            self.mark_dirty();
-                            self.toast("RFC 3161 time-stamp token recorded", Tone::Info);
-                        }
-                    }
-                    Err(e) => self.toast(format!("Time-stamp failed: {e}"), Tone::Problem),
-                },
                 Bg::AiProgress { seq, progress } => {
                     if seq == self.assistant.request_seq {
                         self.assistant.push_progress(progress);
@@ -1626,36 +1779,94 @@ impl App {
                 }
             }
         }
-        let events = self.engine.poll();
+        self.take_lookup_results();
+    }
+
+    /// Store finished work in the open case.
+    fn add_work(&mut self, work: CaseWork) {
+        let Some(doc) = &mut self.doc else { return };
+        let (text, tone) = match work {
+            CaseWork::Captured(Ok(out)) => {
+                let mut text = format!("Captured (HTTP {}), hashed{}", out.status, if out.timestamp.is_some() { " and time-stamped" } else { "" });
+                if let Some(e) = &out.timestamp_error {
+                    text.push_str(&format!(". Time-stamp failed: {e}"));
+                }
+                let id = capture::finish_web_capture(&mut doc.case, out);
+                self.selection = vec![ItemRef::Evidence(id)];
+                (text, Tone::Info)
+            }
+            CaseWork::Captured(Err(e)) => {
+                doc.case.log("capture_failed", serde_json::json!({"error": e}));
+                (format!("Capture failed: {e}"), Tone::Problem)
+            }
+            CaseWork::RenderedCaptured(out) => match *out {
+                Ok(out) => {
+                    let res = capture::finish_rendered_web_capture(&mut doc.case, out);
+                    self.selection = vec![ItemRef::Evidence(res.screenshot_id.unwrap_or(res.wacz_id))];
+                    self.inspector_tab = InspectorTab::Inspector;
+                    let mut parts = vec!["WACZ archive"];
+                    if res.screenshot_id.is_some() {
+                        parts.push(if res.screenshot_c2pa_signed { "C2PA-signed PNG screenshot" } else { "PNG screenshot" });
+                    }
+                    parts.push("page text");
+                    let mut text = format!("Preserved {}", parts.join(", "));
+                    if !res.warnings.is_empty() {
+                        text.push_str(&format!(" ({})", res.warnings.join("; ")));
+                    }
+                    (text, Tone::Info)
+                }
+                Err(e) => {
+                    doc.case.log("rendered_capture_failed", serde_json::json!({"error": e}));
+                    (format!("Rendered capture failed: {e}"), Tone::Problem)
+                }
+            },
+            CaseWork::Timestamped { evidence_id, result: Ok((token, der)) } => {
+                doc.case.attach_timestamp(evidence_id, token, der);
+                ("RFC 3161 time-stamp token recorded".to_string(), Tone::Info)
+            }
+            CaseWork::Timestamped { result: Err(e), .. } => return self.toast(format!("Time-stamp failed: {e}"), Tone::Problem),
+        };
+        self.mark_dirty();
+        self.toast(text, tone);
+    }
+
+    /// Add the results of finished lookups to the open case. Those of a case
+    /// that is closed wait until it is opened again.
+    fn take_lookup_results(&mut self) {
+        let mut events = std::mem::take(&mut self.late_runs);
+        events.extend(self.engine.poll());
         if events.is_empty() {
             return;
         }
+        let (mine, others): (Vec<_>, Vec<_>) =
+            events.into_iter().partition(|ev| self.case().and_then(|c| c.run(ev.run_id())).is_some_and(|r| r.status == RunStatus::Running));
+        self.late_runs = others;
+        self.late_runs.retain(|ev| self.closed.values().any(|c| c.runs.contains(&ev.run_id())));
+        let Some(doc) = self.doc.as_mut().filter(|_| !mine.is_empty()) else { return };
         let mut added: Vec<Id> = Vec::new();
         let mut messages: Vec<(String, Tone)> = Vec::new();
-        if let Some(doc) = &mut self.doc {
-            for ev in events {
-                match ev {
-                    JobEvent::Finished { run_id, output } => {
-                        if doc.case.complete_run(run_id, output).is_ok() && doc.case.settings.results_mode == ResultsMode::Canvas {
-                            if let Ok(new) = doc.case.apply_run_to_canvas(run_id) {
-                                let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
-                                let groups = doc.case.groups.iter().filter(|g| g.run_id == Some(run_id)).count();
-                                let undo_hint = crate::style::cmd("Z");
-                                let msg = if groups > 0 {
-                                    format!("{title}: {} new items ({groups} folded into a group). {undo_hint} undoes.", new.len())
-                                } else {
-                                    format!("{title}: {} new items on the canvas. {undo_hint} undoes.", new.len())
-                                };
-                                messages.push((msg, Tone::Info));
-                                added.extend(new);
-                            }
+        for ev in mine {
+            match ev {
+                JobEvent::Finished { run_id, output } => {
+                    if doc.case.complete_run(run_id, output).is_ok() && doc.case.settings.results_mode == ResultsMode::Canvas {
+                        if let Ok(new) = doc.case.apply_run_to_canvas(run_id) {
+                            let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
+                            let groups = doc.case.groups.iter().filter(|g| g.run_id == Some(run_id)).count();
+                            let undo_hint = crate::style::cmd("Z");
+                            let msg = if groups > 0 {
+                                format!("{title}: {} new items ({groups} folded into a group). {undo_hint} undoes.", new.len())
+                            } else {
+                                format!("{title}: {} new items on the canvas. {undo_hint} undoes.", new.len())
+                            };
+                            messages.push((msg, Tone::Info));
+                            added.extend(new);
                         }
                     }
-                    JobEvent::Failed { run_id, message } => {
-                        doc.case.fail_run(run_id, &message);
-                        let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
-                        messages.push((format!("{title} failed: {}", bananalyst_core::util::shorten(&message, 160)), Tone::Problem));
-                    }
+                }
+                JobEvent::Failed { run_id, message } => {
+                    doc.case.fail_run(run_id, &message);
+                    let title = doc.case.run(run_id).map(|r| r.lookup_name.clone()).unwrap_or_default();
+                    messages.push((format!("{title} failed: {}", bananalyst_core::util::shorten(&message, 160)), Tone::Problem));
                 }
             }
         }
@@ -1669,67 +1880,179 @@ impl App {
         self.mark_dirty();
     }
 
-    pub fn save(&mut self) {
-        if self.demo.demo.is_some() || self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false) {
-            if let Some(doc) = &mut self.doc {
-                doc.dirty = false;
-            }
-            return;
-        }
-        if self.doc.as_ref().map(|d| d.external_conflict).unwrap_or(false) {
-            if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
+    /// Save now, with what is being typed. Returns whether the case is in its file.
+    pub fn save(&mut self) -> bool {
+        match self.save_now() {
+            Ok(()) => true,
+            Err(Unsaved::ChangedOnDisk(path)) => {
                 self.dialog = Some(Dialog::ExternalChange { path });
+                false
             }
-            return;
-        }
-        // Wait for any in-flight background autosave so files are never raced.
-        self.saver.wait_idle();
-        let Some(doc) = &mut self.doc else { return };
-        doc.saving = false;
-        let r = match &doc.protection {
-            Protection::None => casefile::save_plain(&doc.case, &doc.path),
-            Protection::Key(k) => casefile::save_to_path(&doc.case, k, &doc.path),
-        };
-        match r {
-            Ok(()) => {
-                doc.dirty = false;
-                doc.saved_at = Some(Instant::now());
-                doc.disk_stamp = casefile::disk_stamp(&doc.path);
-                let chain = doc.case.audit.verify_from(doc.verified_audit_len).map_err(|e| e.to_string());
-                if chain.is_ok() {
-                    doc.verified_audit_len = doc.case.audit.len();
-                }
-                doc.chain = chain;
-            }
-            Err(e) => {
-                let msg = format!("Could not save: {e}");
-                self.toast(msg, Tone::Problem);
+            Err(Unsaved::Failed(e)) => {
+                self.toast(format!("Could not save: {e}"), Tone::Problem);
+                false
             }
         }
     }
 
-    /// Save now if there are unsaved changes (blocking until any in-flight save finishes).
-    pub fn flush_save(&mut self) {
-        self.saver.wait_idle();
-        if self.doc.as_ref().map(|d| d.dirty && !d.is_sample && !d.external_conflict).unwrap_or(false) {
-            self.save();
+    fn save_now(&mut self) -> Result<(), Unsaved> {
+        self.store_typing(true);
+        let demo = self.demo.demo.is_some();
+        if let Some(doc) = self.doc.as_mut().filter(|d| demo || d.is_sample) {
+            doc.dirty = false;
+            return Ok(());
         }
+        if let Some(doc) = self.doc.as_mut().filter(|d| d.changed_on_disk()) {
+            doc.external_conflict = true;
+            return Err(Unsaved::ChangedOnDisk(doc.path.clone()));
+        }
+        self.write_case().map_err(Unsaved::Failed)
+    }
+
+    /// Save what is not in the file yet.
+    fn save_changes(&mut self) -> Result<(), Unsaved> {
+        self.store_typing(true);
+        if self.doc.as_ref().is_some_and(|d| d.dirty) {
+            self.save_now()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Before the open case makes way for another one, or the window closes:
+    /// save it. If that is not possible the case stays open, and the analyst is
+    /// told or asked. `then` is what they wanted to do, for when that is settled.
+    pub fn ready_to_leave(&mut self, then: Action) -> bool {
+        if self.dialog.as_ref().is_some_and(Dialog::holds_work) {
+            self.toast("Finish the open dialog first, so that nothing in it is lost.", Tone::Problem);
+            return false;
+        }
+        match self.save_changes() {
+            Ok(()) => return true,
+            Err(Unsaved::ChangedOnDisk(path)) => self.dialog = Some(Dialog::ExternalChange { path }),
+            Err(Unsaved::Failed(error)) => {
+                let name = self.case().map(|c| c.name.clone()).unwrap_or_default();
+                let leave = if matches!(then, Action::Quit) { "Quit Without Saving" } else { "Close Without Saving" };
+                let (again, after_copy) = (then.clone(), then.clone());
+                self.dialog = Some(Dialog::Ask {
+                    title: format!("\u{201c}{name}\u{201d} could not be saved"),
+                    text: format!("Your latest changes are only in this window. Save them as a copy somewhere else, or try again once the folder can be reached.\n\nReason: {error}"),
+                    answers: vec![
+                        Answer::new("Save a Copy\u{2026}", move |app| app.actions.extend([Action::SaveCopy, after_copy])),
+                        Answer::new("Try Again", move |app| app.actions.push(again)),
+                        Answer::new(leave, move |app| {
+                            if let Some(doc) = &mut app.doc {
+                                doc.dirty = false;
+                            }
+                            app.actions.push(then);
+                        }),
+                    ],
+                });
+            }
+        }
+        false
+    }
+
+    /// Whether the window may close. Results that came in for a case after it
+    /// was closed are only in this window too.
+    pub fn ready_to_quit(&mut self) -> bool {
+        if !self.ready_to_leave(Action::Quit) {
+            return false;
+        }
+        let of_run = |ev: &JobEvent| self.closed.iter().find(|(_, c)| c.runs.contains(&ev.run_id())).map(|(opening, _)| *opening);
+        let waiting = self.late_work.iter().map(|(opening, _)| *opening).chain(self.late_runs.iter().filter_map(of_run));
+        let Some(case) = waiting.filter_map(|opening| self.closed.get(&opening)).find(|c| c.path.exists()) else { return true };
+        let path = case.path.clone();
+        self.dialog = Some(Dialog::Ask {
+            title: format!("Results for \u{201c}{}\u{201d} have not been added yet", case.name),
+            text: "They came in after you closed that case. Open it to add them, or quit without them.".into(),
+            answers: vec![
+                Answer::new("Open the Case", move |app| app.actions.push(Action::OpenPath(path))),
+                Answer::new("Quit Without Them", |app| {
+                    app.late_work.clear();
+                    app.late_runs.clear();
+                    app.actions.push(Action::Quit);
+                }),
+            ],
+        });
+        false
+    }
+
+    /// The app ends without asking anything, as with \u{2318}Q or logging out
+    /// on a Mac. What cannot be saved goes into a copy that opens at the next start.
+    pub fn save_on_exit(&mut self) {
+        if self.save_changes().is_err() {
+            if let Some(doc) = &self.doc {
+                let name = format!("Unsaved changes of {}", doc.case.name);
+                let cases = prefs::cases_dir();
+                let _ = std::fs::create_dir_all(&cases);
+                let copy = doc.path.parent().into_iter().chain([cases.as_path()]).map(|dir| prefs::unique_path(dir, &name)).find(|copy| write_to(&doc.case, &doc.protection, copy).is_ok());
+                if let Some(copy) = copy {
+                    self.prefs.kept_copy = Some(prefs::KeptCopy { of: doc.path.clone(), copy: copy.clone() });
+                    self.prefs.last_case = Some(copy);
+                    self.prefs.save();
+                }
+            }
+        }
+        self.release_current_lock();
+    }
+
+    /// At the start, tell the analyst about a copy that `save_on_exit` made.
+    pub fn tell_about_kept_copy(&mut self) {
+        if self.prefs.kept_copy.is_none() || self.dialog.is_some() || self.busy.is_some() || self.frames < 4 {
+            return;
+        }
+        let Some(kept) = self.prefs.kept_copy.take() else { return };
+        self.prefs.save();
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let open = self.doc.as_ref().is_some_and(|d| d.path == kept.copy);
+        self.dialog = Some(Dialog::Ask {
+            title: "Your last changes are in a copy".into(),
+            text: format!(
+                "When Bananalyst was closed, \u{201c}{}\u{201d} could not be saved, because the file could not be reached or another program had changed it. Your version was kept as \u{201c}{}\u{201d} in this folder:\n{}",
+                name(&kept.of),
+                name(&kept.copy),
+                kept.copy.parent().unwrap_or(&kept.copy).display()
+            ),
+            answers: if open { Vec::new() } else { vec![Answer::new("Open the Copy", move |app| app.actions.push(Action::OpenPath(kept.copy)))] },
+        });
+    }
+
+    /// Write the open case to its file, waiting for a background save that is
+    /// still running so that the two never race.
+    fn write_case(&mut self) -> Result<(), String> {
+        self.saver.wait_idle();
+        let Some(doc) = &mut self.doc else { return Ok(()) };
+        doc.saving = false;
+        if let Err(e) = write_to(&doc.case, &doc.protection, &doc.path) {
+            doc.save_failed = Some((Instant::now(), e.clone()));
+            return Err(e);
+        }
+        doc.save_failed = None;
+        doc.dirty = false;
+        doc.saved_at = Some(Instant::now());
+        doc.disk_stamp = casefile::disk_stamp(&doc.path);
+        let chain = doc.case.audit.verify_from(doc.verified_audit_len).map_err(|e| e.to_string());
+        if chain.is_ok() {
+            doc.verified_audit_len = doc.case.audit.len();
+        }
+        doc.chain = chain;
+        Ok(())
     }
 
     /// Autosave shortly after every change, off the UI thread.
     pub fn autosave(&mut self) {
-        if self.demo.demo.is_some() || self.doc.as_ref().map(|d| d.is_sample || d.external_conflict).unwrap_or(false) {
-            if let Some(doc) = &mut self.doc {
-                if doc.is_sample {
-                    doc.dirty = false;
-                }
-            }
+        if let Some(doc) = self.doc.as_mut().filter(|d| d.is_sample) {
+            doc.dirty = false;
+        }
+        if self.demo.demo.is_some() {
             return;
         }
         let job = match &mut self.doc {
-            Some(d) if d.dirty && !d.saving && d.changed_at.elapsed() > Duration::from_millis(800) => {
+            Some(d) if d.autosave_in() == Some(Duration::ZERO) => {
                 d.saving = true;
                 Some(SaveJob {
+                    opening: d.opening,
                     case: d.case.save_snapshot(),
                     protection: d.protection.clone(),
                     path: d.path.clone(),
@@ -1747,9 +2070,32 @@ impl App {
     // ----- actions ------------------------------------------------------------
 
     pub fn apply(&mut self, ctx: &egui::Context) {
+        // First, because the click that took the cursor out of a text box may
+        // have been on New Case, or on another item.
+        self.store_typing(false);
         let actions = std::mem::take(&mut self.actions);
         for a in actions {
             self.apply_one(ctx, a);
+        }
+    }
+
+    /// Put what was typed into the case: the text of each box that the analyst
+    /// has left, by whichever way, or with `all` also of one they are still in.
+    fn store_typing(&mut self, all: bool) {
+        let (left, open): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.typing).into_iter().partition(|(_, t)| all || t.frame != self.frames);
+        self.typing = open;
+        for (text_box, Typed { text, .. }) in left {
+            match text_box {
+                TextBox::Notes(item) => self.step("Notes", |c| c.set_notes(item, &text).map_err(|e| e.to_string())),
+                TextBox::LinkLabel(id) if !text.trim().is_empty() => self.step("Link label", |c| c.set_link_label(id, &text).map_err(|e| e.to_string())),
+                // An emptied box leaves the label as it was.
+                TextBox::LinkLabel(_) => {}
+            }
+        }
+        if all {
+            if let Some(name) = self.renaming.take() {
+                self.rename_case(&name);
+            }
         }
     }
 
@@ -1782,27 +2128,25 @@ impl App {
             Action::Save => {
                 if self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false) {
                     self.save_copy();
-                } else {
-                    self.save();
-                    if self.doc.as_ref().map(|d| !d.external_conflict).unwrap_or(false) {
-                        self.toast("Saved", Tone::Info);
-                    }
+                } else if self.save() {
+                    self.toast("Saved", Tone::Info);
                 }
             }
             Action::SaveCopy => self.save_copy(),
             Action::RevealCase => self.reveal_case(),
             Action::CloseCase => {
-                self.flush_save();
+                if !self.ready_to_leave(Action::CloseCase) {
+                    return;
+                }
                 self.release_current_lock();
                 let was_sample = self.doc.as_ref().map(|d| d.is_sample).unwrap_or(false);
-                self.doc = None;
-                self.selection.clear();
-                self.assistant.reset_all();
+                self.put_case_away();
                 if !was_sample {
                     self.prefs.last_case = None;
                     self.prefs.save();
                 }
             }
+            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::RenameCase(name) => self.rename_case(&name),
             Action::Protect => self.protect(),
             Action::ChangeMasterPassphrase => {
@@ -1813,11 +2157,9 @@ impl App {
                 }
             }
             Action::ReloadCaseFromDisk => {
-                if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
-                    if let Some(doc) = &mut self.doc {
-                        doc.dirty = false;
-                        doc.external_conflict = false;
-                    }
+                if let Some(doc) = &mut self.doc {
+                    doc.reload = true;
+                    let path = doc.path.clone();
                     self.open_path_inner(path, true);
                 }
             }
@@ -1831,14 +2173,17 @@ impl App {
                 };
                 if let Some(doc) = &mut self.doc {
                     doc.external_conflict = false;
+                    doc.disk_stamp = casefile::disk_stamp(&doc.path);
                 }
-                self.save();
+                if !self.save() {
+                    return;
+                }
                 match bak_msg {
                     Some(name) => self.toast(format!("Saved your version (external copy backed up to {name})."), Tone::Info),
                     None => self.toast("Saved your version to disk.", Tone::Info),
                 }
             }
-            Action::CheckUpdates { manual } => self.start_update_check(manual, ctx),
+            Action::CheckUpdates { manual } => self.start_update_check(manual),
             Action::QuickStart => self.dialog = Some(Dialog::QuickStart),
             Action::ReportIssue => self.dialog = Some(Dialog::ReportIssue),
             Action::CopySystemInfo => {
@@ -1997,7 +2342,7 @@ impl App {
                     let quiet = self.quiet();
                     self.suitable_lookups(&ents)
                         .iter()
-                        .filter(|l| !(quiet && l.spec().contacts_target) && self.lookup_auto_run(l.spec()) && !self.lookup_needs_key(l.as_ref()))
+                        .filter(|l| !(quiet && l.spec().contacts_target) && self.proxy_refusal(l.as_ref()).is_none() && self.lookup_auto_run(l.spec()) && !self.lookup_needs_key(l.as_ref()))
                         .map(|l| l.spec().id.clone())
                         .collect()
                 };
@@ -2031,7 +2376,6 @@ impl App {
             }),
             Action::Grade(item, g) => self.step("Grade", |c| c.set_grading(item, g).map_err(|e| e.to_string())),
             Action::AcceptSuggestedGrade(item) => self.step("Grade", |c| c.accept_suggested_grade(item).map_err(|e| e.to_string())),
-            Action::Notes(item, text) => self.step("Notes", |c| c.set_notes(item, &text).map_err(|e| e.to_string())),
             Action::Extract(ev) => {
                 let mut ran = None;
                 self.step("Extract", |c| {
@@ -2342,23 +2686,25 @@ impl App {
                     self.toast("AI assistant enabled for this case (local models only)", Tone::Info);
                 }
             }
-            Action::AiExtract(ev_id) => {
+            Action::AiExtract { evidence_id, from } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
-                self.assistant.selected_evidence = Some(ev_id);
-                let job = self.case().map(|c| bananalyst_core::ai::build_extract_job(c, self.prefs.ai.clone(), self.mask_cards, ev_id));
+                self.assistant.selected_evidence = Some(evidence_id);
+                let job = self
+                    .case()
+                    .map(|c| bananalyst_core::ai::build_extract_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, from));
                 if let Some(j) = job {
-                    self.start_ai_job("Extracting entities & links", j, ctx);
+                    self.start_ai_job("Extracting entities & links", j);
                 }
             }
-            Action::AiDraftClaims { evidence_ids, entity_ids, hypothesis_id } => {
+            Action::AiDraftClaims { evidence_ids, from, entity_ids, hypothesis_id } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_claims_job(c, self.prefs.ai.clone(), self.mask_cards, &evidence_ids, &entity_ids, hypothesis_id)
+                    bananalyst_core::ai::build_claims_job(c, self.prefs.ai.clone(), self.mask_cards, &evidence_ids, from, &entity_ids, hypothesis_id)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Drafting cited claims", j, ctx);
+                    self.start_ai_job("Drafting cited claims", j);
                 }
             }
             Action::AiProposePlan { entity_ids, evidence_id } => {
@@ -2388,18 +2734,18 @@ impl App {
                     )
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Proposing lookup plan", j, ctx);
+                    self.start_ai_job("Proposing lookup plan", j);
                 }
             }
-            Action::AiTranslate { evidence_id, target_language } => {
+            Action::AiTranslate { evidence_id, from, target_language } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 self.assistant.selected_evidence = Some(evidence_id);
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_translate_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, &target_language)
+                    bananalyst_core::ai::build_translate_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, from, &target_language)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Translating evidence", j, ctx);
+                    self.start_ai_job("Translating evidence", j);
                 }
             }
             Action::AiStressTestClaim(claim_id) => {
@@ -2409,7 +2755,7 @@ impl App {
                     bananalyst_core::ai::build_stress_test_claim_job(c, self.prefs.ai.clone(), self.mask_cards, claim_id)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Stress-testing claim (SIFT)", j, ctx);
+                    self.start_ai_job("Stress-testing claim (SIFT)", j);
                 }
             }
             Action::AiAppendStressTestToNotes => {
@@ -2433,6 +2779,9 @@ impl App {
                         );
                         if changed {
                             note_block.push_str("\n(Warning: claim wording or confidence was edited after this SIFT check ran.)");
+                        }
+                        for notice in out.audit.read_notices() {
+                            note_block.push_str(&format!("\n- {notice}"));
                         }
                         for iss in &out.issues {
                             note_block.push_str(&format!(
@@ -2479,7 +2828,7 @@ impl App {
                     )
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Working on request", j, ctx);
+                    self.start_ai_job("Working on request", j);
                 }
             }
             Action::AiRunSearch { user_message, queries } => {
@@ -2490,7 +2839,7 @@ impl App {
                     bananalyst_core::ai::build_analyze_search_job(c, self.prefs.ai.clone(), self.mask_cards, &user_message, queries, &sel_ents)
                 });
                 if let Some(j) = job {
-                    self.start_ai_job("Searching & summarizing", j, ctx);
+                    self.start_ai_job("Searching & summarizing", j);
                 }
             }
             Action::AiQueueChatEntities(turn_idx) => {
@@ -2592,9 +2941,20 @@ impl App {
             return;
         }
         doc.case.rename(&name);
-        // Rename the file too, if the new name is free.
+        // Rename the file too, if the new name is free. A save that is still
+        // running would write it again under the old name.
+        self.saver.wait_idle();
         let new_path = doc.path.with_file_name(format!("{}.bcase", bananalyst_core::util::safe_file_name(&name)));
         if !new_path.exists() && doc.path.exists() && std::fs::rename(&doc.path, &new_path).is_ok() {
+            casefile::release_lock(&doc.path, std::process::id());
+            let _ = casefile::acquire_lock(&new_path, std::process::id());
+            let (old_backup, new_backup) = (casefile::backup_path(&doc.path), casefile::backup_path(&new_path));
+            if old_backup.exists() && !new_backup.exists() {
+                let _ = std::fs::rename(old_backup, new_backup);
+            }
+            for c in self.closed.values_mut().filter(|c| c.path == doc.path) {
+                c.path = new_path.clone();
+            }
             doc.path = new_path.clone();
             self.prefs.last_case = Some(new_path);
             self.prefs.save();
@@ -2808,6 +3168,9 @@ impl App {
     pub fn run_lookup(&mut self, id: &str, items: &[ItemRef]) {
         self.ensure_key_for_lookup(id);
         let Some(lookup) = self.registry.get(id) else { return };
+        if let Some(why) = self.proxy_refusal(lookup.as_ref()) {
+            return self.toast(why, Tone::Problem);
+        }
         let Some(doc) = &mut self.doc else { return };
         let inputs: Vec<RunInput> = items
             .iter()
@@ -2901,7 +3264,10 @@ impl App {
 
     fn apply_merged_case(&mut self, other: Case, path: &std::path::Path) {
         let bak_name = if let Some(cur_path) = self.doc.as_ref().filter(|d| !d.is_sample && d.path.exists()).map(|d| d.path.clone()) {
-            self.flush_save();
+            // Without this the backup would not be the case as it is now.
+            if !self.save() {
+                return;
+            }
             casefile::create_backup(&cur_path)
                 .ok()
                 .and_then(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -3081,14 +3447,15 @@ impl App {
             return;
         };
         let Some(sha) = case.evidence_item(evidence_id).map(|e| e.sha256.clone()) else { return };
-        let (net, tx) = (self.engine.net.clone(), self.bg_tx.clone());
-        std::thread::spawn(move || {
-            let result = capture::timestamp_evidence_hash(&net, &tsa_url, &sha);
-            let _ = tx.send(Bg::Timestamped { evidence_id, result });
-        });
+        let (net, opening) = (self.engine.net.clone(), self.openings);
+        self.in_background(
+            "The time-stamp",
+            move || capture::timestamp_evidence_hash(&net, &tsa_url, &sha),
+            move |result| Bg::ForCase { opening, work: CaseWork::Timestamped { evidence_id, result } },
+        );
     }
 
-    fn start_ai_job(&mut self, label: &str, job: Result<bananalyst_core::ai::AiJob, bananalyst_core::ai::AiError>, ctx: &egui::Context) {
+    fn start_ai_job(&mut self, label: &str, job: Result<bananalyst_core::ai::AiJob, bananalyst_core::ai::AiError>) {
         let job = match job {
             Ok(j) => j,
             Err(e) => {
@@ -3134,19 +3501,16 @@ impl App {
         self.assistant.started_at = Some(Instant::now());
         self.assistant.live_phase = format!("Starting {label}...");
         self.assistant.last_error = None;
-        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        let (net, tx, ctx) = (self.engine.net.clone(), self.bg_tx.clone(), self.ctx.clone());
+        let work = move || {
             let transport = bananalyst_core::ai::HttpTransport { net: &net, cancel: Some(cancel) };
-            let tx_prog = tx.clone();
-            let ctx_prog = ctx2.clone();
-            let result = bananalyst_core::ai::execute_job_with(&job, &transport, Some(&net), api_key.as_deref(), &|progress| {
-                let _ = tx_prog.send(Bg::AiProgress { seq, progress });
-                ctx_prog.request_repaint();
+            bananalyst_core::ai::execute_job_with(&job, &transport, Some(&net), api_key.as_deref(), &|progress| {
+                let _ = tx.send(Bg::AiProgress { seq, progress });
+                ctx.request_repaint();
             })
-            .map_err(|e| e.to_string());
-            let _ = tx.send(Bg::AiFinished { seq, result });
-            ctx2.request_repaint();
-        });
+            .map_err(|e| e.to_string())
+        };
+        self.in_background("The assistant", work, move |result| Bg::AiFinished { seq, result });
     }
 
     /// Text for a report or an interoperability export: payment card numbers
@@ -3275,16 +3639,13 @@ impl App {
         let r = capture::begin_web_capture(&mut doc.case, url);
         self.mark_dirty();
         let ticket = r.map_err(|e| e.to_string())?;
-        let (net, tx) = (self.engine.net.clone(), self.bg_tx.clone());
+        let (net, opening) = (self.engine.net.clone(), self.openings);
         self.busy = Some(format!("Capturing {}\u{2026}", ticket.url));
-        std::thread::spawn(move || {
-            let r = capture::fetch_web_capture(&net, &ticket);
-            let _ = tx.send(Bg::Captured(r));
-        });
+        self.in_background("The capture", move || capture::fetch_web_capture(&net, &ticket), move |r| Bg::ForCase { opening, work: CaseWork::Captured(r) });
         Ok(())
     }
 
-    pub fn start_rendered_capture(&mut self, url: &str, take_screenshot: bool, sign_c2pa: bool, ctx: &egui::Context) -> Result<(), String> {
+    pub fn start_rendered_capture(&mut self, url: &str, take_screenshot: bool, sign_c2pa: bool) -> Result<(), String> {
         let browser = bananalyst_core::web_capture::resolve_browser(self.prefs.capture_browser_path.as_deref())
             .ok_or_else(|| "No Chrome, Brave, Chromium, Edge, or Vivaldi browser was found. Set a custom browser path in Settings or use Zero-script raw HTTP.".to_string())?;
         let (r, proxy_url, user_agent, analyst) = {
@@ -3320,13 +3681,13 @@ impl App {
             timeout_secs: 60,
             allow_loopback_for_tests: false,
         };
-        let (net, tx, ctx2) = (self.engine.net.clone(), self.bg_tx.clone(), ctx.clone());
+        let (net, opening) = (self.engine.net.clone(), self.openings);
         self.busy = Some(format!("Preserving {} ({})\u{2026}", ticket.url, browser.name));
-        std::thread::spawn(move || {
-            let r = bananalyst_core::web_capture::fetch_rendered_web_capture(&net, &ticket, &opts);
-            let _ = tx.send(Bg::RenderedCaptured(Box::new(r)));
-            ctx2.request_repaint();
-        });
+        self.in_background(
+            "The capture",
+            move || bananalyst_core::web_capture::fetch_rendered_web_capture(&net, &ticket, &opts),
+            move |r| Bg::ForCase { opening, work: CaseWork::RenderedCaptured(Box::new(r)) },
+        );
         Ok(())
     }
 

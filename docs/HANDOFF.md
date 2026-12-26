@@ -152,6 +152,7 @@ crates/core   (bananalyst-core: no UI; everything here is unit-testable)
     chain.rs        Bitcoin (mempool.space) + Ethereum (Blockscout); flow(), with_props()
     chain_ext.rs    Smart contract (Blockscout + Sourcify) + zero-key Solana Public RPC
     tron_sol.rs     TronScan (Tron + Tether) and Solscan (Solana + Tether)
+    transfers.rs    What one transaction moved: totals per address and asset (Ethereum, Tron, Solana)
     identity.rs     Public profiles (GitHub + Bluesky) and Email profiles (Gravatar SHA-256 + Ubuntu HKP PGP)
     sources.rs      GLEIF (org/LEI/company_number), OpenSanctions, ThreatFox, Shodan InternetDB; dns/doh/rdap/crtsh/wayback
     mod.rs          Registers every built-in lookup (33 total; 32 passive, 1 active DNS)

@@ -12,7 +12,9 @@ use bananalyst_core::lookup::cyber::*;
 use bananalyst_core::lookup::identity::*;
 use bananalyst_core::lookup::offline::*;
 use bananalyst_core::lookup::sources::*;
-use bananalyst_core::lookup::{Draft, Lookup, Registry};
+use bananalyst_core::case::Case;
+use bananalyst_core::lookup::dns::DnsLookup;
+use bananalyst_core::lookup::{input_ref, Draft, Engine, JobEvent, Lookup, LookupOutput, LookupSpec, Registry};
 use bananalyst_core::model::*;
 use bananalyst_core::net::{CachedResponse, Net};
 use chrono::Utc;
@@ -586,4 +588,80 @@ fn split_email_lookups_defaults_combined_and_supports_standalone_gravatar_and_pg
     let p_out = PgpKeyserver::new().run_one(&RunInput::new(None, EntityKind::Email, "security@debian.org"), &net).unwrap();
     assert_eq!(p_out.evidence.len(), 1);
     assert!(has_entity(&p_out.results, EntityKind::Certificate, "0D59D2B15144766A"));
+}
+
+#[test]
+fn text_in_any_script_is_read_without_a_crash() {
+    // The website field of a GitHub profile is free text a stranger wrote.
+    for text in ["日本語サイト", "пример.рф", "straße-münchen.de", "examplé.com", "http://例え.jp", "HTTPS://éa", "€€€€"] {
+        for allow_bare_host in [true, false] {
+            let _ = clean_http_url(text, allow_bare_host);
+        }
+    }
+    let gh_in = RunInput::new(None, EntityKind::Username, "someone");
+    let gh = github_user_parse(&json!({"login": "someone", "name": "Some One", "blog": "日本語サイト"}), &gh_in);
+    assert!(has_entity(&gh, EntityKind::OnlineAccount, "https://github.com/someone"));
+    assert_eq!(clean_http_url("HTTPS://example.org/Über", false).as_deref(), Some("https://example.org/Über"));
+
+    // A key's user ID is free text too: "%" followed by a letter and an accent.
+    let pgp_in = RunInput::new(None, EntityKind::Email, "ops@example.org");
+    let keys = hkp_parse("pub:0123456789ABCDEF0123456789ABCDEF01234567:1:4096:1700000000::\nuid:100%aé Zo%C3%AB <zoe@example.org>:1700000000::\n", &pgp_in);
+    assert!(has_entity(&keys, EntityKind::Email, "zoe@example.org"));
+    assert!(has_entity(&keys, EntityKind::Person, "100%aé Zoë"));
+
+    // The offline decoders cut codes at fixed positions. Feed every one of
+    // them codes of every length in letters of one to four bytes.
+    let (decoder, net) = (OfflineDecode::new(), Net::new());
+    for &kind in &decoder.spec().accepts {
+        for prefix in ["", "G", "GB", "GB2", "GB29", "+44"] {
+            for ch in ["é", "€", "𝄞", "ß"] {
+                for n in 1..=40 {
+                    let value = format!("{prefix}{}", ch.repeat(n));
+                    let _ = decoder.run_one(&RunInput::new(None, kind, &value), &net);
+                }
+            }
+        }
+    }
+}
+
+/// A lookup with a fault in it, for `a_fault_inside_a_lookup_...`.
+struct Faulty(LookupSpec);
+
+impl Lookup for Faulty {
+    fn spec(&self) -> &LookupSpec {
+        &self.0
+    }
+    fn run_one(&self, input: &RunInput, _net: &Net) -> Result<LookupOutput, String> {
+        assert!(input.value != "bad.example", "a made-up fault");
+        Ok(LookupOutput { results: vec![Draft::properties(input_ref(input), vec![("seen".into(), "yes".into())])], ..Default::default() })
+    }
+}
+
+#[test]
+fn a_fault_inside_a_lookup_is_an_error_and_not_the_end_of_the_app() {
+    let mut spec = DnsLookup::new().spec().clone();
+    spec.id = "faulty".into();
+    let lookup = std::sync::Arc::new(Faulty(spec.clone()));
+    let engine = Engine::new(Net::new());
+    let mut case = Case::new("Faults", "tester");
+    let mut run = |values: &[&str]| {
+        let inputs = values.iter().map(|v| RunInput::new(None, EntityKind::Domain, *v)).collect();
+        engine.spawn(case.begin_run(&spec, inputs).unwrap(), lookup.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(event) = engine.poll().pop() {
+                return event;
+            }
+            assert!(std::time::Instant::now() < deadline, "the run never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    let JobEvent::Failed { message, .. } = run(&["bad.example"]) else { panic!("a run with only a fault fails") };
+    assert!(message.starts_with("bad.example: ") && message.contains("internal error") && message.contains("a made-up fault"), "{message}");
+
+    // The other items of the same run keep their results.
+    let JobEvent::Finished { output, .. } = run(&["good.example", "bad.example"]) else { panic!("a run with one good item finishes") };
+    assert_eq!(output.results.len(), 1);
+    assert!(output.notes.iter().any(|n| n.starts_with("bad.example: ")), "{:?}", output.notes);
 }

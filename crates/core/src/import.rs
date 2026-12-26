@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::case::{Case, CaseError};
 use crate::detect;
+use crate::export::is_marked_formula;
 use crate::extract::ExtractOptions;
 use crate::lookup::{Draft, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
@@ -20,7 +21,7 @@ use crate::util::shorten;
 
 /// Read CSV (RFC 4180: quoted fields, doubled quotes, commas and line breaks
 /// inside quotes). Tabs separate fields when the first line has tabs and no
-/// commas.
+/// commas. A field that was marked as text for spreadsheets loses the mark.
 pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let first = text.lines().next().unwrap_or("");
@@ -63,6 +64,9 @@ pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
         rows.push(row);
+    }
+    for cell in rows.iter_mut().flatten().filter(|c| is_marked_formula(c)) {
+        cell.remove(0);
     }
     rows
 }

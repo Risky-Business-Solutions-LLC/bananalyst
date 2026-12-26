@@ -571,6 +571,7 @@ dependencies = [
  "egui_extras",
  "egui_kittest",
  "keyring",
+ "known-folders",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "png 0.17.16",
@@ -3253,6 +3254,15 @@ checksum = "90ceaa75eb0036a32b6b9833962eb18137449e9817e2e586006471925b727fd5"
 dependencies = [
  "accesskit",
  "accesskit_consumer 0.35.0",
+]
+
+[[package]]
+name = "known-folders"
+version = "1.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

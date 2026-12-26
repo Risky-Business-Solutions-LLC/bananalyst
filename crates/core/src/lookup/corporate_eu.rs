@@ -27,6 +27,7 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use super::identity::clean_http_url;
+use super::names::{number_in_name, own_name, same_organisation, same_person, same_ship, settle, split_mark, unsettled_note, Found};
 use super::{input_ref, parse_json, result_limit, Draft, Lookup, LookupOutput, LookupSpec, RawEvidence};
 use crate::model::*;
 use crate::net::{encode_component, Net};
@@ -144,16 +145,44 @@ pub fn parse_fr_siren(raw: &str) -> Option<String> {
     }
 }
 
+fn fr_director_name(dir: &Value) -> Option<String> {
+    join_non_empty(&[non_empty(dir, "prenoms"), non_empty(dir, "nom")], " ")
+}
+
+fn fr_director_birth(dir: &Value) -> Option<&str> {
+    non_empty(dir, "date_de_naissance").or_else(|| non_empty(dir, "annee_de_naissance"))
+}
+
+/// The birth date (as far as the register gives it) of the one director in the
+/// answer who carries this name. Two dates are two people.
+fn fr_director_named<'a>(results: &'a [Value], name: &str) -> Option<Option<&'a str>> {
+    let mut births: Vec<Option<&str>> = Vec::new();
+    for dir in results.iter().flat_map(|r| r["dirigeants"].as_array().into_iter().flatten()) {
+        let birth = fr_director_birth(dir);
+        if fr_director_name(dir).is_some_and(|n| same_person(&n, name)) && !births.contains(&birth) {
+            births.push(birth);
+        }
+    }
+    match births.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
 pub fn fr_annuaire_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft> {
     let Some(results) = v["results"].as_array() else { return Vec::new() };
     let me = input_ref(input);
     let mut out = Vec::new();
+    let name_of = |rec: &'_ Value| non_empty(rec, "nom_complet").or_else(|| non_empty(rec, "nom_raison_sociale")).map(str::to_string);
+    let names: Vec<String> = results.iter().filter_map(name_of).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let director = (input.kind == EntityKind::Person).then(|| fr_director_named(results, &input.value)).flatten();
 
     for rec in results.iter().take(limit.clamp(1, 5)) {
         let Some(siren) = non_empty(rec, "siren") else { continue };
-        let name = non_empty(rec, "nom_complet")
-            .or_else(|| non_empty(rec, "nom_raison_sociale"))
-            .unwrap_or(siren);
+        // Several French companies can have one name: each keeps its own item.
+        let name = own_name(&name_of(rec).unwrap_or_else(|| siren.to_string()), &format!("SIREN {siren}"), &names, same_organisation);
+        let name = name.as_str();
         let org_ref = EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() };
 
         let mut org = Draft::entity(EntityKind::Organisation, name)
@@ -194,11 +223,10 @@ pub fn fr_annuaire_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft
                 }
             }
         }
-        if input.kind == EntityKind::Person {
-            org = org.link("officer_of", Direction::Incoming, me.clone());
-        } else {
-            org = org.link("registry_match", Direction::Incoming, me.clone());
-        }
+        let directs = director.is_some_and(|birth| {
+            rec["dirigeants"].as_array().into_iter().flatten().any(|d| fr_director_birth(d) == birth && fr_director_name(d).is_some_and(|n| same_person(&n, &input.value)))
+        });
+        org = org.link(if directs { "officer_of" } else { "registry_match" }, Direction::Incoming, me.clone());
         if let Some(dc) = non_empty(rec, "date_creation") {
             org = set_occurred_at(org, dc);
         }
@@ -262,13 +290,13 @@ pub fn fr_annuaire_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft
                 }
                 out.push(d);
             } else {
-                let Some(full) = join_non_empty(&[non_empty(dir, "prenoms"), non_empty(dir, "nom")], " ") else { continue };
+                let Some(full) = fr_director_name(dir) else { continue };
                 let mut d = Draft::entity(EntityKind::Person, &full)
                     .link("officer_of", Direction::Outgoing, org_ref.clone())
                     .prop("role", role)
                     .prop("source", "France Annuaire des Entreprises")
                     .quote(&format!("{full} — {role} at {name}"));
-                if let Some(dob) = non_empty(dir, "date_de_naissance").or_else(|| non_empty(dir, "annee_de_naissance")) {
+                if let Some(dob) = fr_director_birth(dir) {
                     d = d.prop("person.birth_date", dob);
                 }
                 if let Some(nat) = non_empty(dir, "nationalite") {
@@ -291,10 +319,10 @@ impl Lookup for FranceAnnuaire {
         if q.len() < 2 {
             return Err("enter a company name, SIREN/SIRET number, or director name".into());
         }
-        let query = if input.kind == EntityKind::CompanyNumber {
-            parse_fr_siren(q).unwrap_or_else(|| q.to_string())
-        } else {
-            q.to_string()
+        let query = match (input.kind, number_in_name(q, "SIREN ")) {
+            (_, Some(siren)) => siren.to_string(),
+            (EntityKind::CompanyNumber, _) => parse_fr_siren(q).unwrap_or_else(|| q.to_string()),
+            _ => q.to_string(),
         };
         let per_page = result_limit().clamp(1, 5);
         let url = format!(
@@ -313,6 +341,8 @@ impl Lookup for FranceAnnuaire {
         }
         if out.results.is_empty() {
             out.notes.push("France Annuaire des Entreprises returned no matching records.".into());
+        } else if input.kind == EntityKind::Person && fr_director_named(v["results"].as_array().map(Vec::as_slice).unwrap_or_default(), q).is_none() {
+            out.notes.push(format!("France's register did not settle who '{q}' is (no director of exactly that name, or several with different birth dates), so no company was linked as theirs."));
         }
         Ok(out)
     }
@@ -377,10 +407,17 @@ fn brreg_format_address(addr: &Value) -> Option<String> {
     join_non_empty(&[street.as_deref(), post.as_deref(), country], ", ")
 }
 
+/// The name of an Enhet's item. `names` are the names in the same answer:
+/// entities that share one stay apart.
+fn brreg_item_name(enhet: &Value, orgnr: &str, names: &[&str]) -> String {
+    own_name(non_empty(enhet, "navn").unwrap_or(orgnr), &format!("org.nr {orgnr}"), names, same_organisation)
+}
+
 /// Parse one Enhet object from `data.brreg.no/enhetsregisteret/api/enheter`.
-pub fn brreg_enhet_parse(enhet: &Value, input: &RunInput) -> Vec<Draft> {
+pub fn brreg_enhet_parse(enhet: &Value, input: &RunInput, names: &[&str]) -> Vec<Draft> {
     let Some(orgnr) = non_empty(enhet, "organisasjonsnummer") else { return Vec::new() };
-    let name = non_empty(enhet, "navn").unwrap_or(orgnr);
+    let name = brreg_item_name(enhet, orgnr, names);
+    let name = name.as_str();
     let me = input_ref(input);
     let org_ref = EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() };
     let mut out = Vec::new();
@@ -531,7 +568,7 @@ impl Lookup for NorwayBrreg {
         let mut out = LookupOutput::default();
         let mut matched: Vec<(String, String)> = Vec::new();
 
-        if let Some(orgnr) = parse_no_orgnr(q) {
+        if let Some(orgnr) = parse_no_orgnr(number_in_name(q, "org.nr ").unwrap_or(q)) {
             let url = format!("https://data.brreg.no/enhetsregisteret/api/enheter/{orgnr}");
             let r = net.get(&self.spec.source, &url, "application/json", self.spec.min_interval).map_err(|e| e.to_string())?;
             if r.status == 404 {
@@ -544,7 +581,7 @@ impl Lookup for NorwayBrreg {
             }
             let v = parse_json(&r, "Brønnøysundregistrene")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("Brønnøysund entity {orgnr}"), &r));
-            for d in brreg_enhet_parse(&v, input) {
+            for d in brreg_enhet_parse(&v, input, &[]) {
                 out.results.push(d.evidence(ev));
             }
             if let Some(name) = non_empty(&v, "navn") {
@@ -559,13 +596,15 @@ impl Lookup for NorwayBrreg {
             }
             let v = parse_json(&r, "Brønnøysundregistrene")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("Brønnøysund search for {q}"), &r));
-            for e in v["_embedded"]["enheter"].as_array().into_iter().flatten().take(size) {
-                for d in brreg_enhet_parse(e, input) {
+            let found = || v["_embedded"]["enheter"].as_array().into_iter().flatten();
+            let names: Vec<&str> = found().filter_map(|e| non_empty(e, "navn")).collect();
+            for e in found().take(size) {
+                for d in brreg_enhet_parse(e, input, &names) {
                     out.results.push(d.evidence(ev));
                 }
-                if let (Some(orgnr), Some(name)) = (non_empty(e, "organisasjonsnummer"), non_empty(e, "navn")) {
+                if let Some(orgnr) = non_empty(e, "organisasjonsnummer") {
                     if matched.len() < 2 {
-                        matched.push((orgnr.to_string(), name.to_string()));
+                        matched.push((orgnr.to_string(), brreg_item_name(e, orgnr, &names)));
                     }
                 }
             }
@@ -672,9 +711,20 @@ fn uk_format_address(addr: &Value) -> Option<String> {
     )
 }
 
-pub fn uk_ch_company_parse(v: &Value, input: &RunInput) -> Vec<Draft> {
+fn uk_ch_name(v: &Value) -> Option<&str> {
+    non_empty(v, "company_name").or_else(|| non_empty(v, "title"))
+}
+
+/// The name of a company's item. `names` are the names in the same answer: a
+/// dissolved company can share its name with a live one, and they stay apart.
+fn uk_ch_item_name(v: &Value, num: &str, names: &[&str]) -> String {
+    own_name(uk_ch_name(v).unwrap_or(num), &format!("UK {num}"), names, same_organisation)
+}
+
+pub fn uk_ch_company_parse(v: &Value, input: &RunInput, names: &[&str]) -> Vec<Draft> {
     let Some(num) = non_empty(v, "company_number") else { return Vec::new() };
-    let name = non_empty(v, "company_name").or_else(|| non_empty(v, "title")).unwrap_or(num);
+    let name = uk_ch_item_name(v, num, names);
+    let name = name.as_str();
     let me = input_ref(input);
     let org_ref = EntityRef::Key { kind: EntityKind::Organisation, value: name.to_string() };
     let mut out = Vec::new();
@@ -845,7 +895,7 @@ impl Lookup for UkCompaniesHouse {
         let mut out = LookupOutput::default();
         let mut target_company: Option<(String, String)> = None;
 
-        if let Some(num) = parse_uk_company_number(q) {
+        if let Some(num) = parse_uk_company_number(number_in_name(q, "UK ").unwrap_or(q)) {
             let url = format!("{UK_CH_BASE}/company/{num}");
             let r = net
                 .get_with(&self.spec.source, &url, "application/json", &[("Authorization", &auth)], self.spec.min_interval)
@@ -863,7 +913,7 @@ impl Lookup for UkCompaniesHouse {
             }
             let v = parse_json(&r, "UK Companies House")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("UK Companies House profile {num}"), &r));
-            for d in uk_ch_company_parse(&v, input) {
+            for d in uk_ch_company_parse(&v, input, &[]) {
                 out.results.push(d.evidence(ev));
             }
             let cname = non_empty(&v, "company_name").unwrap_or(&num).to_string();
@@ -882,14 +932,16 @@ impl Lookup for UkCompaniesHouse {
             }
             let v = parse_json(&r, "UK Companies House search")?;
             let ev = out.add_evidence(RawEvidence::from_http(&format!("UK Companies House search for {q}"), &r));
-            for item in v["items"].as_array().into_iter().flatten().take(items) {
-                for d in uk_ch_company_parse(item, input) {
+            let found = || v["items"].as_array().into_iter().flatten();
+            let names: Vec<&str> = found().filter_map(uk_ch_name).collect();
+            for item in found().take(items) {
+                for d in uk_ch_company_parse(item, input, &names) {
                     out.results.push(d.evidence(ev));
                 }
                 if target_company.is_none() {
-                    if let (Some(num), Some(title)) = (non_empty(item, "company_number"), non_empty(item, "title")) {
+                    if let Some(num) = non_empty(item, "company_number") {
                         if parse_uk_company_number(num).is_some() {
-                            target_company = Some((num.to_string(), title.to_string()));
+                            target_company = Some((num.to_string(), uk_ch_item_name(item, num, &names)));
                         }
                     }
                 }
@@ -962,163 +1014,245 @@ impl Default for GlobalFishingWatch {
     }
 }
 
-/// Clean an IMO, MMSI, callsign or vessel name into a GFW search query.
-pub fn normalize_vessel_query(raw: &str) -> String {
-    let t = raw.trim();
-    let up = t.to_ascii_uppercase();
-    if let Some(rest) = up.strip_prefix("IMO") {
-        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            return digits;
-        }
+/// What to search for, given the text of a ship's item, and the name that has
+/// to fit as well. Two ships can use one radio number (MMSI) or call sign, so
+/// the item of a possible match carries both: "DON TITO (MMSI 775998121)".
+fn vessel_query(raw: &str) -> (String, Option<&str>) {
+    let number = |text: &str, prefix: &str| {
+        let digits: String = text.trim().to_ascii_uppercase().strip_prefix(prefix)?.chars().filter(|c| c.is_ascii_digit()).collect();
+        // "IMOGENE 7" is a name.
+        (digits.len() >= 5).then_some(digits)
+    };
+    let (name, mark) = split_mark(raw);
+    let mark = mark.unwrap_or("");
+    if let Some(n) = number(name, "IMO").or_else(|| number(name, "MMSI")).or_else(|| number(mark, "IMO")) {
+        (n, None)
+    } else if let Some(n) = number(mark, "MMSI").or_else(|| mark.strip_prefix("call sign ").map(str::to_string)) {
+        (n, Some(name))
+    } else {
+        (raw.trim().to_string(), None)
     }
-    if let Some(rest) = up.strip_prefix("MMSI") {
-        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            return digits;
-        }
-    }
-    t.to_string()
 }
 
-pub fn gfw_vessels_parse(v: &Value, input: &RunInput, limit: usize) -> Vec<Draft> {
-    let Some(entries) = v["entries"].as_array() else { return Vec::new() };
-    let me = input_ref(input);
-    let mut out = Vec::new();
-    let mut seen_flags = Vec::new();
-    let mut seen_owners = Vec::new();
+/// Clean an IMO, MMSI, callsign or vessel name into a GFW search query.
+pub fn normalize_vessel_query(raw: &str) -> String {
+    vessel_query(raw).0
+}
 
-    for entry in entries.iter().take(limit.clamp(1, 5)) {
-        let sr = entry["selfReportedInfo"].as_array().and_then(|a| a.first());
-        let reg = entry["registryInfo"].as_array().and_then(|a| a.first());
+/// One ship in an answer of Global Fishing Watch. An entry holds several
+/// records of its ship: what its radio sent under each name and flag it had,
+/// and what registers say. A ship can also come as several entries.
+struct GfwShip<'a> {
+    /// Its place in the answer, which lists the best matches first.
+    place: usize,
+    entries: Vec<&'a Value>,
+}
 
-        let shipname = sr
-            .and_then(|s| non_empty(s, "shipname"))
-            .or_else(|| reg.and_then(|r| non_empty(r, "shipname")));
-        let imo = sr
-            .and_then(|s| non_empty(s, "imo"))
-            .or_else(|| reg.and_then(|r| non_empty(r, "imo")));
-        let ssvid = sr
-            .and_then(|s| non_empty(s, "ssvid"))
-            .or_else(|| reg.and_then(|r| non_empty(r, "ssvid")));
-        let flag = sr
-            .and_then(|s| non_empty(s, "flag"))
-            .or_else(|| reg.and_then(|r| non_empty(r, "flag")));
-        let callsign = sr
-            .and_then(|s| non_empty(s, "callsign"))
-            .or_else(|| reg.and_then(|r| non_empty(r, "callsign")));
-
-        let mut props = Vec::new();
-        if let Some(n) = shipname {
-            props.push(("vessel.name".into(), n.to_string()));
-        }
-        if let Some(i) = imo {
-            props.push(("vessel.imo".into(), format!("IMO {i}")));
-        }
-        if let Some(m) = ssvid {
-            props.push(("vessel.mmsi".into(), m.to_string()));
-        }
-        if let Some(f) = flag {
-            props.push(("vessel.flag".into(), f.to_string()));
-        }
-        if let Some(cs) = callsign {
-            props.push(("vessel.callsign".into(), cs.to_string()));
-        }
-        if let Some(first) = sr.and_then(|s| non_empty(s, "transmissionDateFrom")) {
-            props.push(("gfw.first_transmission".into(), first.to_string()));
-        }
-        if let Some(last) = sr.and_then(|s| non_empty(s, "transmissionDateTo")) {
-            props.push(("gfw.last_transmission".into(), last.to_string()));
-        }
-        if let Some(types) = reg.and_then(|r| r["shiptypes"].as_array()) {
-            let list: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
-            if !list.is_empty() {
-                props.push(("vessel.types".into(), list.join(", ")));
-            }
-        }
-        if let Some(gears) = entry["combinedSourcesInfo"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|c| c["geartypes"].as_array())
-        {
-            let list: Vec<&str> = gears.iter().filter_map(|g| non_empty(g, "name")).collect();
-            if !list.is_empty() {
-                props.push(("vessel.geartypes".into(), list.join(", ")));
-            }
-        }
-
-        if !props.is_empty() {
-            let summary = shipname.or(imo).or(ssvid).unwrap_or(&input.value);
-            out.push(
-                Draft::properties(me.clone(), props)
-                    .quote(&format!("Global Fishing Watch vessel: {summary}")),
-            );
-        }
-
-        // Cross-link IMO or MMSI if different from the input.
-        let norm_in = normalize_vessel_query(&input.value);
-        if let Some(i) = imo {
-            if !i.eq_ignore_ascii_case(&norm_in) {
-                let mut d = Draft::entity(EntityKind::Vessel, &format!("IMO {i}"))
-                    .link("same_vessel", Direction::Incoming, me.clone())
-                    .prop("source", "Global Fishing Watch")
-                    .quote(&format!("IMO {i} ({})", shipname.unwrap_or("vessel")));
-                if let Some(n) = shipname {
-                    d = d.label(&format!("{n} (IMO {i})"));
+impl<'a> GfwShip<'a> {
+    /// The ships of an answer.
+    fn all(answer: &'a Value) -> Vec<GfwShip<'a>> {
+        let entries = answer["entries"].as_array().into_iter().flatten().enumerate();
+        let mut found: Vec<GfwShip> = entries.map(|(place, e)| GfwShip { place, entries: vec![e] }).collect();
+        // Those with an IMO number come first, so that the others join them.
+        found.sort_by_key(|s| s.imos().is_empty());
+        let mut ships: Vec<GfwShip> = Vec::new();
+        for ship in found {
+            match ships.iter_mut().find(|s| s.is(&ship)) {
+                Some(s) => {
+                    s.place = s.place.min(ship.place);
+                    s.entries.extend(ship.entries);
                 }
-                out.push(d);
+                None => ships.push(ship),
             }
         }
-        if let Some(m) = ssvid {
-            if !m.eq_ignore_ascii_case(&norm_in) {
-                let mut d = Draft::entity(EntityKind::Vessel, m)
-                    .label(&format!("MMSI {m}"))
-                    .link("same_vessel", Direction::Incoming, me.clone())
-                    .prop("source", "Global Fishing Watch")
-                    .quote(&format!("MMSI {m} ({})", shipname.unwrap_or("vessel")));
-                if let Some(first) = sr.and_then(|s| non_empty(s, "transmissionDateFrom")) {
-                    d = set_occurred_at(d, first);
-                }
-                out.push(d);
-            }
-        }
-        if let Some(f) = flag {
-            if !seen_flags.iter().any(|x: &String| x.eq_ignore_ascii_case(f)) {
-                seen_flags.push(f.to_string());
-                out.push(
-                    Draft::entity(EntityKind::Location, f)
-                        .link("flagged_in", Direction::Incoming, me.clone())
-                        .prop("source", "Global Fishing Watch")
-                        .quote(&format!("Flag state: {f}")),
-                );
-            }
-        }
+        ships.sort_by_key(|s| s.place);
+        ships
+    }
 
-        // Registered owners
-        for own in entry["registryOwners"].as_array().into_iter().flatten().take(10) {
-            let Some(oname) = non_empty(own, "name") else { continue };
-            if seen_owners.iter().any(|x: &String| x.eq_ignore_ascii_case(oname)) {
-                continue;
+    /// True when both are one ship. An IMO number stays with a ship for life;
+    /// without one it takes the same name and the same radio number or call sign.
+    fn is(&self, other: &GfwShip) -> bool {
+        let (mine, theirs) = (self.imos(), other.imos());
+        if !mine.is_empty() && !theirs.is_empty() {
+            return mine.iter().any(|i| theirs.contains(i));
+        }
+        let same = |a: &Value, b: &Value, field: &str| matches!((non_empty(a, field), non_empty(b, field)), (Some(a), Some(b)) if same_ship(a, b));
+        let theirs = other.records();
+        self.records().iter().any(|a| theirs.iter().any(|b| same(a, b, "shipname") && (same(a, b, "ssvid") || same(a, b, "callsign"))))
+    }
+
+    /// Every record of the ship, the latest first.
+    fn records(&self) -> Vec<&'a Value> {
+        let lists = self.entries.iter().flat_map(|e| ["selfReportedInfo", "registryInfo"].map(|list| &e[list]));
+        let mut records: Vec<&Value> = lists.filter_map(Value::as_array).flatten().collect();
+        records.sort_by_key(|r| std::cmp::Reverse(non_empty(r, "transmissionDateTo").unwrap_or("")));
+        records
+    }
+
+    /// The different values of a field, the latest first.
+    fn values(&self, field: &str) -> Vec<&'a str> {
+        let mut values: Vec<&str> = Vec::new();
+        for v in self.records().into_iter().filter_map(|r| non_empty(r, field)) {
+            if !values.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+                values.push(v);
             }
-            seen_owners.push(oname.to_string());
-            let mut d = Draft::entity(EntityKind::Organisation, oname)
-                .link("owner_of", Direction::Outgoing, me.clone())
-                .prop("source", "Global Fishing Watch")
-                .quote(&format!("Registered owner: {oname}"));
-            if let Some(of) = non_empty(own, "flag") {
-                d = d.prop("owner.flag", of);
-            }
-            if let Some(df) = non_empty(own, "dateFrom") {
-                d = d.prop("owner.from", df);
-                d = set_occurred_at(d, df);
-            }
-            if let Some(dt) = non_empty(own, "dateTo") {
-                d = d.prop("owner.to", dt);
-            }
-            out.push(d);
+        }
+        values
+    }
+
+    fn imos(&self) -> Vec<&'a str> {
+        let is_imo = |i: &&str| i.len() == 7 && i.bytes().all(|b| b.is_ascii_digit()) && *i != "0000000";
+        self.values("imo").into_iter().filter(is_imo).collect()
+    }
+
+    /// True when the ship has the name, number or call sign of the searched item.
+    fn goes_by(&self, searched: &str) -> bool {
+        let (query, name) = vessel_query(searched);
+        let has = |field: &str, value: &str| self.values(field).iter().any(|v| same_ship(v, value));
+        let has_number = ["imo", "ssvid", "callsign"].iter().any(|field| has(field, &query));
+        match name {
+            Some(name) => has_number && has("shipname", name),
+            None => has_number || has("shipname", &query),
         }
     }
-    out
+
+    /// The value and label of its own item, when it is only a possible match.
+    fn item(&self) -> Option<(String, String)> {
+        let first = |field: &str| self.values(field).first().copied();
+        let name = first("shipname");
+        if let Some(imo) = self.imos().first() {
+            let value = format!("IMO {imo}");
+            return Some((value.clone(), name.map_or(value.clone(), |n| format!("{n} ({value})"))));
+        }
+        let mark = first("ssvid").map(|m| format!("MMSI {m}")).or_else(|| first("callsign").map(|c| format!("call sign {c}"))).or_else(|| first("flag").map(str::to_string));
+        let value = match (name, mark) {
+            (Some(name), Some(mark)) => format!("{name} ({mark})"),
+            (name, mark) => name.map(str::to_string).or(mark)?,
+        };
+        Some((value.clone(), value))
+    }
+
+    fn properties(&self) -> Vec<(String, String)> {
+        let mut props: Vec<(String, String)> = Vec::new();
+        props.extend(self.values("shipname").into_iter().map(|n| ("vessel.name".into(), n.into())));
+        props.extend(self.imos().into_iter().map(|i| ("vessel.imo".into(), format!("IMO {i}"))));
+        for (key, field) in [("vessel.mmsi", "ssvid"), ("vessel.flag", "flag"), ("vessel.callsign", "callsign")] {
+            props.extend(self.values(field).into_iter().map(|v| (key.into(), v.into())));
+        }
+        let sent = |field| self.entries.iter().filter_map(|e| e["selfReportedInfo"].as_array()).flatten().filter_map(move |r| non_empty(r, field));
+        props.extend(sent("transmissionDateFrom").min().map(|d| ("gfw.first_transmission".into(), d.into())));
+        props.extend(sent("transmissionDateTo").max().map(|d| ("gfw.last_transmission".into(), d.into())));
+        for (key, field) in [("vessel.types", "shiptypes"), ("vessel.geartypes", "geartypes")] {
+            let mut types: Vec<&str> = Vec::new();
+            let combined = self.entries.iter().filter_map(|e| e["combinedSourcesInfo"].as_array()).flatten();
+            for t in combined.filter_map(|c| c[field].as_array()).flatten().filter_map(|t| non_empty(t, "name")) {
+                if !types.contains(&t) {
+                    types.push(t);
+                }
+            }
+            if !types.is_empty() {
+                props.push((key.into(), types.join(", ")));
+            }
+        }
+        props
+    }
+
+    /// Its registered owners, each once.
+    fn owners(&self) -> Vec<(&'a str, &'a Value)> {
+        let mut owners: Vec<(&str, &Value)> = Vec::new();
+        for o in self.entries.iter().filter_map(|e| e["registryOwners"].as_array()).flatten() {
+            let Some(name) = non_empty(o, "name") else { continue };
+            if !owners.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                owners.push((name, o));
+            }
+        }
+        owners.truncate(10);
+        owners
+    }
+}
+
+/// The searched ship's details, or possible matches and a note when several
+/// ships carry its name or number, or none does.
+pub fn gfw_vessels_parse(v: &Value, input: &RunInput, limit: usize) -> (Vec<Draft>, Option<String>) {
+    let me = input_ref(input);
+    let mut out = Vec::new();
+    let ship = match settle(GfwShip::all(v), |s| s.goes_by(&input.value)) {
+        Found::One(ship) => ship,
+        Found::Unsettled { candidates, same } => {
+            let mut listed: Vec<String> = Vec::new();
+            for ship in &candidates {
+                let Some((value, label)) = ship.item() else { continue };
+                if listed.len() == limit.clamp(1, 10) || listed.contains(&value) || value.eq_ignore_ascii_case(input.value.trim()) {
+                    continue;
+                }
+                let mut d = Draft::entity(EntityKind::Vessel, &value)
+                    .label(&label)
+                    .link("possible_match", Direction::Incoming, me.clone())
+                    .prop("source", "Global Fishing Watch")
+                    .quote(&format!("Global Fishing Watch vessel: {label}"));
+                for (key, val) in ship.properties() {
+                    d = d.prop(&key, &val);
+                }
+                for (owner, _) in ship.owners() {
+                    d = d.prop("vessel.owner", owner);
+                }
+                out.push(d);
+                listed.push(value);
+            }
+            let note = (!listed.is_empty()).then(|| unsettled_note("Global Fishing Watch", &normalize_vessel_query(&input.value), same, listed.len(), candidates.len()));
+            return (out, note);
+        }
+    };
+
+    let name = ship.values("shipname").first().copied().unwrap_or("vessel");
+    out.push(Draft::properties(me.clone(), ship.properties()).quote(&format!("Global Fishing Watch vessel: {name}")));
+
+    // Cross-link the other numbers it goes by.
+    let searched = normalize_vessel_query(&input.value);
+    for imo in ship.imos().into_iter().filter(|i| **i != searched) {
+        out.push(
+            Draft::entity(EntityKind::Vessel, &format!("IMO {imo}"))
+                .label(&format!("{name} (IMO {imo})"))
+                .link("same_vessel", Direction::Incoming, me.clone())
+                .prop("source", "Global Fishing Watch")
+                .quote(&format!("IMO {imo} ({name})")),
+        );
+    }
+    for mmsi in ship.values("ssvid").into_iter().filter(|m| **m != searched) {
+        let d = Draft::entity(EntityKind::Vessel, mmsi)
+            .label(&format!("MMSI {mmsi}"))
+            .link("same_vessel", Direction::Incoming, me.clone())
+            .prop("source", "Global Fishing Watch")
+            .quote(&format!("MMSI {mmsi} ({name})"));
+        let first = ship.records().into_iter().filter(|r| non_empty(r, "ssvid") == Some(mmsi)).filter_map(|r| non_empty(r, "transmissionDateFrom")).min();
+        out.push(set_occurred_at(d, first.unwrap_or("")));
+    }
+    for flag in ship.values("flag") {
+        out.push(
+            Draft::entity(EntityKind::Location, flag)
+                .link("flagged_in", Direction::Incoming, me.clone())
+                .prop("source", "Global Fishing Watch")
+                .quote(&format!("Flag state: {flag}")),
+        );
+    }
+    for (owner, record) in ship.owners() {
+        let mut d = Draft::entity(EntityKind::Organisation, owner)
+            .link("owner_of", Direction::Outgoing, me.clone())
+            .prop("source", "Global Fishing Watch")
+            .quote(&format!("Registered owner: {owner}"));
+        if let Some(of) = non_empty(record, "flag") {
+            d = d.prop("owner.flag", of);
+        }
+        if let Some(df) = non_empty(record, "dateFrom") {
+            d = d.prop("owner.from", df);
+            d = set_occurred_at(d, df);
+        }
+        if let Some(dt) = non_empty(record, "dateTo") {
+            d = d.prop("owner.to", dt);
+        }
+        out.push(d);
+    }
+    (out, None)
 }
 
 impl Lookup for GlobalFishingWatch {
@@ -1145,9 +1279,9 @@ impl Lookup for GlobalFishingWatch {
         if query.chars().count() < 3 {
             return Err("enter an IMO number, MMSI, call sign, or vessel name (at least 3 characters)".into());
         }
-        let limit = result_limit().clamp(1, 5);
+        // 50 is the most it gives: enough to see whether a name is unique.
         let url = format!(
-            "https://gateway.api.globalfishingwatch.org/v3/vessels/search?query={}&datasets[0]=public-global-vessel-identity:latest&limit={limit}",
+            "https://gateway.api.globalfishingwatch.org/v3/vessels/search?query={}&datasets[0]=public-global-vessel-identity:latest&includes[0]=OWNERSHIP&limit=50",
             encode_component(&query)
         );
         let auth = format!("Bearer {}", key.trim());
@@ -1163,9 +1297,9 @@ impl Lookup for GlobalFishingWatch {
         let v = parse_json(&r, "Global Fishing Watch")?;
         let mut out = LookupOutput::default();
         let ev = out.add_evidence(RawEvidence::from_http(&format!("Global Fishing Watch vessel search for {query}"), &r));
-        for d in gfw_vessels_parse(&v, input, limit) {
-            out.results.push(d.evidence(ev));
-        }
+        let (drafts, note) = gfw_vessels_parse(&v, input, result_limit());
+        out.results.extend(drafts.into_iter().map(|d| d.evidence(ev)));
+        out.notes.extend(note);
         if out.results.is_empty() {
             out.notes.push("Global Fishing Watch returned no matching vessels.".into());
         }

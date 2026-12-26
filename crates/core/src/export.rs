@@ -3,6 +3,7 @@
 //! Cytoscape. Rejected items are excluded by default unless `include_rejected`
 //! is set.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
@@ -264,11 +265,40 @@ pub fn export_stix_21(case: &Case, include_rejected: bool) -> Result<String, ser
     serde_json::to_string_pretty(&bundle)
 }
 
+/// Whether a spreadsheet would calculate a cell instead of showing it, as in
+/// `=HYPERLINK(...)`, `@SUM(...)` or `-2+cmd|...`. A number may have its sign.
+/// See <https://owasp.org/www-community/attacks/CSV_Injection>.
+fn is_formula(cell: &str) -> bool {
+    let mut chars = cell.trim_start().chars();
+    match chars.next() {
+        Some('=' | '@' | '\u{ff1d}' | '\u{ff20}' | '\u{ff0b}' | '\u{ff0d}') => true,
+        Some('+' | '-') => !chars.all(|c| c.is_ascii_digit() || matches!(c, ' ' | '.' | ',')),
+        _ => false,
+    }
+}
+
+/// A cell that a spreadsheet shows as it is: a formula gets an apostrophe in
+/// front, because its text can come from a page that someone else wrote.
+fn mark_formula(cell: &str) -> Cow<'_, str> {
+    if is_formula(cell.trim_start_matches('\'')) {
+        format!("'{cell}").into()
+    } else {
+        cell.into()
+    }
+}
+
+/// Whether this or another program marked a cell in that way.
+pub(crate) fn is_marked_formula(cell: &str) -> bool {
+    cell.starts_with('\'') && is_formula(cell.trim_start_matches('\''))
+}
+
 fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
+    let s = mark_formula(s);
+    // Some programs split a line at a semicolon or a tab as well.
+    if s.contains([',', ';', '\t', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s.into_owned()
     }
 }
 

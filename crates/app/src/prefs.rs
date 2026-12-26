@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use bananalyst_core::util::home_dir;
 use serde::{Deserialize, Serialize};
 
 const KEYCHAIN_SERVICE: &str = "org.bananalyst.api-keys";
@@ -95,6 +96,17 @@ pub struct Prefs {
     /// Remembered window size, position, and maximized state across launches.
     #[serde(default)]
     pub window: Option<WindowBounds>,
+    /// A copy made when the app ended and the case could not be saved. The
+    /// analyst is told about it at the next start.
+    #[serde(default)]
+    pub kept_copy: Option<KeptCopy>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KeptCopy {
+    /// The case file that could not be saved.
+    pub of: PathBuf,
+    pub copy: PathBuf,
 }
 
 /// Last window size, position, and maximized state, saved across launches.
@@ -291,10 +303,15 @@ pub fn plugins_dir() -> Option<PathBuf> {
 }
 
 pub fn documents_dir() -> PathBuf {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents")).unwrap_or_else(|| PathBuf::from("."))
+    // On Windows, Documents can be moved to another drive or into OneDrive.
+    #[cfg(windows)]
+    let moved = known_folders::get_known_folder_path(known_folders::KnownFolder::Documents);
+    #[cfg(not(windows))]
+    let moved = None;
+    moved.or_else(|| home_dir().map(|h| h.join("Documents"))).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Where new cases are stored: ~/Documents/Bananalyst Cases (or
+/// Where new cases are stored: "Bananalyst Cases" in the Documents folder (or
 /// $BANANALYST_HOME/Cases for tests and portable installs).
 pub fn cases_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("BANANALYST_HOME") {
@@ -330,7 +347,8 @@ pub fn recent_cases(n: usize) -> Vec<PathBuf> {
 
 /// The analyst name to start with: the computer account's user name.
 pub fn default_analyst() -> String {
-    std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "Analyst".into())
+    let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" });
+    user.ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "Analyst".into())
 }
 
 // ----- the master passphrase -------------------------------------------------
@@ -370,6 +388,10 @@ impl Prefs {
     }
 
     pub fn save(&self) {
+        // Tests share one home folder with the documentation screenshots.
+        if cfg!(test) {
+            return;
+        }
         if let Some(d) = app_dir() {
             let _ = std::fs::create_dir_all(&d);
             let _ = std::fs::write(d.join("prefs.json"), serde_json::to_vec_pretty(self).unwrap_or_default());
@@ -518,6 +540,13 @@ mod tests {
         assert_eq!(p.recent[0], PathBuf::from("/cases/5.bcase"));
         assert_eq!(p.recent.iter().filter(|x| x.ends_with("5.bcase")).count(), 1);
         assert_eq!(p.recent[1], PathBuf::from("/cases/11.bcase"));
+    }
+
+    /// A path that is not absolute depends on where the app was started from.
+    #[test]
+    fn new_cases_go_to_the_documents_folder() {
+        assert!(documents_dir().is_absolute(), "{:?}", documents_dir());
+        assert!(!cfg!(windows) || default_analyst() != "Analyst");
     }
 
     #[test]

@@ -567,12 +567,12 @@ pub fn inspect_program(program: &Path, binary: &str, src: Option<&Path>) -> (Pro
     // The tool's code: its downloaded source, or its package in its own environment.
     let mut dirs: Vec<PathBuf> = src.map(|s| vec![s.to_path_buf()]).unwrap_or_default();
     if let Some(venv) = program.canonicalize().ok().and_then(|p| p.parent().and_then(|b| b.parent()).map(Path::to_path_buf)) {
-        if let Ok(rd) = std::fs::read_dir(venv.join("lib")) {
-            for py in rd.flatten() {
-                let pkg = py.path().join("site-packages").join(binary.replace('-', "_"));
-                if pkg.is_dir() && dirs.iter().all(|d| !pkg.starts_with(d)) {
-                    dirs.push(pkg);
-                }
+        // lib/python3.12/site-packages, on Windows Lib/site-packages.
+        let lib = venv.join("lib");
+        for lib in std::fs::read_dir(&lib).into_iter().flatten().flatten().map(|py| py.path()).chain([lib]) {
+            let pkg = lib.join("site-packages").join(binary.replace('-', "_"));
+            if pkg.is_dir() && dirs.iter().all(|d| !pkg.starts_with(d)) {
+                dirs.push(pkg);
             }
         }
     }

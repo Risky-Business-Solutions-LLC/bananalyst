@@ -709,3 +709,48 @@ Prepared Bananalyst **1.0.0** on `milestone-5-release-prep` (and clean zero-priv
 | --- | --- |
 | Matte-black desktop app icon (`crates/app/assets/bananalyst-app-icon.png`, `style.rs`, `main.rs`, `release.yml`) | Added a dedicated `1024×1024` matte-black background yellow-banana app icon (replacing the transparent PNG that macOS wrapped in a default white squircle) for macOS `.icns`, Linux `.deb`/`.AppImage`, and the runtime window icon, while preserving the transparent banana logo for the Welcome screen, `Help > About`, and `README.md`. |
 | Strictly lazy OS Keychain loading (`prefs.rs`, `app.rs`, `dialogs.rs`, `plugins.rs`) | Eliminated all OS Keychain reads from app startup (`App::new`, `reload_tools`), opening Settings, and opening Plugins so users never see an unexpected Keychain access popup before the window opens. Non-secret saved key names are cached in `prefs.saved_keys` (never secret values); secrets and master passphrases are fetched lazily only at the moment a keyed lookup/tool runs, an encrypted `.bcase` is opened, or the user clicks *Check saved keys* in Settings. |
+
+
+## Unreleased — 2026-12-25: fixes from a code review of v1.2.0
+
+A review of the code found 16 problems by running it and five more by reading. This section covers all of them, and the ones that came up on the way.
+
+| Problem | Cause | What changed |
+| --- | --- | --- |
+| Details of another company or person of a similar name on an item, up to a sanctions flag | Registers answer a name search with whatever comes close, and thirteen lookups took the first answer. | `lookup/names.rs`: a record belongs to the searched item only when it has the same name and no other record in the answer does. Everything else is a possible match, an item of its own. |
+| In a case with Tor or a proxy, DNS, tools and plugins went out directly | Only requests through `net.rs` followed the setting. | What makes its own connections is refused unless it is known to follow the proxy. Manifests say so (`proxy`, `offline`; plugins `"proxy": true` or `"network": false`). A proxy that cannot be used stops every request. |
+| A readable backup next to a protected case | Protecting encrypted the case file only. | Its backups are encrypted with the same key. "Protected" is said only after the file has been written. |
+| The chat of one case went along to the next | The assistant was cleared on closing, not on opening over an open case. | One place clears it for opening, creating and closing. |
+| Captures, time-stamps and lookups landed in the wrong case, or used its network settings | A finished job was added to whichever case was open. | Jobs belong to the case they were started for. Its results wait in memory until it is opened again. Each opened case has a network client of its own. |
+| Text in some scripts ended the app | Text was cut at byte positions, which can fall inside a character. | Cuts at character boundaries. A fault in a lookup or in any other background work is reported as an error (`util::guarded`). |
+| Notes and unsaved changes lost on closing | A note was stored only when its box lost the focus, and the window closed whether or not the save had worked. | What is being typed is stored first. When a save fails, the case stays open and the analyst chooses. Cmd+Q saves too, and what cannot be saved is offered at the next start. |
+| Wrong amounts of payments | A second payment replaced the first, only the last transfer of a transaction counted, failed payments counted, and ERC-20 transfers were never read. | One link per payment, exact sums per transaction (`lookup/transfers.rs`), failed payments without an amount, token transfers read, unknown tokens shown with their contract. |
+| Merging two items dropped payments | One link of each kind was kept. | Links become one only when they state the same fact (`Relationship::same_fact`). |
+| LittleSis linked a company to itself and lost donations | The second party was always taken for the other side. | The other side is the party that was not searched, and every donation is kept with its period. |
+| One ship with the names and numbers of five | The details of all results went to the searched ship. | Only a single ship with that name or number gives its details; owners are now asked for. |
+| The assistant read only the first 24 KB of a text without saying so | A fixed cut, and no context size for Ollama. | Texts are read in parts that are named, with a button to read on. Quotes are checked against the whole text. Broken-off answers are errors. |
+| A slow local model was cut off after five minutes | One limit for the whole answer. | The limit is on silence: ten minutes for this computer, five for a service. |
+| The preset cloud models no longer existed | Retired by their providers. | Current models; the temperature is left out for models that refuse it. |
+| The case search crashed or missed text | It searched a lower-case copy and used its positions in the text, and cut at 256 KB. | Positions are counted in the text itself, up to 8 MB. |
+| Merging a case swapped the names and references of its sources | Two arguments in the wrong order. | Fixed; a source that both cases have stays one. |
+| Phone numbers shown as payment cards | One in ten German mobile numbers passes the card check. | A number with "+" and at most 15 digits is a phone number. |
+| Text of an export calculated as a formula in a spreadsheet | Cells starting with `=`, `+`, `-` or `@`. | An apostrophe in front, taken off again on import. |
+| Backslashes and lost underscores in names in the report | The PDF undid only two of the escapes, the screen none. | `report::plain_text` undoes exactly what the report escapes, for both. |
+| Nothing was saved after a case was renamed during a save | The save was matched by path. | Renaming waits for the save. |
+| Windows: a crash while saving could leave no case file | The old file was deleted first. | The new file replaces the old one in one step, tried again while another program has it open. |
+| Windows: new cases in a hidden folder | There is no `HOME`. | Windows is asked for the Documents folder. |
+| Windows: no command-line tool was ever found, and none could be installed | Names without `.exe`, a Mac's folders, a cleared environment without `SystemRoot`. | Endings, Python's own folders, the variables that programs need, no console windows, environments with `Scripts`. What comes from Homebrew has to be installed from its website. |
+| Empty boxes in place of arrows, as in the links of the case search | The fonts of the app have no arrows. | A font that comes with egui is the last resort for proportional text too. |
+| The tools window was wider than its content, showed one tool at a time, and its form was longer than a small screen | Lines that did not wrap, and a list that never got more room than a new window has. | Lines wrap, the list is up to 520 high, the form scrolls. |
+
+Old cases load unchanged. Amounts, sources and ship details that an old case already holds stay as they are until the lookup is run again.
+
+### Verification
+* `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, for Linux and for Windows (`x86_64-pc-windows-gnu`).
+* `cargo test --workspace` on Linux: **415 pass**, 0 fail, 13 opt-in ignored (316 before).
+* The same tests as a Windows program under Wine: **406 pass**, 0 fail. Some tests are for one system only.
+* Every fix was taken out again to see its test fail. No test covers that Windows opens no console windows for tools, nor the variables `SystemRoot` (Wine sets it anyway), `PATHEXT` and `PROCESSOR_ARCHITECTURE`.
+* With the Windows program under Wine, the app's installer installed yt-dlp from the internet, found it and ran it.
+* Changed lookups tried against the real services: SEC EDGAR, GLEIF, the French and Norwegian registers, LittleSis, ProPublica, Solana and Tron.
+* Not tried there: the Ethereum lookups, the US lobbying and campaign finance registers, the lookups that need a key (OpenSanctions, OCCRP Aleph, UK Companies House, Global Fishing Watch, Solscan) and the cloud models. Their tests use a stand-in server or saved answers.
+* `cargo build --release`: 0 warnings.

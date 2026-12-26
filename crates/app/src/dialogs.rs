@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use bananalyst_core::canvas::{SearchHit, MAX_SEARCHED_BYTES};
 use bananalyst_core::case::{Case, ItemRef};
 use bananalyst_core::extract::ExtractOptions;
 use bananalyst_core::import::{self, CsvPlan};
 use bananalyst_core::model::*;
+use bananalyst_core::util::guarded;
 use bananalyst_core::{capture, tools};
 use eframe::egui::{self, RichText};
 use egui_phosphor::regular as icon;
@@ -103,7 +105,22 @@ pub enum UpdateCheckState {
     Error(String),
 }
 
+/// One answer to [`Dialog::Ask`], and what happens then.
+pub struct Answer {
+    label: String,
+    then: Box<dyn FnOnce(&mut App)>,
+}
+
+impl Answer {
+    pub fn new(label: impl Into<String>, then: impl FnOnce(&mut App) + 'static) -> Answer {
+        Answer { label: label.into(), then: Box::new(then) }
+    }
+}
+
 pub enum Dialog {
+    /// A question before something would be lost. The first answer is the one
+    /// to recommend, and Cancel changes nothing. Without answers: a message.
+    Ask { title: String, text: String, answers: Vec<Answer> },
     /// A case protected by an older per-case passphrase.
     Unlock { path: PathBuf, pass: String, remember: bool, error: Option<String> },
     /// Unlock a protected `.bcase` file in order to merge it into the open case.
@@ -182,7 +199,9 @@ pub enum Dialog {
     ImportTool { tool: usize, input: String, error: Option<String> },
     ImportCsv { form: Option<CsvForm>, error: Option<String> },
     ImportList { error: Option<String> },
-    CaseSearch { query: String, focused: bool },
+    /// The matches are kept with the query and the state of the case they are
+    /// for, because searching every text again for each frame would be slow.
+    CaseSearch { query: String, focused: bool, found: Option<(String, u64, Vec<SearchHit>)> },
     Merge { ids: Vec<Id>, keep: Id },
     About,
 }
@@ -244,7 +263,7 @@ impl Dialog {
         Dialog::ImportList { error: None }
     }
     pub fn case_search() -> Dialog {
-        Dialog::CaseSearch { query: String::new(), focused: false }
+        Dialog::CaseSearch { query: String::new(), focused: false, found: None }
     }
     pub fn merge(ids: Vec<Id>) -> Dialog {
         let keep = ids[0];
@@ -434,6 +453,16 @@ impl Dialog {
         }
     }
 
+    /// Whether something would be lost with this dialog: a text, settings, or
+    /// the recovery key that is shown only once.
+    pub fn holds_work(&self) -> bool {
+        match self {
+            Dialog::Paste { .. } | Dialog::Question { .. } | Dialog::Hypothesis { .. } | Dialog::Claim { .. } | Dialog::AddSourceForClaim { .. } | Dialog::Settings { .. } => self.has_input(),
+            Dialog::Recovery { stored, .. } => !stored,
+            _ => false,
+        }
+    }
+
     /// Show the dialog. Returns false when it should close.
     pub fn show(&mut self, app: &mut App, ctx: &egui::Context) -> bool {
         let p = app.pal;
@@ -449,6 +478,30 @@ impl Dialog {
         let modal = egui::Modal::new(egui::Id::new("dialog")).frame(style::dialog_frame(&p).inner_margin(egui::Margin::same(style::tokens::SP6 as i8))).show(ctx, |ui| {
             ui.set_width(width);
             match self {
+                Dialog::Ask { title, text, answers } => {
+                    ui.heading(format!("{} {title}", icon::WARNING));
+                    ui.label(text.as_str());
+                    let mut chosen = None;
+                    let main = answers.first().map_or("OK".to_string(), |a| a.label.clone());
+                    let cancel = (!answers.is_empty()).then_some("Cancel");
+                    match dialog_buttons(ui, &p, &main, true, Submit::Return, cancel, |ui| {
+                        for (i, a) in answers.iter().enumerate().skip(1) {
+                            if ui.button(&a.label).clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                    }) {
+                        Choice::Primary => chosen = Some(0),
+                        Choice::Cancel => keep = false,
+                        Choice::None => {}
+                    }
+                    if let Some(i) = chosen {
+                        keep = false;
+                        if i < answers.len() {
+                            (answers.swap_remove(i).then)(app);
+                        }
+                    }
+                }
                 Dialog::Unlock { path, pass, remember, error } => {
                     ui.heading("Open protected case");
                     ui.label(path.display().to_string());
@@ -597,7 +650,7 @@ impl Dialog {
                     }) {
                         Choice::Primary => {
                             *error = None;
-                            app.start_change_master_passphrase(current.clone(), new1.clone(), *update_keychain, ctx);
+                            app.start_change_master_passphrase(current.clone(), new1.clone(), *update_keychain);
                         }
                         Choice::Cancel => keep = false,
                         Choice::None => {}
@@ -734,7 +787,7 @@ impl Dialog {
                         Choice::Primary => {
                             let res = match *mode {
                                 CaptureMode::RawHttp => app.start_capture(url),
-                                CaptureMode::RenderedWacz => app.start_rendered_capture(url, *take_screenshot, *sign_c2pa, ctx),
+                                CaptureMode::RenderedWacz => app.start_rendered_capture(url, *take_screenshot, *sign_c2pa),
                             };
                             match res {
                                 Ok(()) => keep = false,
@@ -1399,7 +1452,7 @@ impl Dialog {
                         keep = false;
                     }
                 }
-                Dialog::CaseSearch { query, focused } => {
+                Dialog::CaseSearch { query, focused, found } => {
                     ui.heading(format!("{} Search whole case", icon::MAGNIFYING_GLASS));
                     ui.label(RichText::new("Searches items, properties, notes, links, evidence text, questions, hypotheses, and claims.").small().color(c(p.text_muted)));
                     let r = ui.add(egui::TextEdit::singleline(query).hint_text("Type one or more words\u{2026}").desired_width(f32::INFINITY));
@@ -1407,9 +1460,21 @@ impl Dialog {
                         r.request_focus();
                         *focused = true;
                     }
-                    let hits = app.case().map(|c| c.search_all(query)).unwrap_or_default();
+                    let state = app.doc.as_ref().map_or(0, |d| d.dirty_epoch);
+                    if !found.as_ref().is_some_and(|(q, s, _)| q == query && *s == state) {
+                        let hits = app.case().map(|c| c.search_all(query)).unwrap_or_default();
+                        *found = Some((query.clone(), state, hits));
+                    }
+                    let hits = found.as_ref().map_or(&[][..], |(_, _, hits)| hits);
                     if !query.trim().is_empty() {
-                        ui.label(RichText::new(format!("{} match{}", hits.len(), if hits.len() == 1 { "" } else { "es" })).small().color(c(p.text_muted)));
+                        let mut count = format!("{} match{}", hits.len(), if hits.len() == 1 { "" } else { "es" });
+                        let (mb, long) = (MAX_SEARCHED_BYTES / (1024 * 1024), app.case().map_or(0, |c| c.texts_searched_in_part()));
+                        match long {
+                            0 => {}
+                            1 => count.push_str(&format!(". One evidence text is so long that only its first {mb} MB are searched.")),
+                            _ => count.push_str(&format!(". {long} evidence texts are so long that only their first {mb} MB are searched.")),
+                        }
+                        ui.label(RichText::new(count).small().color(c(p.text_muted)));
                     }
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         for h in hits.iter().take(120) {
@@ -1476,7 +1541,11 @@ impl Dialog {
                     }
                 }
                 Dialog::Plugins(st) => {
-                    keep = plugins::show(app, ui, st);
+                    // Without this, the list would keep the height that a new window has.
+                    ui.set_max_height(ctx.content_rect().height() - 3.0 * style::tokens::SP6);
+                    // The form for a new tool can be longer than the screen. The lists scroll by themselves.
+                    let form = st.tab == 1;
+                    keep = egui::ScrollArea::new([false, form]).show(ui, |ui| plugins::show(app, ui, st)).inner;
                 }
                 Dialog::About => {
                     ui.horizontal(|ui| {
@@ -2110,14 +2179,14 @@ impl Dialog {
                                     ui.label("Outbound proxy (HTTP, HTTPS, SOCKS5, or SOCKS5h/Tor)");
                                     ui.horizontal(|ui| {
                                         ui.add(egui::TextEdit::singleline(&mut f.proxy_url).hint_text("e.g. socks5h://127.0.0.1:9050 or http://127.0.0.1:8080").desired_width(380.0));
-                                        if ui.small_button("Tor preset").on_hover_text("Route HTTP lookups, captures, and CLI tools through local Tor with remote DNS (socks5h://127.0.0.1:9050)").clicked() {
+                                        if ui.small_button("Tor preset").on_hover_text("Send lookups, captures and the tools that can use it through local Tor, with remote DNS (socks5h://127.0.0.1:9050)").clicked() {
                                             f.proxy_url = TOR_PROXY_URL.to_string();
                                         }
                                         if !f.proxy_url.is_empty() && ui.small_button("Clear").clicked() {
                                             f.proxy_url.clear();
                                         }
                                     });
-                                    ui.label(RichText::new("Use socks5h:// (not socks5://) for Tor so DNS resolves remotely without leaking locally. Proxy credentials are redacted from the audit log.").small().color(c(p.text_muted)));
+                                    ui.label(RichText::new("Use socks5h:// (not socks5://) for Tor so DNS resolves remotely without leaking locally. The DNS lookup, and tools and plugins that cannot use the proxy, are blocked in this case. Proxy credentials are redacted from the audit log.").small().color(c(p.text_muted)));
 
                                     style::section(ui, &p, "HTTP User-Agent profile");
                                     ui.horizontal_wrapped(|ui| {
@@ -2190,7 +2259,7 @@ impl Dialog {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Model name");
-                                    ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-2.5-flash, claude-sonnet-4-20250514").desired_width(260.0));
+                                    ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-3.5-flash-lite, claude-sonnet-5-6").desired_width(260.0));
                                     let probing = ai_probe.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
                                     if ui.add_enabled(!probing, egui::Button::new("Test & detect models")).clicked() {
                                         let slot = Arc::new(Mutex::new(None));
@@ -2214,7 +2283,7 @@ impl Dialog {
                                         });
                                         let ctx2 = ctx.clone();
                                         std::thread::spawn(move || {
-                                            let res = bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string());
+                                            let res = guarded("The test", || bananalyst_core::ai::probe_models_checked(local_only, &cfg_clone, &net, key.as_deref()).map_err(|e| e.to_string()));
                                             *slot.lock().expect("ai probe lock") = Some(res);
                                             ctx2.request_repaint();
                                         });
@@ -2519,7 +2588,7 @@ fn render_connection_test(
         let (net, kind) = (app.engine.net.clone(), l.spec().accepts.first().copied().unwrap_or(EntityKind::Other));
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let r = l.run_one(&RunInput::new(None, kind, sample), &net);
+            let r = bananalyst_core::lookup::run_guarded(l.as_ref(), &RunInput::new(None, kind, sample), &net);
             *s.lock().expect("slot") = Some(match r {
                 Ok(o) => format!("OK: connected ({} results, {} responses)", o.results.len(), o.evidence.len()),
                 Err(e) => format!("Failed: {e}"),

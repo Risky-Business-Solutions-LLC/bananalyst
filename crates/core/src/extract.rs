@@ -496,26 +496,41 @@ pub fn mask_card(number: &str) -> String {
     format!("{}{}{}", &d[..6], "X".repeat(d.len() - 10), &d[d.len() - 4..])
 }
 
-/// Every payment card number in `text` (with or without spaces or dashes)
-/// replaced by its masked form. Other digit runs are left alone: a run is
-/// masked only if a card network's prefix, length and Luhn check all match.
+/// Whether a number is written as an international phone number: after a "+"
+/// and with at most 15 digits (E.164). One in ten German mobile numbers passes
+/// for a Visa card otherwise. A "+" right after a letter or a digit stands for
+/// a space, as in the web address "?q=card+4111...".
+fn is_international_phone(text: &str, number: regex::Match) -> bool {
+    let digits = number.as_str().bytes().filter(u8::is_ascii_digit).count();
+    let before = text[..number.start()].strip_suffix('+');
+    digits <= 15 && before.is_some_and(|b| !b.ends_with(char::is_alphanumeric))
+}
+
+/// The payment card numbers in a text, with or without spaces or dashes: digit
+/// runs for which a card network's prefix, length and Luhn check all match.
+fn cards_in(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    CARD.find_iter(text).filter(|m| card_brand(m.as_str()).is_some() && !is_international_phone(text, *m))
+}
+
+/// Every payment card number in `text` replaced by its masked form. Other digit
+/// runs are left alone.
 pub fn mask_cards_in(text: &str) -> String {
-    CARD.replace_all(text, |c: &regex::Captures| {
-        let m = &c[0];
-        if card_brand(m).is_some() {
-            mask_card(m)
-        } else {
-            m.to_string()
-        }
-    })
-    .into_owned()
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for m in cards_in(text) {
+        out.push_str(&text[done..m.start()]);
+        out.push_str(&mask_card(m.as_str()));
+        done = m.end();
+    }
+    out + &text[done..]
 }
 
 /// ISIN (ISO 6166): two letters, nine characters, a Luhn check digit over
 /// the letters written as numbers (A = 10 … Z = 35).
 pub fn isin_valid(s: &str) -> bool {
     let s = s.trim();
-    if s.len() != 12 || !s[..2].chars().all(|c| c.is_ascii_uppercase()) || !s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+    let b = s.as_bytes();
+    if b.len() != 12 || !b[..2].iter().all(u8::is_ascii_uppercase) || !b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
         return false;
     }
     let digits: String = s.chars().map(|c| if c.is_ascii_digit() { c.to_string() } else { (c as u32 - 'A' as u32 + 10).to_string() }).collect();
@@ -541,7 +556,8 @@ const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB B
 /// optional branch (3). No check digit, so it is only read next to its label.
 pub fn bic_valid(s: &str) -> bool {
     let s = s.trim();
-    (s.len() == 8 || s.len() == 11)
+    s.is_ascii()
+        && (s.len() == 8 || s.len() == 11)
         && s[..4].chars().all(|c| c.is_ascii_uppercase())
         && COUNTRIES.split(' ').any(|c| c == &s[4..6])
         && s[6..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -650,7 +666,7 @@ pub fn btc_bech32_encode_v0(program: &[u8]) -> String {
 /// Ethereum address: all-lowercase or all-uppercase hex is accepted as is;
 /// mixed case must match its EIP-55 checksum.
 pub fn eth_valid(s: &str) -> bool {
-    let hex_part = &s[2..];
+    let Some(hex_part) = s.get(2..) else { return false };
     if hex_part.len() != 40 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
         return false;
     }
@@ -821,8 +837,8 @@ pub fn extract_with(text: &str, opts: &ExtractOptions) -> Vec<Extracted> {
         }
     }
     // Payment cards, before phone numbers can take their digits.
-    for m in CARD.find_iter(t) {
-        if !overlaps(&claimed, m.start(), m.end()) && card_brand(m.as_str()).is_some() {
+    for m in cards_in(t) {
+        if !overlaps(&claimed, m.start(), m.end()) {
             let d: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             push(&mut found, Found::Card, d, m.start(), m.end());
             claimed.push((m.start(), m.end()));

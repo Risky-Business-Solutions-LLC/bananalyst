@@ -725,7 +725,7 @@ fn decode_vessel(input: &RunInput, me: &EntityRef) -> Result<LookupOutput, Strin
 
 fn decode_iban(input: &RunInput, me: &EntityRef) -> Result<LookupOutput, String> {
     let clean: String = input.value.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
-    if clean.len() < 15 || clean.len() > 34 || !clean[..2].chars().all(|c| c.is_ascii_uppercase()) || !clean[2..4].chars().all(|c| c.is_ascii_digit()) {
+    if !clean.is_ascii() || clean.len() < 15 || clean.len() > 34 || !clean[..2].chars().all(|c| c.is_ascii_uppercase()) || !clean[2..4].chars().all(|c| c.is_ascii_digit()) {
         return Err("this value is not formatted as an IBAN (2-letter country + 2 check digits + BBAN)".into());
     }
     let valid = extract::iban_valid(&clean);
@@ -1157,7 +1157,7 @@ fn decode_phone(input: &RunInput, me: &EntityRef) -> Result<LookupOutput, String
 
 fn decode_isin(input: &RunInput, me: &EntityRef) -> Result<LookupOutput, String> {
     let clean: String = input.value.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
-    if clean.len() != 12 || !clean[..2].chars().all(|c| c.is_ascii_uppercase()) || !clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if !clean.is_ascii() || clean.len() != 12 || !clean[..2].chars().all(|c| c.is_ascii_uppercase()) || !clean.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("an ISIN must be 12 characters: 2-letter country + 9-character NSIN + check digit".into());
     }
     let valid = extract::isin_valid(&clean);
