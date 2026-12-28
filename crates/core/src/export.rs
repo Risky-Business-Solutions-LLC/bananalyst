@@ -421,8 +421,10 @@ pub fn export_graphml(case: &Case, include_rejected: bool) -> String {
         out.push_str(&format!("      <data key=\"d_value\">{}</data>\n", xml_escape(&e.value)));
         out.push_str(&format!("      <data key=\"d_status\">{}</data>\n", xml_escape(e.review.status.label())));
         if let Some(pos) = e.canvas {
-            out.push_str(&format!("      <data key=\"d_x\">{:.2}</data>\n", pos.x));
-            out.push_str(&format!("      <data key=\"d_y\">{:.2}</data>\n", pos.y));
+            if pos.x.is_finite() && pos.y.is_finite() {
+                out.push_str(&format!("      <data key=\"d_x\">{:.2}</data>\n", pos.x));
+                out.push_str(&format!("      <data key=\"d_y\">{:.2}</data>\n", pos.y));
+            }
         }
         if !e.notes.trim().is_empty() {
             out.push_str(&format!("      <data key=\"d_notes\">{}</data>\n", xml_escape(&e.notes)));
@@ -441,7 +443,9 @@ pub fn export_graphml(case: &Case, include_rejected: bool) -> String {
         out.push_str(&format!("      <data key=\"e_kind\">{}</data>\n", xml_escape(&r.kind)));
         out.push_str(&format!("      <data key=\"e_label\">{}</data>\n", xml_escape(&rel::label(&r.kind))));
         if let Some(w) = r.weight {
-            out.push_str(&format!("      <data key=\"e_weight\">{w}</data>\n"));
+            if w.is_finite() {
+                out.push_str(&format!("      <data key=\"e_weight\">{w}</data>\n"));
+            }
         }
         out.push_str(&format!("      <data key=\"e_status\">{}</data>\n", xml_escape(r.review.status.label())));
         out.push_str("    </edge>\n");
@@ -1365,14 +1369,25 @@ mod tests {
         let rels = export_relationships_csv(&c, false);
         assert!(rels.contains("resolves_to"));
         assert!(rels.contains("3.5"));
+
+        // Spreadsheet CSV formula injection payloads must be neutralized with a leading apostrophe.
+        assert_eq!(csv_escape("=HYPERLINK(\"http://evil.example\",\"x\")"), "\"'=HYPERLINK(\"\"http://evil.example\"\",\"\"x\"\")\"");
+        assert_eq!(csv_escape("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+        assert_eq!(csv_escape("-1+1"), "'-1+1");
+        assert_eq!(csv_escape("@SUM(1+1)"), "'@SUM(1+1)");
     }
 
     #[test]
     fn graphml_escapes_xml_and_includes_coords_and_weights() {
-        let c = sample_case();
+        let mut c = sample_case();
+        let bad_id = c.add_entity_manual(EntityKind::Other, "nan-node", None).unwrap();
+        if let Some(e) = c.entity_mut(bad_id) {
+            e.canvas = Some(crate::model::CanvasPos { x: f32::NAN, y: f32::INFINITY, pinned: false });
+        }
         let xml = export_graphml(&c, false);
         assert!(xml.starts_with("<?xml version=\"1.0\""));
         assert!(xml.contains("Core &lt;domain&gt; &amp; note"));
+        assert!(!xml.contains(">NaN<") && !xml.contains(">inf<") && !xml.contains(">Infinity<"));
         assert!(xml.contains("<data key=\"d_x\">10.00</data>"));
         assert!(xml.contains("<data key=\"e_weight\">3.5</data>"));
         assert!(xml.ends_with("</graphml>\n"));

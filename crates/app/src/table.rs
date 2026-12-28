@@ -93,7 +93,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         }
-        let filtered = !ts.filter.is_empty() || ts.kind.is_some() || ts.status.is_some();
+        let status_active = ts.tab != Tab::Evidence && ts.status.is_some();
+        let filtered = !ts.filter.is_empty() || (ts.tab == Tab::Entities && ts.kind.is_some()) || status_active;
         if filtered && ui.add(style::tool_button("Clear")).on_hover_text("Clear every filter").clicked() {
             ts.filter.clear();
             ts.kind = None;
@@ -210,8 +211,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .collect(),
         };
         let needle = ts.filter.to_lowercase();
+        let status_filter = if ts.tab == Tab::Evidence { None } else { ts.status };
         rows.retain(|r| {
-            (needle.is_empty() || r.cells.iter().any(|c| c.to_lowercase().contains(&needle))) && ts.status.map(|s| r.status == Some(s)).unwrap_or(true)
+            (needle.is_empty() || r.cells.iter().any(|c| c.to_lowercase().contains(&needle)))
+                && status_filter.map(|s| r.status == Some(s)).unwrap_or(true)
         });
         let col = ts.sort_col;
         rows.sort_by(|a, b| {
@@ -230,7 +233,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let mut clicked: Option<(ItemRef, bool)> = None;
     let mut sort_click: Option<usize> = None;
     let mods = ui.input(|i| i.modifiers);
-    let widths = [165.0, 96.0, 82.0, 46.0, 132.0, 114.0, 84.0];
+    let widths = [148.0, 90.0, 76.0, 44.0, 118.0, 104.0, 68.0];
     egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
         // Banana yellow is reserved for selected items (Table rows & Canvas nodes).
         ui.visuals_mut().selection.bg_fill = c(p.row_selected);

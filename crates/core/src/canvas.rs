@@ -352,8 +352,14 @@ impl Case {
     }
 
     /// Canvas positions (view state: not audit-logged, saved with the case).
+    /// Non-finite coordinates (`NaN`/`Infinity`) are ignored so JSON serialization
+    /// never writes `null` for `f32` fields.
     pub fn set_positions(&mut self, positions: &[(Id, CanvasPos)]) {
-        let map: HashMap<Id, CanvasPos> = positions.iter().copied().collect();
+        let map: HashMap<Id, CanvasPos> = positions
+            .iter()
+            .copied()
+            .filter(|(_, p)| p.x.is_finite() && p.y.is_finite())
+            .collect();
         for e in &mut self.entities {
             if let Some(p) = map.get(&e.id) {
                 e.canvas = Some(*p);

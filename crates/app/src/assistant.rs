@@ -53,6 +53,7 @@ pub struct AssistantState {
     pub selected_hypothesis: Option<Id>,
     pub added_claims: HashSet<usize>,
     pub queued_extraction: bool,
+    pub queued_connections: bool,
     pub saved_translation: bool,
     pub saved_stress_test: bool,
 }
@@ -79,6 +80,7 @@ impl Default for AssistantState {
             selected_hypothesis: None,
             added_claims: HashSet::new(),
             queued_extraction: false,
+            queued_connections: false,
             saved_translation: false,
             saved_stress_test: false,
         }
@@ -91,6 +93,7 @@ impl AssistantState {
         self.last_outcome = None;
         self.added_claims.clear();
         self.queued_extraction = false;
+        self.queued_connections = false;
         self.saved_translation = false;
         self.saved_stress_test = false;
     }
@@ -176,8 +179,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let mut acts = Vec::new();
-    let cfg = app.prefs.ai.clone();
+    let cfg = app.effective_ai_config();
     let loopback = ai::is_loopback_url(&cfg.base_url).unwrap_or(false);
+    let cloud_ollama = cfg.backend == ai::AiBackend::Ollama && ai::is_ollama_cloud_model(&cfg.model);
+    let effective_local = loopback && !cloud_ollama;
     let host = ai::endpoint_host(&cfg.base_url);
 
     // Header + live policy badge
@@ -185,10 +190,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("AI assistant").font(style::headline()));
         if !case.settings.ai_enabled {
             style::tag(ui, "Off", p.text_muted, p.surface_alt);
-        } else if loopback {
-            style::tag(ui, &format!("Local: {host}"), p.text, p.surface_alt);
-        } else if case.settings.local_models_only {
+        } else if case.settings.local_models_only && !effective_local {
             style::tag(ui, "Blocked (local-only)", p.risk, p.risk_bg);
+        } else if effective_local {
+            style::tag(ui, &format!("Local: {host}"), p.text, p.surface_alt);
+        } else if cloud_ollama {
+            style::tag(ui, "Ollama Cloud", p.risk, p.risk_bg);
         } else {
             style::tag(ui, &format!("Cloud: {host}"), p.risk, p.risk_bg);
         }
@@ -220,8 +227,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(style::tokens::SP2);
         ui.horizontal_wrapped(|ui| {
-            if ui.add(style::primary_button(&p, format!("{} Enable local AI for this case", icon::SPARKLE))).clicked() {
-                acts.push(Action::AiEnableLocal);
+            let enable_lbl = if case.settings.local_models_only {
+                format!("{} Enable local AI for this case", icon::SPARKLE)
+            } else {
+                format!("{} Enable AI for this case", icon::SPARKLE)
+            };
+            if ui.add(style::primary_button(&p, enable_lbl)).clicked() {
+                acts.push(Action::AiEnable);
             }
             if ui.button(format!("{} Configure in Settings\u{2026}", icon::GEAR)).clicked() {
                 acts.push(Action::Settings);
@@ -233,31 +245,43 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // Active provider bar
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} \u{2022} {}",
-                cfg.backend.label(),
-                if cfg.model.trim().is_empty() { "no model set" } else { cfg.model.trim() }
-            ))
-            .small()
-            .color(c(p.text_muted)),
-        );
+        let model_lbl = if cfg.model.trim().is_empty() { "no model set" } else { cfg.model.trim() };
+        let bar_txt = if cfg.uses_num_ctx_budget() {
+            format!("{} \u{2022} {} \u{2022} ctx {}", cfg.backend.label(), model_lbl, cfg.effective_num_ctx())
+        } else {
+            format!("{} \u{2022} {}", cfg.backend.label(), model_lbl)
+        };
+        ui.label(RichText::new(bar_txt).small().color(c(p.text_muted)));
         if ui.small_button("Settings\u{2026}").clicked() {
             acts.push(Action::Settings);
         }
     });
 
-    if case.settings.local_models_only && !loopback {
+    if case.settings.local_models_only && !effective_local {
         ui.add_space(style::tokens::SP1);
+        let block_msg = if cloud_ollama {
+            format!(
+                "Local models only is ON, so Ollama cloud model \u{201c}{}\u{201d} is blocked. Pick a local installed model or allow cloud AI in Settings.",
+                cfg.model.trim()
+            )
+        } else {
+            format!(
+                "Local models only is ON, so \u{201c}{host}\u{201d} is blocked. Switch to a local server (Ollama, LM Studio, llama.cpp) or allow cloud AI in Settings."
+            )
+        };
         style::inset(&p).show(ui, |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Local models only is ON, so \u{201c}{host}\u{201d} is blocked. Switch to a local server (Ollama, LM Studio, llama.cpp) or allow cloud AI in Settings."
-                ))
-                .small()
-                .color(c(p.risk)),
-            );
+            ui.label(RichText::new(block_msg).small().color(c(p.risk)));
         });
+    } else if cloud_ollama {
+        ui.add_space(style::tokens::SP1);
+        ui.label(
+            RichText::new(format!(
+                "Ollama Cloud model active (\u{201c}{}\u{201d}): text you send below leaves this computer for Ollama\u{2019}s servers.",
+                cfg.model.trim()
+            ))
+            .small()
+            .color(c(p.risk)),
+        );
     } else if !loopback {
         ui.add_space(style::tokens::SP1);
         ui.label(
@@ -468,6 +492,13 @@ fn show_chat(
                     "Run an open web search on {subj} and summarize any connected companies, people, or domains."
                 )));
             }
+            if !case.evidence.is_empty() && ui.small_button("Suggest connections across evidence").clicked() {
+                let evs: Vec<Id> = app.assistant.selected_evidence.into_iter().collect();
+                acts.push(Action::AiSuggestConnections {
+                    evidence_ids: evs,
+                    entity_ids: selected_entities.to_vec(),
+                });
+            }
         });
     }
 
@@ -638,8 +669,12 @@ fn show_chat(
         }
 
         // Recommended built-in Bananalyst lookup steps
-        for (si, step) in out.steps.iter().enumerate() {
-            render_plan_step(ui, &p, case.settings.quiet_mode, si + 1, step, acts);
+        if !out.steps.is_empty() {
+            ui.add_space(style::tokens::SP1);
+            ui.label(RichText::new("Suggested follow-up lookups").small().strong());
+            for (si, step) in out.steps.iter().enumerate() {
+                render_plan_step(ui, &p, case.settings.quiet_mode, si + 1, step, acts);
+            }
         }
     }
 }
@@ -732,12 +767,23 @@ fn show_tools(
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!busy && has_ev && policy_ok, egui::Button::new(format!("{} Extract entities & links", icon::MAGNIFYING_GLASS)))
-            .on_hover_text("Extract entities and relationships from the chosen evidence, verifying every quote verbatim")
+            .on_hover_text("Extract entities and relationships from the chosen evidence (aware of existing graph nodes), verifying every quote verbatim")
             .clicked()
         {
             if let Some(ev_id) = app.assistant.selected_evidence {
                 acts.push(Action::AiExtract { evidence_id: ev_id, from: 0 });
             }
+        }
+        if ui
+            .add_enabled(!busy && has_ev && policy_ok, egui::Button::new(format!("{} Suggest connections", icon::LINK_SIMPLE)))
+            .on_hover_text("Compare up to 6 recent text evidence items against the case graph and propose quote-verified cross-document links")
+            .clicked()
+        {
+            let evs: Vec<Id> = app.assistant.selected_evidence.into_iter().collect();
+            acts.push(Action::AiSuggestConnections {
+                evidence_ids: evs,
+                entity_ids: selected_entities.to_vec(),
+            });
         }
         if ui
             .add_enabled(!busy && (has_ev || !selected_entities.is_empty()) && policy_ok, egui::Button::new(format!("{} Draft cited claims", icon::BOOK_OPEN_TEXT)))
@@ -829,6 +875,93 @@ fn show_tools(
                         style::inset(&p).show(ui, |ui| {
                             ui.label(RichText::new(format!("{} {} {} {}", sanitize_display(&rel.from_value), icon::ARROW_RIGHT, sanitize_display(&rel.relation_label), sanitize_display(&rel.to_value))).strong());
                             ui.label(RichText::new(format!("\u{201c}{}\u{201d}", shorten(&sanitize_display(&rel.quote), 160))).small().color(c(p.text_muted)));
+                        });
+                        ui.add_space(style::tokens::SP1);
+                    }
+                }
+            }
+            AiOutcome::SuggestedConnections(out) => {
+                if !out.summary.is_empty() {
+                    style::inset(&p).show(ui, |ui| {
+                        ui.label(RichText::new("Cross-evidence connections").strong());
+                        ui.label(&out.summary);
+                    });
+                    ui.add_space(style::tokens::SP1);
+                }
+                if !out.evidence_titles.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Sources:").small().color(c(p.text_muted)));
+                        for (i, (eid, title)) in out.evidence_titles.iter().enumerate() {
+                            if ui
+                                .link(RichText::new(format!("[E{}] {}", i + 1, shorten(&sanitize_display(title), 28))).small())
+                                .on_hover_text("Inspect this evidence item")
+                                .clicked()
+                            {
+                                acts.push(Action::Select(ItemRef::Evidence(*eid), false));
+                            }
+                        }
+                    });
+                    ui.add_space(style::tokens::SP1);
+                }
+                if out.entities.is_empty() && out.relationships.is_empty() {
+                    ui.label(RichText::new("No cross-evidence entities or links passed verbatim quote verification.").small().color(c(p.text_muted)));
+                } else {
+                    if !app.assistant.queued_connections {
+                        if ui
+                            .add(style::primary_button(
+                                &p,
+                                format!("{} Send {} item(s) to Review Queue", icon::CHECK, out.entities.len() + out.relationships.len()),
+                            ))
+                            .clicked()
+                        {
+                            acts.push(Action::AiQueueConnections);
+                        }
+                    } else {
+                        ui.label(RichText::new("Sent to Review Queue (accept or reject each item there).").small().color(c(p.text_muted)));
+                    }
+                    ui.add_space(style::tokens::SP1);
+                    let ev_title = |eid: Option<Id>| -> Option<String> {
+                        let id = eid?;
+                        out.evidence_titles.iter().find(|(x, _)| *x == id).map(|(_, t)| shorten(&sanitize_display(t), 36))
+                    };
+                    for ent in &out.entities {
+                        style::inset(&p).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {} ({})",
+                                    kind_icon(ent.kind),
+                                    sanitize_display(ent.label.as_deref().unwrap_or(&ent.value)),
+                                    ent.kind.label()
+                                ))
+                                .strong(),
+                            );
+                            let src_suffix = ev_title(ent.evidence_id).map(|t| format!(" \u{2014} {t}")).unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("\u{201c}{}\u{201d}{src_suffix}", shorten(&sanitize_display(&ent.quote), 150)))
+                                    .small()
+                                    .color(c(p.text_muted)),
+                            );
+                        });
+                        ui.add_space(style::tokens::SP1);
+                    }
+                    for rel in &out.relationships {
+                        style::inset(&p).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {} {} {}",
+                                    sanitize_display(&rel.from_value),
+                                    icon::ARROW_RIGHT,
+                                    sanitize_display(&rel.relation_label),
+                                    sanitize_display(&rel.to_value)
+                                ))
+                                .strong(),
+                            );
+                            let src_suffix = ev_title(rel.evidence_id).map(|t| format!(" \u{2014} {t}")).unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("\u{201c}{}\u{201d}{src_suffix}", shorten(&sanitize_display(&rel.quote), 150)))
+                                    .small()
+                                    .color(c(p.text_muted)),
+                            );
                         });
                         ui.add_space(style::tokens::SP1);
                     }
@@ -1032,7 +1165,7 @@ fn read_on(state: &AssistantState, outcome: &AiOutcome, selected_entities: &[Id]
                 hypothesis_id: state.selected_hypothesis,
             }],
         )),
-        AiOutcome::ProposedPlan(_) | AiOutcome::StressTested(_) | AiOutcome::Chat(_) => None,
+        AiOutcome::ProposedPlan(_) | AiOutcome::StressTested(_) | AiOutcome::SuggestedConnections(_) | AiOutcome::Chat(_) => None,
     }
 }
 

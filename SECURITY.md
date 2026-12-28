@@ -93,7 +93,8 @@ regression test are released.
   signatures, symlinks, path traversal and duplicate JSON keys.
 * Outbound C2PA signing runs **100% offline in memory** (`tsa_url = None`) and embeds parent
   ingredients on re-exported media so `trainedAlgorithmicMedia` AI provenance is never laundered.
-* The optional AI Assistant defaults to **off** and **local-only** (`127.0.0.1` / `localhost` /
-  `[::1]`), wraps untrusted text in per-request CSPRNG nonce boundaries, verifies verbatim quotes
-  against stored evidence blobs, pauses model-initiated web searches for human confirmation, and
-  enforces hard Admiralty provenance ceilings in isolated SIFT claim checks.
+* The optional AI Assistant defaults to **off** per case, with an opt-in **Local models only**
+  lock (`127.0.0.1` / `localhost` / `[::1]`, also blocking Ollama cloud-proxied models), wraps
+  untrusted text in per-request CSPRNG nonce boundaries, verifies verbatim quotes against stored
+  evidence blobs, pauses model-initiated web searches for human confirmation, and enforces hard
+  Admiralty provenance ceilings in isolated SIFT claim checks.

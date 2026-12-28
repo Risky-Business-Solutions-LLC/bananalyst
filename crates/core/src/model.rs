@@ -1464,6 +1464,30 @@ pub struct ProposedResult {
     /// Extraction span, for results pulled from text.
     #[serde(default)]
     pub span: Option<(usize, usize)>,
+    /// Existing entities this proposed name probably refers to (see
+    /// [`crate::matching`]). Only a suggestion: the analyst confirms it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possible_matches: Vec<PossibleMatch>,
+    /// True when this result was added by Bananalyst's deterministic pattern
+    /// checks during an AI run rather than proposed by the LLM itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detected_by_pattern: bool,
+    /// Entity this result resolved to when accepted or matched (used to wire
+    /// links across out-of-order Review Queue decisions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_entity_id: Option<Id>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// An existing case entity that a proposed one probably is, and why.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct PossibleMatch {
+    pub entity_id: Id,
+    pub label: String,
+    pub reason: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -1564,8 +1588,10 @@ pub struct CaseSettings {
     /// Blocks every lookup and capture that contacts the target directly.
     #[serde(default)]
     pub quiet_mode: bool,
-    /// AI assistant may only use local models (later phase). On by default.
-    #[serde(default = "yes")]
+    /// AI assistant may only use local models (127.0.0.1 / localhost). Off by
+    /// default; investigators turn it on for cases that must not leave the
+    /// computer. Cases saved with it on keep it on.
+    #[serde(default)]
     pub local_models_only: bool,
     /// AI assistant enabled (later phase). Off by default.
     #[serde(default)]
@@ -1703,9 +1729,6 @@ fn default_rejected_cap() -> u32 {
     100
 }
 
-fn yes() -> bool {
-    true
-}
 fn default_cache_hours() -> u32 {
     24
 }
@@ -1714,7 +1737,7 @@ impl Default for CaseSettings {
     fn default() -> Self {
         CaseSettings {
             quiet_mode: false,
-            local_models_only: true,
+            local_models_only: false,
             ai_enabled: false,
             tsa_url: None,
             cache_hours: 24,

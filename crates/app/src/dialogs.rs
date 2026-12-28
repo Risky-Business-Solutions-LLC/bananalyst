@@ -178,14 +178,14 @@ pub enum Dialog {
         sources_filter: String,
         analyst: String,
         browser_path: String,
-        case: Option<CaseSettingsForm>,
+        case: Option<Box<CaseSettingsForm>>,
         ai: bananalyst_core::ai::AiConfig,
         ai_probe: Option<AiProbeSlot>,
         keys: Vec<(String, String, bool, String)>,
         message: Option<String>,
         tests: HashMap<String, Slot>,
         /// The values when the dialog opened, to tell whether anything changed.
-        original: Box<(String, String, Option<CaseSettingsForm>, bananalyst_core::ai::AiConfig)>,
+        original: Box<(String, String, Option<Box<CaseSettingsForm>>, bananalyst_core::ai::AiConfig)>,
         /// Esc was pressed with unsaved changes: ask before discarding them.
         confirm_discard: bool,
     },
@@ -285,7 +285,7 @@ impl Dialog {
                 UserAgentProfile::DesktopBrowser => (1, String::new()),
                 UserAgentProfile::Custom { value } => (2, value.clone()),
             };
-            CaseSettingsForm {
+            Box::new(CaseSettingsForm {
                 tsa: s.tsa_url.clone().unwrap_or_default(),
                 cache_hours: s.cache_hours,
                 doh_on: s.dns_over_https,
@@ -300,7 +300,7 @@ impl Dialog {
                 split_email_lookups: s.split_email_lookups,
                 ai_enabled: s.ai_enabled,
                 local_models_only: s.local_models_only,
-            }
+            })
         });
         let analyst = app.case().map(|c| c.analyst.clone()).unwrap_or(app.prefs.analyst.clone());
         let browser_path = app
@@ -475,6 +475,8 @@ impl Dialog {
             Dialog::Claim { .. } | Dialog::AddSourceForClaim { .. } => 590.0,
             _ => 520.0,
         };
+        // Capture Escape BEFORE `egui::Modal::show()`, which consumes Key::Escape internally.
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let modal = egui::Modal::new(egui::Id::new("dialog")).frame(style::dialog_frame(&p).inner_margin(egui::Margin::same(style::tokens::SP6 as i8))).show(ctx, |ui| {
             ui.set_width(width);
             match self {
@@ -687,10 +689,7 @@ impl Dialog {
                     match dialog_buttons(ui, &p, "Save and extract", !text.trim().is_empty(), Submit::CmdReturn, Some("Cancel"), |_| {}) {
                         Choice::Primary => {
                             let t = if title.trim().is_empty() { "Pasted text".to_string() } else { title.trim().to_string() };
-                            if let Some(doc) = &mut app.doc {
-                                let ev = doc.case.add_pasted_text(&t, text);
-                                app.actions.push(Action::Extract(ev));
-                            }
+                            app.actions.push(Action::PasteAndExtract { title: t, text: text.clone() });
                             keep = false;
                         }
                         Choice::Cancel => keep = false,
@@ -1391,6 +1390,8 @@ impl Dialog {
                 }
                 Dialog::Export { zip, sign, timestamp_manifest } => {
                     ui.heading("Export");
+                    let exp_h = (ctx.content_rect().height() - 165.0).clamp(160.0, 520.0);
+                    egui::ScrollArea::vertical().id_salt("export_scroll").max_height(exp_h).show(ui, |ui| {
                     style::section(ui, &p, "Evidence Bundle (full verifiable archive)");
                     ui.label("Holds the draft report (confirmed claims only), every piece of evidence byte for byte, per-file metadata (SHA-256, MD5, BLAKE3, IPFS CIDv1, C2PA), time-stamps, the case data, the hash-chained audit log, a SHA-256 manifest, a README, and verify.py.");
                     ui.horizontal(|ui| {
@@ -1447,6 +1448,7 @@ impl Dialog {
                             app.export_svg();
                             keep = false;
                         }
+                    });
                     });
                     if dialog_buttons(ui, &p, "Done", true, Submit::None, None, |_| {}) == Choice::Primary {
                         keep = false;
@@ -1995,7 +1997,12 @@ impl Dialog {
                         }
                     });
                     ui.add_space(style::tokens::SP2);
-                    egui::ScrollArea::vertical().id_salt(("settings_scroll", *tab)).max_height(500.0).show(ui, |ui| {
+                    let settings_body_h = (ctx.content_rect().height() - 210.0).clamp(160.0, 460.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("settings_scroll", *tab))
+                        .min_scrolled_height(settings_body_h)
+                        .max_height(settings_body_h)
+                        .show(ui, |ui| {
                         match *tab {
                             SettingsTab::General => {
                                 style::section(ui, &p, "Profile");
@@ -2224,16 +2231,30 @@ impl Dialog {
                                     ui.checkbox(&mut f.ai_enabled, "Enable AI assistant for this case")
                                         .on_hover_text("Off by default. Proposals are always marked AI-generated, locked to verbatim evidence quotes, and start unreviewed.");
                                     ui.checkbox(&mut f.local_models_only, "Local models only (127.0.0.1 / localhost)")
-                                        .on_hover_text("Refuses any non-loopback AI endpoint so case evidence never leaves this computer.");
+                                        .on_hover_text("Optional. Refuses any non-loopback AI endpoint (and Ollama cloud models) so case evidence never leaves this computer. Turn on for sensitive cases.");
                                     if !f.local_models_only {
-                                        let host = bananalyst_core::ai::endpoint_host(&ai.base_url);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Cloud egress warning: when off, selected evidence text and entity labels you send to the Assistant may leave this computer for {host}."
-                                            ))
-                                            .small()
-                                            .color(c(p.risk)),
-                                        );
+                                        let loopback = bananalyst_core::ai::is_loopback_url(&ai.base_url).unwrap_or(false);
+                                        let cloud_ollama = ai.backend == bananalyst_core::ai::AiBackend::Ollama
+                                            && bananalyst_core::ai::is_ollama_cloud_model(&ai.model);
+                                        if cloud_ollama {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Cloud egress warning: Ollama cloud model \u{201c}{}\u{201d} sends text you submit to Ollama\u{2019}s servers.",
+                                                    ai.model.trim()
+                                                ))
+                                                .small()
+                                                .color(c(p.risk)),
+                                            );
+                                        } else if !loopback {
+                                            let host = bananalyst_core::ai::endpoint_host(&ai.base_url);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Cloud egress warning: when off, selected evidence text and entity labels you send to the Assistant may leave this computer for {host}."
+                                                ))
+                                                .small()
+                                                .color(c(p.risk)),
+                                            );
+                                        }
                                     }
                                 }
                                 style::section(ui, &p, "AI Assistant provider (app-wide)");
@@ -2250,6 +2271,14 @@ impl Dialog {
                                     if ai.backend != prev_backend {
                                         ai.base_url = ai.backend.default_base_url().to_string();
                                         ai.model = ai.backend.default_model().to_string();
+                                        if !matches!(
+                                            ai.backend,
+                                            bananalyst_core::ai::AiBackend::Ollama
+                                                | bananalyst_core::ai::AiBackend::LmStudio
+                                                | bananalyst_core::ai::AiBackend::LlamaCpp
+                                        ) {
+                                            ai.num_ctx = None;
+                                        }
                                         *ai_probe = None;
                                     }
                                 });
@@ -2259,7 +2288,11 @@ impl Dialog {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Model name");
-                                    ui.add(egui::TextEdit::singleline(&mut ai.model).hint_text("e.g. llama3.2, gemini-3.5-flash-lite, claude-sonnet-5-6").desired_width(260.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ai.model)
+                                            .hint_text("e.g. qwen3.5:9b, gemini-3.5-flash-lite, claude-sonnet-5-6")
+                                            .desired_width(260.0),
+                                    );
                                     let probing = ai_probe.as_ref().map(|s| s.lock().map(|g| g.is_none()).unwrap_or(false)).unwrap_or(false);
                                     if ui.add_enabled(!probing, egui::Button::new("Test & detect models")).clicked() {
                                         let slot = Arc::new(Mutex::new(None));
@@ -2292,13 +2325,86 @@ impl Dialog {
                                         ui.spinner();
                                     }
                                 });
+                                if ai.backend == bananalyst_core::ai::AiBackend::Ollama
+                                    && bananalyst_core::ai::is_ollama_cloud_model(&ai.model)
+                                    && case.as_ref().is_some_and(|c| c.local_models_only)
+                                {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Blocked by Local models only: \u{201c}{}\u{201d} is an Ollama cloud model and will not run while local-only mode is checked.",
+                                            ai.model.trim()
+                                        ))
+                                        .small()
+                                        .color(c(p.risk)),
+                                    );
+                                }
+                                if matches!(
+                                    ai.backend,
+                                    bananalyst_core::ai::AiBackend::Ollama
+                                        | bananalyst_core::ai::AiBackend::LmStudio
+                                        | bananalyst_core::ai::AiBackend::LlamaCpp
+                                ) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Context length (tokens)");
+                                        let mut ctx_val = ai.effective_num_ctx();
+                                        let dv = ui.add(
+                                            egui::DragValue::new(&mut ctx_val)
+                                                .range(bananalyst_core::ai::MIN_OLLAMA_NUM_CTX..=bananalyst_core::ai::MAX_OLLAMA_NUM_CTX)
+                                                .speed(1024),
+                                        );
+                                        if dv.changed() {
+                                            ai.num_ctx = Some(ctx_val);
+                                        }
+                                        for (preset, lbl) in [(8_192u32, "8k"), (16_384, "16k"), (25_000, "25k (default)"), (32_768, "32k")] {
+                                            let active = ai.effective_num_ctx() == preset;
+                                            if ui.selectable_label(active, lbl).clicked() {
+                                                ai.num_ctx = if preset == bananalyst_core::ai::DEFAULT_OLLAMA_NUM_CTX {
+                                                    None
+                                                } else {
+                                                    Some(preset)
+                                                };
+                                            }
+                                        }
+                                    });
+                                    let ctx_help = if ai.backend == bananalyst_core::ai::AiBackend::Ollama {
+                                        "Sent as Ollama num_ctx (avoids Ollama\u{2019}s 4k default truncating prompts). Larger values fit more evidence but use more RAM/VRAM."
+                                    } else {
+                                        "Used to budget evidence size and output tokens for your local server\u{2019}s context window."
+                                    };
+                                    ui.label(RichText::new(ctx_help).small().color(c(p.text_muted)));
+                                }
+                                let active_envs = ai.active_env_overrides();
+                                if !active_envs.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Environment override active: {} (takes precedence when running AI tasks).",
+                                            active_envs.join(", ")
+                                        ))
+                                        .small()
+                                        .color(c(p.text_muted)),
+                                    );
+                                }
                                 if let Some(res) = ai_probe.as_ref().and_then(|s| s.lock().ok().and_then(|g| g.clone())) {
                                     match res {
                                         Ok(models) if models.is_empty() => {
-                                            ui.label(RichText::new("Connected, but the server reported no installed models yet.").small().color(c(p.text_muted)));
+                                            let pull_hint = if ai.backend == bananalyst_core::ai::AiBackend::Ollama {
+                                                format!(
+                                                    "Connected, but no local models are installed yet. Pull one with: ollama pull {}",
+                                                    if ai.model.trim().is_empty() { "qwen3.5:9b" } else { ai.model.trim() }
+                                                )
+                                            } else {
+                                                "Connected, but the server reported no installed models yet.".into()
+                                            };
+                                            ui.label(RichText::new(pull_hint).small().color(c(p.text_muted)));
                                         }
                                         Ok(models) => {
-                                            ui.label(RichText::new(format!("Connected: {} model(s) found (click one to select):", models.len())).small().color(c(p.text_muted)));
+                                            let local_only = case.as_ref().map(|c| c.local_models_only).unwrap_or(false);
+                                            let hdr = if ai.backend == bananalyst_core::ai::AiBackend::Ollama && local_only {
+                                                format!("Connected: {} local model(s) found (click one to select):", models.len())
+                                            } else {
+                                                format!("Connected: {} model(s) found (click one to select):", models.len())
+                                            };
+                                            ui.label(RichText::new(hdr).small().color(c(p.text_muted)));
                                             ui.horizontal_wrapped(|ui| {
                                                 for m in models.iter().take(12) {
                                                     if ui.small_button(m).clicked() {
@@ -2306,6 +2412,19 @@ impl Dialog {
                                                     }
                                                 }
                                             });
+                                            let cur = ai.model.trim();
+                                            if ai.backend == bananalyst_core::ai::AiBackend::Ollama
+                                                && !cur.is_empty()
+                                                && !models.iter().any(|m| m == cur || m.strip_suffix(":latest") == Some(cur))
+                                            {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Model \u{201c}{cur}\u{201d} is not installed \u{2014} click an installed model above or run: ollama pull {cur}"
+                                                    ))
+                                                    .small()
+                                                    .color(c(p.risk)),
+                                                );
+                                            }
                                         }
                                         Err(e) => {
                                             ui.label(RichText::new(format!("Connection test failed: {e}")).small().color(c(p.risk)));
@@ -2534,7 +2653,6 @@ impl Dialog {
         // Settings asks before Esc discards changes. The recovery key closes
         // only through "Done", after "I have stored it".
         if modal.should_close() && !busy && !matches!(self, Dialog::Recovery { .. } | Dialog::MasterSetup { .. } | Dialog::ExternalChange { .. }) {
-            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let dirty = self.has_input();
             match self {
                 Dialog::Settings { confirm_discard, .. } if dirty => {

@@ -358,6 +358,7 @@ pub enum Action {
     OpenUrl(String),
     OpenAssistantWithPrompt(String),
     PasteText,
+    PasteAndExtract { title: String, text: String },
     Capture,
     AddEntity,
     Export,
@@ -394,6 +395,8 @@ pub enum Action {
     RunLookup(String, Vec<ItemRef>),
     RunAll(Vec<ItemRef>),
     Decide(Id, Id, Decision),
+    /// Accept a proposed entity as the same as an existing one (run, result, entity).
+    AcceptAsMatch(Id, Id, Id),
     DecideRun(Id, Decision),
     DecideAll(Decision),
     DismissRun(Id),
@@ -458,9 +461,10 @@ pub enum Action {
     ExportObsidian,
     ExportSvg,
     // AI Assistant (Milestone 3B & 4)
-    AiEnableLocal,
+    AiEnable,
     // The assistant reads a long text in parts, each from the byte `from` on.
     AiExtract { evidence_id: Id, from: usize },
+    AiSuggestConnections { evidence_ids: Vec<Id>, entity_ids: Vec<Id> },
     AiDraftClaims { evidence_ids: Vec<Id>, from: usize, entity_ids: Vec<Id>, hypothesis_id: Option<Id> },
     AiProposePlan {
         entity_ids: Vec<Id>,
@@ -474,6 +478,7 @@ pub enum Action {
     AiQueueChatEntities(usize),
     AiCancel,
     AiQueueExtraction,
+    AiQueueConnections,
     AiAddClaim(usize),
     AiSaveTranslation,
 }
@@ -1729,6 +1734,24 @@ impl App {
                                         }
                                     }
                                 }
+                                if chat.mode == bananalyst_core::ai::ChatReplyMode::SearchAnalyzed && chat.steps.is_empty() {
+                                    let ready_specs: Vec<bananalyst_core::lookup::LookupSpec> = self
+                                        .registry
+                                        .all()
+                                        .iter()
+                                        .filter(|l| !self.lookup_needs_key(l.as_ref()))
+                                        .map(|l| l.spec().clone())
+                                        .collect();
+                                    if let Some(doc) = &self.doc {
+                                        chat.steps = bananalyst_core::ai::suggest_follow_up_lookups(
+                                            &doc.case,
+                                            &chat.matched_case_entity_ids,
+                                            &chat.entities,
+                                            &ready_specs,
+                                            4,
+                                        );
+                                    }
+                                }
                             }
                             if let Some(doc) = &mut self.doc {
                                 doc.case.record_ai_run(outcome.audit());
@@ -2207,10 +2230,35 @@ impl App {
                     self.actions.push(Action::AiChatSend(prompt));
                 } else {
                     self.assistant.chat_input = prompt;
-                    self.toast("AI Assistant is off for this case. Enable local AI in the Assistant panel to send your question.", Tone::Info);
+                    self.toast("AI Assistant is off for this case. Enable AI in the Assistant panel to send your question.", Tone::Info);
                 }
             }
             Action::PasteText if self.doc.is_some() => self.dialog = Some(Dialog::paste()),
+            Action::PasteAndExtract { title, text } if self.doc.is_some() => {
+                let mode = self.case().map(|c| c.settings.results_mode).unwrap_or_default();
+                let mut ran = None;
+                let mut added_ids = Vec::new();
+                self.step("Paste and extract", |c| {
+                    let ev = c.add_pasted_text(&title, &text);
+                    let run = capture::extract_from_evidence(c, ev).map_err(|e| e.to_string())?;
+                    if mode == ResultsMode::Canvas {
+                        added_ids = c.apply_run_to_canvas(run).map_err(|e| e.to_string())?;
+                    }
+                    ran = Some(run);
+                    Ok(())
+                });
+                if let Some(run) = ran {
+                    if mode == ResultsMode::Canvas {
+                        let n = added_ids.len();
+                        self.after_add(added_ids);
+                        self.toast(format!("Extraction added {n} items to the canvas."), Tone::Info);
+                    } else {
+                        let n = self.case().and_then(|c| c.run(run)).map(|r| r.results.len()).unwrap_or(0);
+                        self.toast(format!("Extraction found {n} items. They are waiting in the Review Queue."), Tone::Info);
+                        self.prefs.show_queue = true;
+                    }
+                }
+            }
             Action::Capture if self.doc.is_some() => self.dialog = Some(Dialog::capture(self)),
             Action::AddEntity if self.doc.is_some() => {
                 let at = self.canvas.view_center();
@@ -2357,6 +2405,9 @@ impl App {
                 }
             }
             Action::Decide(run, result, d) => self.step("Review Queue decision", |c| c.decide(run, result, d).map_err(|e| e.to_string())),
+            Action::AcceptAsMatch(run, result, entity) => {
+                self.step("Review Queue match", |c| c.accept_as_match(run, result, entity).map_err(|e| e.to_string()))
+            }
             Action::DecideRun(run, d) => self.step("Review Queue decision", |c| c.decide_all(run, d).map_err(|e| e.to_string())),
             Action::DecideAll(d) => self.step("Review Queue decisions", |c| {
                 let runs: Vec<Id> = c.runs.iter().filter(|r| r.pending() > 0).map(|r| r.id).collect();
@@ -2679,29 +2730,52 @@ impl App {
                     }
                 }
             }
-            Action::AiEnableLocal => {
+            Action::AiEnable => {
                 if let Some(doc) = &mut self.doc {
-                    doc.case.set_ai_settings(true, true);
+                    let local_only = doc.case.settings.local_models_only;
+                    doc.case.set_ai_settings(true, local_only);
                     self.mark_dirty();
-                    self.toast("AI assistant enabled for this case (local models only)", Tone::Info);
+                    let msg = if local_only {
+                        "AI assistant enabled for this case (local models only)"
+                    } else {
+                        "AI assistant enabled for this case"
+                    };
+                    self.toast(msg, Tone::Info);
                 }
             }
             Action::AiExtract { evidence_id, from } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 self.assistant.selected_evidence = Some(evidence_id);
+                let cfg = self.effective_ai_config();
                 let job = self
                     .case()
-                    .map(|c| bananalyst_core::ai::build_extract_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, from));
+                    .map(|c| bananalyst_core::ai::build_extract_job(c, cfg, self.mask_cards, evidence_id, from));
                 if let Some(j) = job {
                     self.start_ai_job("Extracting entities & links", j);
+                }
+            }
+            Action::AiSuggestConnections { evidence_ids, entity_ids } => {
+                self.inspector_tab = InspectorTab::Assistant;
+                self.assistant.mode = assistant::AssistantMode::Tools;
+                if let Some(&first_ev) = evidence_ids.first() {
+                    self.assistant.selected_evidence = Some(first_ev);
+                }
+                let cfg = self.effective_ai_config();
+                let job = self.case().map(|c| {
+                    let focus_q = c.questions.first().map(|q| q.text.clone());
+                    bananalyst_core::ai::build_connections_job(c, cfg, self.mask_cards, &evidence_ids, &entity_ids, focus_q)
+                });
+                if let Some(j) = job {
+                    self.start_ai_job("Suggesting graph connections", j);
                 }
             }
             Action::AiDraftClaims { evidence_ids, from, entity_ids, hypothesis_id } => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
+                let cfg = self.effective_ai_config();
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_claims_job(c, self.prefs.ai.clone(), self.mask_cards, &evidence_ids, from, &entity_ids, hypothesis_id)
+                    bananalyst_core::ai::build_claims_job(c, cfg, self.mask_cards, &evidence_ids, from, &entity_ids, hypothesis_id)
                 });
                 if let Some(j) = job {
                     self.start_ai_job("Drafting cited claims", j);
@@ -2711,6 +2785,7 @@ impl App {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 let specs: Vec<bananalyst_core::lookup::LookupSpec> = self.registry.all().iter().map(|l| l.spec().clone()).collect();
+                let cfg = self.effective_ai_config();
                 let job = self.case().map(|c| {
                     let ev_slice: Vec<Id> = evidence_id.into_iter().collect();
                     let (_, reason) = bananalyst_core::ai::resolve_scope_entities(c, &entity_ids, &ev_slice, 30);
@@ -2725,7 +2800,7 @@ impl App {
                     };
                     bananalyst_core::ai::build_plan_job_with_evidence(
                         c,
-                        self.prefs.ai.clone(),
+                        cfg,
                         self.mask_cards,
                         &entity_ids,
                         evidence_id,
@@ -2741,8 +2816,9 @@ impl App {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
                 self.assistant.selected_evidence = Some(evidence_id);
+                let cfg = self.effective_ai_config();
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_translate_job(c, self.prefs.ai.clone(), self.mask_cards, evidence_id, from, &target_language)
+                    bananalyst_core::ai::build_translate_job(c, cfg, self.mask_cards, evidence_id, from, &target_language)
                 });
                 if let Some(j) = job {
                     self.start_ai_job("Translating evidence", j);
@@ -2751,8 +2827,9 @@ impl App {
             Action::AiStressTestClaim(claim_id) => {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Tools;
+                let cfg = self.effective_ai_config();
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_stress_test_claim_job(c, self.prefs.ai.clone(), self.mask_cards, claim_id)
+                    bananalyst_core::ai::build_stress_test_claim_job(c, cfg, self.mask_cards, claim_id)
                 });
                 if let Some(j) = job {
                     self.start_ai_job("Stress-testing claim (SIFT)", j);
@@ -2815,10 +2892,11 @@ impl App {
                 let hist = self.assistant.chat_history();
                 let search_mode = self.assistant.search_mode;
                 let auto_search = self.assistant.auto_run_search;
+                let cfg = self.effective_ai_config();
                 let job = self.case().map(|c| {
                     bananalyst_core::ai::build_chat_job(
                         c,
-                        self.prefs.ai.clone(),
+                        cfg,
                         self.mask_cards,
                         &prompt,
                         &hist,
@@ -2835,8 +2913,9 @@ impl App {
                 self.inspector_tab = InspectorTab::Assistant;
                 self.assistant.mode = assistant::AssistantMode::Chat;
                 let sel_ents = self.selected_ids();
+                let cfg = self.effective_ai_config();
                 let job = self.case().map(|c| {
-                    bananalyst_core::ai::build_analyze_search_job(c, self.prefs.ai.clone(), self.mask_cards, &user_message, queries, &sel_ents)
+                    bananalyst_core::ai::build_analyze_search_job(c, cfg, self.mask_cards, &user_message, queries, &sel_ents)
                 });
                 if let Some(j) = job {
                     self.start_ai_job("Searching & summarizing", j);
@@ -2888,6 +2967,22 @@ impl App {
                         self.prefs.show_queue = true;
                         self.bottom_tab = BottomTab::Queue;
                         self.toast("AI proposals sent to Review Queue (all start unreviewed)", Tone::Info);
+                    }
+                }
+            }
+            Action::AiQueueConnections => {
+                if let Some(bananalyst_core::ai::AiOutcome::SuggestedConnections(out)) = self.assistant.last_outcome.clone() {
+                    let mut queued = false;
+                    self.step("AI connections", |c| {
+                        c.add_ai_connections_run(&out).map_err(|e| e.to_string())?;
+                        queued = true;
+                        Ok(())
+                    });
+                    if queued {
+                        self.assistant.queued_connections = true;
+                        self.prefs.show_queue = true;
+                        self.bottom_tab = BottomTab::Queue;
+                        self.toast("Suggested graph connections sent to Review Queue (all start unreviewed)", Tone::Info);
                     }
                 }
             }
@@ -3511,6 +3606,11 @@ impl App {
             .map_err(|e| e.to_string())
         };
         self.in_background("The assistant", work, move |result| Bg::AiFinished { seq, result });
+    }
+
+    /// Effective AI config with optional `BANANALYST_OLLAMA_*` environment overrides applied.
+    pub fn effective_ai_config(&self) -> bananalyst_core::ai::AiConfig {
+        self.prefs.ai.with_env_overrides()
     }
 
     /// Text for a report or an interoperability export: payment card numbers

@@ -74,6 +74,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         if ui.small_button("Accept group").on_hover_text("Accept every result in this group").clicked() {
                             app.actions.push(Action::DecideRun(run.id, Decision::Accepted));
                         }
+                        if case.settings.ai_enabled && !run.lookup_id.starts_with("ai.") {
+                            let text_ev = run.evidence_ids.iter().copied().find(|eid| {
+                                case.evidence_item(*eid).is_some_and(|ev| {
+                                    ev.kind != EvidenceKind::AiOutput
+                                        && case
+                                            .blobs
+                                            .get(&ev.sha256)
+                                            .is_some_and(|b| !b.is_empty() && !b.iter().take(4096).any(|&x| x == 0))
+                                })
+                            });
+                            if let Some(ev_id) = text_ev {
+                                if ui
+                                    .small_button(format!("{} Extract links (AI)", icon::SPARKLE))
+                                    .on_hover_text("Run AI entity & relationship extraction on this lookup's captured response")
+                                    .clicked()
+                                {
+                                    app.actions.push(Action::AiExtract { evidence_id: ev_id, from: 0 });
+                                }
+                            }
+                        }
                     }
                 });
             });
@@ -86,7 +106,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 _ => {}
             }
-            for note in run.notes.iter().filter(|n| !n.starts_with("manifest_sha256=")) {
+            for note in run.notes.iter().filter(|n| {
+                !n.starts_with("manifest_sha256=")
+                    && !n.starts_with("ai_provider=")
+                    && !n.starts_with("ai_model=")
+                    && !n.starts_with("ai_prompt_sha256=")
+            }) {
                 ui.label(RichText::new(note).small().color(c(p.text_muted)));
             }
             let waiting: Vec<&ProposedResult> = run.results.iter().filter(|r| r.decision == Decision::Pending).collect();
@@ -100,6 +125,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         ui.label(RichText::new(shorten(&r.item.summary(), 120)));
                         if let Some(q) = &r.quote {
                             ui.label(RichText::new(format!("\u{201c}{}\u{201d}", shorten(q, 140))).small().color(c(p.text_muted)));
+                        }
+                        for m in r.possible_matches.iter().filter(|m| {
+                            case.entity(m.entity_id)
+                                .is_some_and(|e| e.review.status != ReviewStatus::Rejected)
+                        }) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} Possible match: {}", icon::LINK_SIMPLE, shorten(&m.label, 48)))
+                                        .small()
+                                        .color(c(p.text_muted)),
+                                )
+                                .on_hover_text(&m.reason);
+                                if ui
+                                    .small_button("Same entity")
+                                    .on_hover_text(format!(
+                                        "Add this to \u{201c}{}\u{201d} instead of creating a new entity. The proposed name is kept as an alias. ({})",
+                                        m.label, m.reason
+                                    ))
+                                    .clicked()
+                                {
+                                    app.actions.push(Action::AcceptAsMatch(run.id, r.id, m.entity_id));
+                                }
+                            });
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
