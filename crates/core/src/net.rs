@@ -447,6 +447,7 @@ fn build_ai_cloud_agent(proxy_url: Option<&str>, user_agent: &str) -> Result<ure
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(180)))
+        .timeout_recv_body(None)
         .timeout_per_read(Some(Duration::from_secs(300)))
         .http_status_as_error(false)
         .max_redirects(0)
@@ -899,7 +900,11 @@ impl Net {
         if parsed.scheme_str() != Some("https") {
             return Err(NetError::Refused("non-loopback AI endpoints must use https://".into()));
         }
-        let mut req = self.ai_agent().post(url).header("Content-Type", "application/json").header("Accept", "text/event-stream, application/json");
+        let mut req = self
+            .ai_agent()
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/x-ndjson, text/event-stream, application/json");
         for (k, v) in headers {
             req = req.header(*k, *v);
         }

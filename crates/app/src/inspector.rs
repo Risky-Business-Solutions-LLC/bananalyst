@@ -761,6 +761,9 @@ fn evidence(app: &App, out: &mut Out, ui: &mut egui::Ui, case: &Case, ev: &Evide
             if ui.button(format!("{} Extract with AI", icon::SPARKLE)).on_hover_text("Open the Assistant and extract quote-verified entities and links from this evidence").clicked() {
                 out.acts.push(Action::AiExtract { evidence_id: ev.id, from: 0 });
             }
+            if ui.button(format!("{} Suggest connections", icon::LINK_SIMPLE)).on_hover_text("Compare this evidence and recent case records against the graph to propose quote-verified links").clicked() {
+                out.acts.push(Action::AiSuggestConnections { evidence_ids: vec![ev.id], entity_ids: Vec::new() });
+            }
             if ui.button(format!("{} Translate", icon::GLOBE)).on_hover_text("Translate this evidence using the AI assistant without altering original bytes").clicked() {
                 out.acts.push(Action::AiTranslate { evidence_id: ev.id, from: 0, target_language: app.assistant.language().to_string() });
             }

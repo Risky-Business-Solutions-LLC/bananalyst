@@ -36,7 +36,8 @@ regulatory filings or published journalism. See the [README](../../README.md).
   trusted timestamps, IPFS CIDv1 (`bafkrei…`), inbound & offline outbound **C2PA Content
   Credentials**, zero-script raw HTTP capture (default) plus isolated headless browser **WACZ 1.1.1**
   archives and full-page screenshots.
-* **Local-First AI Assistant & SIFT Stress-Testing**: off and local-only (Ollama) by default, with
+* **Local-First AI Assistant & SIFT Stress-Testing**: off by default per case (with an optional
+  **Local models only** lock for sensitive cases), supporting local **Ollama** and HTTPS-only cloud endpoints, with
   verbatim quote verification against stored evidence blobs and isolated **SIFT** claim checks bound
   by Admiralty provenance ceilings.
 * **Court-Ready & Analyst Exports**: verifiable **Evidence Bundles** (`python3 verify.py`),
@@ -63,7 +64,7 @@ with a non-colour cue, and both themes pass automated WCAG 2.1 AA contrast tests
 
 ![Local-first AI Assistant panel showing citation-locked tools and SIFT claim stress-testing.](screenshots/assistant.png)
 
-*Local-first AI Assistant & SIFT claim stress-tester (off and local-only by default).*
+*Local-first AI Assistant & SIFT claim stress-tester (off by default; optional local-only lock per case).*
 
 ![Sortable and filterable Table view showing entities, types, review status, Admiralty grades and provenance.](screenshots/table-light.png)
 

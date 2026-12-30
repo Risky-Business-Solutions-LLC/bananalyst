@@ -309,6 +309,20 @@ impl Layout {
             }
             let mut fx = vec![0.0f32; n];
             let mut fy = vec![0.0f32; n];
+            // Sanitize any non-finite or extreme coordinates before spatial hashing
+            // so grid indexing can never overflow `i32`.
+            for nd in &mut self.nodes {
+                if !nd.x.is_finite() {
+                    nd.x = 0.0;
+                } else {
+                    nd.x = nd.x.clamp(-1_000_000.0, 1_000_000.0);
+                }
+                if !nd.y.is_finite() {
+                    nd.y = 0.0;
+                } else {
+                    nd.y = nd.y.clamp(-1_000_000.0, 1_000_000.0);
+                }
+            }
             // Repulsion between nearby nodes, using a grid so large boards stay fast.
             let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
             for (i, nd) in self.nodes.iter().enumerate() {
@@ -317,7 +331,7 @@ impl Layout {
             for (&(cx, cy), members) in &grid {
                 for dx in -1..=1 {
                     for dy in -1..=1 {
-                        let Some(others) = grid.get(&(cx + dx, cy + dy)) else { continue };
+                        let Some(others) = grid.get(&(cx.saturating_add(dx), cy.saturating_add(dy))) else { continue };
                         for &i in members {
                             for &j in others {
                                 if j <= i {

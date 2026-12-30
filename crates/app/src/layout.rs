@@ -910,6 +910,37 @@ impl eframe::App for App {
             self.toolbar(ui);
             ui.add_space(style::tokens::SP1);
         });
+        let show_cloud_exfil_banner = self.doc.as_ref().is_some_and(|d| !d.case.settings.local_models_only) && !self.cloud_exfil_banner_dismissed;
+        if show_cloud_exfil_banner {
+            egui::Panel::top("cloud_exfil_banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(c(p.risk_bg))
+                        .inner_margin(egui::Margin::symmetric(g, style::tokens::SP2 as i8)),
+                )
+                .show(root, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} Confidential exfiltration risk:", icon::WARNING))
+                                .font(style::semibold(style::text::CONTROL))
+                                .color(c(p.risk)),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Local models only is off for this case. If AI is enabled with a cloud endpoint, case text and evidence excerpts may be sent outside this machine.",
+                            )
+                            .font(style::regular(style::text::FOOTNOTE))
+                            .color(c(p.text)),
+                        );
+                        if ui.button("Lock to local models only").clicked() {
+                            self.actions.push(Action::EnableLocalModelsOnly);
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.cloud_exfil_banner_dismissed = true;
+                        }
+                    });
+                });
+        }
         egui::Panel::bottom("status").frame(style::region(p.bg, g, style::tokens::SP1 as i8)).show(root, |ui| {
             ui.set_width(ui.available_width());
             self.status_bar(ui)

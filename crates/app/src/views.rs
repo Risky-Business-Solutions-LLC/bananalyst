@@ -61,16 +61,33 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
 
 /// Every dated thing in the case: links with a time (transactions, events)
 /// and items with a date property (creation dates, first seen, transaction time).
+/// Rejected entities and relationships are excluded.
 pub fn dated(case: &Case) -> Vec<Dated> {
     let mut out = Vec::new();
     for r in &case.relationships {
+        if r.review.status == ReviewStatus::Rejected {
+            continue;
+        }
+        let (Some(a), Some(b)) = (case.entity(r.from), case.entity(r.to)) else {
+            continue;
+        };
+        if a.review.status == ReviewStatus::Rejected || b.review.status == ReviewStatus::Rejected {
+            continue;
+        }
         if let Some(t) = r.occurred_at {
-            let name = |id| case.entity(id).map(|e| shorten(&e.label, 24)).unwrap_or_default();
-            let amount = r.amount.as_ref().map(|a| format!(" {} {}", a.value, a.asset)).unwrap_or_default();
-            out.push(Dated { at: t, items: vec![r.from, r.to], kind: EntityKind::Transaction, label: format!("{} {} {}{amount}", name(r.from), icon::ARROW_RIGHT, name(r.to)) });
+            let amount = r.amount.as_ref().map(|am| format!(" {} {}", am.value, am.asset)).unwrap_or_default();
+            out.push(Dated {
+                at: t,
+                items: vec![r.from, r.to],
+                kind: EntityKind::Transaction,
+                label: format!("{} {} {}{amount}", shorten(&a.label, 24), icon::ARROW_RIGHT, shorten(&b.label, 24)),
+            });
         }
     }
     for e in &case.entities {
+        if e.review.status == ReviewStatus::Rejected {
+            continue;
+        }
         for p in &e.properties {
             let k = p.key.to_ascii_lowercase();
             let is_date = k == "time" || k.ends_with("date") || k.ends_with("_date") || k.contains("first_seen") || k.contains("last_seen") || k.contains("registration") || k == "occurred_at";
@@ -144,7 +161,7 @@ pub fn timeline(app: &mut App, ui: &mut egui::Ui) {
         .ok()
         .and_then(|d| d.and_hms_opt(23, 59, 59))
         .map(|d| d.and_utc());
-    let q_lower = app.views.t_query.trim().to_ascii_lowercase();
+    let q_lower = app.views.t_query.trim().to_lowercase();
     let visible_indices: Vec<usize> = app
         .views
         .dated_cache
@@ -165,8 +182,8 @@ pub fn timeline(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             q_lower.is_empty()
-                || d.label.to_ascii_lowercase().contains(&q_lower)
-                || d.kind.label().to_ascii_lowercase().contains(&q_lower)
+                || d.label.to_lowercase().contains(&q_lower)
+                || d.kind.label().to_lowercase().contains(&q_lower)
         })
         .map(|(i, _)| i)
         .collect();
@@ -366,6 +383,11 @@ fn build_flow_cache(case: &Case, selected_first: Option<Id>) -> FlowGraphCache {
     let flows: Vec<Flow> = case
         .relationships
         .iter()
+        .filter(|r| {
+            r.review.status != ReviewStatus::Rejected
+                && case.entity(r.from).is_some_and(|e| e.review.status != ReviewStatus::Rejected)
+                && case.entity(r.to).is_some_and(|e| e.review.status != ReviewStatus::Rejected)
+        })
         .filter_map(|r| r.amount.clone().map(|a| Flow { from: r.from, to: r.to, amount: a, at: r.occurred_at }))
         .collect();
     if flows.is_empty() {
@@ -446,14 +468,21 @@ pub fn money_flow(app: &mut App, ui: &mut egui::Ui) {
     let sig = doc.sig();
     let case = &doc.case;
     let sel: Vec<Id> = app.selection.iter().filter_map(|s| if let ItemRef::Entity(id) = s { Some(*id) } else { None }).collect();
-    let sel_start = sel.iter().copied().find(|id| case.relationships.iter().any(|r| r.amount.is_some() && (r.from == *id || r.to == *id)));
+    let sel_start = sel.iter().copied().find(|id| {
+        case.entity(*id).is_some_and(|e| e.review.status != ReviewStatus::Rejected)
+            && case.relationships.iter().any(|r| {
+                r.review.status != ReviewStatus::Rejected
+                    && r.amount.is_some()
+                    && (r.from == *id || r.to == *id)
+            })
+    });
     if app.views.flow_cache.as_ref().map(|(s, st, _)| *s != sig || *st != sel_start).unwrap_or(true) {
         app.views.flow_cache = Some((sig, sel_start, build_flow_cache(case, sel_start)));
     }
     if app.views.flow_zoom <= 0.0 {
         app.views.flow_zoom = 1.0;
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!(
                 "Flows by hop left to right \u{2022} drag to pan, pinch or {}-scroll to zoom, click to select",
@@ -462,12 +491,10 @@ pub fn money_flow(app: &mut App, ui: &mut egui::Ui) {
             .small()
             .color(c(p.text_muted)),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(style::tool_button(format!("{} Fit", icon::ARROWS_OUT))).clicked() {
-                app.views.flow_zoom = 1.0;
-                app.views.flow_pan = Vec2::ZERO;
-            }
-        });
+        if ui.add(style::tool_button(format!("{} Fit", icon::ARROWS_OUT))).clicked() {
+            app.views.flow_zoom = 1.0;
+            app.views.flow_pan = Vec2::ZERO;
+        }
     });
     ui.separator();
     let fc_empty = app.views.flow_cache.as_ref().expect("cached").2.flows.is_empty();

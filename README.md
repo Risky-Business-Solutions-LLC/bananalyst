@@ -8,7 +8,7 @@
 
 Local-first desktop app for macOS, Windows & Linux · Zero accounts · Zero telemetry
 
-Built by **Risky Business Solutions** · Version **1.2.1** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
+Built by **Risky Business Solutions** · Version **1.2.2** · Licence: [**GNU AGPL-3.0-or-later**](LICENSE)
 
 <br />
 
@@ -155,8 +155,9 @@ Inspired by the open data-integrity architecture of [**Starling Lab for Data Int
   captured files.
 
 ### Local-First Citation-Locked AI Assistant & SIFT Stress-Tester
-* **Off and local-only by default**: disabled until turned on per case, defaulting to local
-  **Ollama** models (`127.0.0.1`) with optional HTTPS-only OpenAI, Anthropic, Google Gemini or custom endpoints.
+* **Off by default, with an optional local-only lock**: disabled until turned on per case. Works with local
+  **Ollama** models (`127.0.0.1`) or HTTPS-only OpenAI, Anthropic, Google Gemini or custom endpoints;
+  **Local models only** (per case, in Settings) blocks every non-loopback endpoint for sensitive cases.
 * **Citation-locked provenance**: untrusted evidence and search snippets are isolated inside
   per-request CSPRNG nonce boundaries; proposed extractions and claims must pass verbatim quote
   verification against stored evidence blobs, and AI-assisted items carry permanent `AI` disclosures.

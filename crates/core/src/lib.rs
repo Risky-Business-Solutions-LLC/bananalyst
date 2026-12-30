@@ -38,6 +38,7 @@ pub mod import;
 pub mod inspect;
 pub mod install;
 pub mod lookup;
+pub mod matching;
 pub mod model;
 pub mod net;
 pub mod pdf;

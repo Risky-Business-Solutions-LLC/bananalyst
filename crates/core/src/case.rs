@@ -403,7 +403,26 @@ impl Case {
     pub fn resolve(&self, r: &EntityRef) -> Option<Id> {
         match r {
             EntityRef::Id { id } => self.entity(*id).map(|e| e.id),
-            EntityRef::Key { kind, value } => self.find_entity(*kind, value).map(|e| e.id),
+            EntityRef::Key { kind, value } => self.find_entity(*kind, value).map(|e| e.id).or_else(|| {
+                // A name the analyst confirmed as the same as an existing
+                // entity is kept on it as an alias. Prefer exact kind matches
+                // first, then fall back to `Other`-compatible kinds (matching
+                // `crate::matching::kinds_compatible`).
+                let v = kind.normalise(value);
+                let has_alias = |e: &&Entity| {
+                    e.review.status != ReviewStatus::Rejected
+                        && (e.value == v
+                            || e.value == *value
+                            || e.label == v
+                            || e.label == *value
+                            || e.properties.iter().any(|p| p.key == "alias" && (p.value == v || p.value == *value)))
+                };
+                self.entities
+                    .iter()
+                    .find(|e| e.kind == *kind && has_alias(e))
+                    .or_else(|| self.entities.iter().find(|e| crate::matching::kinds_compatible(e.kind, *kind) && has_alias(e)))
+                    .map(|e| e.id)
+            }),
         }
     }
 
@@ -633,6 +652,7 @@ impl Case {
         let payload = serde_json::to_vec_pretty(&json!({
             "provider": audit.provider,
             "model": audit.model,
+            "num_ctx": audit.num_ctx,
             "endpoint_host": audit.endpoint_host,
             "loopback": audit.loopback,
             "workflow": audit.workflow,
@@ -737,7 +757,11 @@ impl Case {
                     kind: ent.kind,
                     value: ent.value.clone(),
                     label: ent.label.clone(),
-                    properties: Vec::new(),
+                    properties: if ent.detected_by_pattern {
+                        vec![("detected_by".to_string(), "Bananalyst pattern check (not the AI model)".to_string())]
+                    } else {
+                        Vec::new()
+                    },
                     links,
                 },
                 decision: Decision::Pending,
@@ -746,6 +770,9 @@ impl Case {
                 evidence_ids: vec![out.evidence_id],
                 quote: Some(ent.quote.clone()),
                 span: Some(ent.span),
+                possible_matches: Vec::new(),
+                detected_by_pattern: ent.detected_by_pattern,
+                accepted_entity_id: None,
             });
         }
         // Include endpoints referenced only inside relationships.
@@ -772,7 +799,18 @@ impl Case {
                         evidence_ids: vec![out.evidence_id],
                         quote: Some(rel.quote.clone()),
                         span: Some(rel.span),
+                        possible_matches: Vec::new(),
+                        detected_by_pattern: false,
+                        accepted_entity_id: None,
                     });
+                }
+            }
+        }
+        if results.iter().any(|r| matches!(&r.item, ProposedItem::Entity { kind, .. } if crate::matching::is_name_kind(*kind))) {
+            let index = crate::matching::NameIndex::new(self);
+            for r in &mut results {
+                if let ProposedItem::Entity { kind, value, label, .. } = &r.item {
+                    r.possible_matches = index.possible_matches(self, *kind, value, label.as_deref());
                 }
             }
         }
@@ -810,6 +848,154 @@ impl Case {
             &format!("{}:{}", out.audit.provider, out.audit.model),
             "ai_extraction_queued",
             json!({"run_id": run_id, "evidence_id": out.evidence_id, "results": count, "dropped_unverified": out.dropped_unverified}),
+        );
+        Ok(run_id)
+    }
+
+    /// Add verified multi-evidence AI graph connection proposals to the Review
+    /// Queue. Each entity and relationship keeps the exact evidence item where
+    /// its verbatim quote matched, carries `Method::Ai` provenance, gets
+    /// deterministic `possible_matches`, and starts unreviewed.
+    pub fn add_ai_connections_run(&mut self, out: &crate::ai::AiConnectionsOutcome) -> Result<Id, CaseError> {
+        if out.evidence_ids.is_empty() {
+            return Err(CaseError::Invalid("connection proposals need at least one evidence item".into()));
+        }
+        for eid in &out.evidence_ids {
+            if self.evidence_item(*eid).is_none() {
+                return Err(CaseError::NotFound(format!("evidence {eid}")));
+            }
+        }
+        if out.entities.is_empty() && out.relationships.is_empty() {
+            return Err(CaseError::Invalid("no verified AI connection proposals to send to the Review Queue".into()));
+        }
+        let fallback_ev = out.evidence_ids[0];
+        let mut results: Vec<ProposedResult> = Vec::new();
+        for ent in &out.entities {
+            let mut links = Vec::new();
+            let mut ev_ids = vec![ent.evidence_id.unwrap_or(fallback_ev)];
+            for rel in &out.relationships {
+                if rel.from_kind == ent.kind && rel.from_value == ent.value {
+                    links.push(ProposedLink {
+                        kind: rel.relation_label.clone(),
+                        direction: Direction::Outgoing,
+                        other: EntityRef::Key { kind: rel.to_kind, value: rel.to_value.clone() },
+                        properties: Vec::new(),
+                    });
+                    if let Some(rel_ev) = rel.evidence_id {
+                        if !ev_ids.contains(&rel_ev) {
+                            ev_ids.push(rel_ev);
+                        }
+                    }
+                }
+            }
+            results.push(ProposedResult {
+                id: new_id(),
+                item: ProposedItem::Entity {
+                    kind: ent.kind,
+                    value: ent.value.clone(),
+                    label: ent.label.clone(),
+                    properties: Vec::new(),
+                    links,
+                },
+                decision: Decision::Pending,
+                decided_by: None,
+                decided_at: None,
+                evidence_ids: ev_ids,
+                quote: Some(ent.quote.clone()),
+                span: Some(ent.span),
+                possible_matches: Vec::new(),
+                detected_by_pattern: ent.detected_by_pattern,
+                accepted_entity_id: None,
+            });
+        }
+        // Include endpoints referenced only inside relationships (deduplicated).
+        let mut extra_endpoints: Vec<(EntityKind, String)> = Vec::new();
+        for rel in &out.relationships {
+            for (k, v) in [(rel.from_kind, &rel.from_value), (rel.to_kind, &rel.to_value)] {
+                let in_entities = out.entities.iter().any(|e| e.kind == k && &e.value == v);
+                let in_extra = extra_endpoints.iter().any(|(ek, ev)| *ek == k && ev == v);
+                if in_entities || in_extra {
+                    continue;
+                }
+                extra_endpoints.push((k, v.clone()));
+                let mut links = Vec::new();
+                let mut ev_ids = vec![rel.evidence_id.unwrap_or(fallback_ev)];
+                for r2 in &out.relationships {
+                    if r2.from_kind == k && &r2.from_value == v {
+                        links.push(ProposedLink {
+                            kind: r2.relation_label.clone(),
+                            direction: Direction::Outgoing,
+                            other: EntityRef::Key { kind: r2.to_kind, value: r2.to_value.clone() },
+                            properties: Vec::new(),
+                        });
+                        if let Some(rel_ev) = r2.evidence_id {
+                            if !ev_ids.contains(&rel_ev) {
+                                ev_ids.push(rel_ev);
+                            }
+                        }
+                    }
+                }
+                results.push(ProposedResult {
+                    id: new_id(),
+                    item: ProposedItem::Entity { kind: k, value: v.clone(), label: None, properties: Vec::new(), links },
+                    decision: Decision::Pending,
+                    decided_by: None,
+                    decided_at: None,
+                    evidence_ids: ev_ids,
+                    quote: Some(rel.quote.clone()),
+                    span: Some(rel.span),
+                    possible_matches: Vec::new(),
+                    detected_by_pattern: false,
+                    accepted_entity_id: None,
+                });
+            }
+        }
+        if results.iter().any(|r| matches!(&r.item, ProposedItem::Entity { kind, .. } if crate::matching::is_name_kind(*kind))) {
+            let index = crate::matching::NameIndex::new(self);
+            for r in &mut results {
+                if let ProposedItem::Entity { kind, value, label, .. } = &r.item {
+                    r.possible_matches = index.possible_matches(self, *kind, value, label.as_deref());
+                }
+            }
+        }
+        let inputs: Vec<RunInput> = out
+            .evidence_titles
+            .iter()
+            .map(|(_, title)| RunInput::new(None, EntityKind::Document, title.clone()))
+            .collect();
+        let run = LookupRun {
+            id: new_id(),
+            lookup_id: format!("ai.connect.{}", out.audit.provider),
+            lookup_name: format!("AI connections ({})", out.audit.model),
+            lookup_version: out.audit.model.clone(),
+            contacts_target: false,
+            suggested_grade: None,
+            inputs,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+            run_by: self.analyst.clone(),
+            status: RunStatus::Finished,
+            evidence_ids: out.evidence_ids.clone(),
+            results,
+            notes: vec![
+                format!("ai_provider={}", out.audit.provider),
+                format!("ai_model={}", out.audit.model),
+                format!("ai_prompt_sha256={}", out.audit.prompt_sha256),
+                format!(
+                    "{} verified connection proposal(s) across {} evidence item(s); {} dropped (unverified quote)",
+                    out.audit.verified_count,
+                    out.evidence_ids.len(),
+                    out.dropped_unverified
+                ),
+            ],
+        };
+        let run_id = run.id;
+        let count = run.results.len();
+        self.push_run(run);
+        self.log_ai(
+            &format!("{}:{}", out.audit.provider, out.audit.model),
+            "ai_connections_queued",
+            json!({"run_id": run_id, "evidence_ids": out.evidence_ids, "results": count, "dropped_unverified": out.dropped_unverified}),
         );
         Ok(run_id)
     }
@@ -1515,7 +1701,11 @@ impl Case {
     }
 
     /// Move a Claim card on the canvas (view state, not audit-logged).
+    /// Non-finite coordinates (`NaN`/`Infinity`) are ignored.
     pub fn set_claim_pos(&mut self, claim_id: Id, pos: CanvasPos) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
         if let Some(c) = self.claims.iter_mut().find(|c| c.id == claim_id) {
             c.canvas = Some(pos);
         }
@@ -1709,22 +1899,37 @@ impl Case {
                 "Showing the first {limit} of {total_entities} results (the results-per-lookup limit). The full response is kept as evidence."
             ));
         }
+        let name_index = drafts
+            .iter()
+            .any(|d| matches!(&d.item, ProposedItem::Entity { kind, .. } if crate::matching::is_name_kind(*kind)))
+            .then(|| crate::matching::NameIndex::new(self));
         let results: Vec<ProposedResult> = drafts
             .into_iter()
-            .map(|d| ProposedResult {
-                id: new_id(),
-                item: d.item,
-                decision: Decision::Pending,
-                decided_by: None,
-                decided_at: None,
-                evidence_ids: d
-                    .evidence
-                    .iter()
-                    .filter_map(|i| evidence_ids.get(*i).copied())
-                    .chain(d.existing_evidence.iter().copied())
-                    .collect(),
-                quote: d.quote,
-                span: d.span,
+            .map(|d| {
+                let possible_matches = match (&name_index, &d.item) {
+                    (Some(idx), ProposedItem::Entity { kind, value, label, .. }) => {
+                        idx.possible_matches(self, *kind, value, label.as_deref())
+                    }
+                    _ => Vec::new(),
+                };
+                ProposedResult {
+                    possible_matches,
+                    detected_by_pattern: false,
+                    accepted_entity_id: None,
+                    id: new_id(),
+                    item: d.item,
+                    decision: Decision::Pending,
+                    decided_by: None,
+                    decided_at: None,
+                    evidence_ids: d
+                        .evidence
+                        .iter()
+                        .filter_map(|i| evidence_ids.get(*i).copied())
+                        .chain(d.existing_evidence.iter().copied())
+                        .collect(),
+                    quote: d.quote,
+                    span: d.span,
+                }
             })
             .collect();
         let n = results.len();
@@ -1796,7 +2001,20 @@ impl Case {
 
     fn result_provenance(&self, run_idx: usize, result: &ProposedResult) -> Provenance {
         let run = &self.runs[run_idx];
-        let mut prov = if run.lookup_id.starts_with("ai.") {
+        let mut prov = if result.detected_by_pattern {
+            let mut p = Provenance::new(
+                Method::Extraction {
+                    extractor: crate::extract::EXTRACTOR_ID.to_string(),
+                    extractor_version: crate::extract::EXTRACTOR_VERSION.to_string(),
+                    evidence_id: result.evidence_ids.first().copied().unwrap_or_default(),
+                    span: result.span.unwrap_or((0, 0)),
+                    quote: result.quote.clone().unwrap_or_default(),
+                },
+                &run.run_by,
+            );
+            p.obtained_at = run.started_at;
+            p
+        } else if run.lookup_id.starts_with("ai.") {
             let provider = run.notes.iter().find_map(|n| n.strip_prefix("ai_provider=")).unwrap_or("ai").to_string();
             let model = run.notes.iter().find_map(|n| n.strip_prefix("ai_model=")).unwrap_or(&run.lookup_version).to_string();
             let prompt_sha256 = run.notes.iter().find_map(|n| n.strip_prefix("ai_prompt_sha256=")).unwrap_or("").to_string();
@@ -1862,14 +2080,21 @@ impl Case {
             .map(|(i, _)| i)
             .collect();
         let mut touched_entities = Vec::new();
+        let mut newly_created: HashSet<Id> = HashSet::new();
         let mut decided = Vec::new();
         for ri in order {
             let result = self.runs[run_idx].results[ri].clone();
+            let mut accepted_id = None;
             if decision == Decision::Accepted {
                 let prov = self.result_provenance(run_idx, &result);
                 let suggested = self.runs[run_idx].suggested_grade;
+                let entities_before = self.entities.len();
                 if let Some(id) = self.apply_item(&result.item, prov, suggested) {
                     touched_entities.push(id);
+                    accepted_id = Some(id);
+                    if self.entities.len() > entities_before {
+                        newly_created.insert(id);
+                    }
                 }
             }
             let analyst = self.analyst.clone();
@@ -1877,12 +2102,163 @@ impl Case {
             r.decision = decision;
             r.decided_by = Some(analyst);
             r.decided_at = Some(Utc::now());
+            r.accepted_entity_id = accepted_id;
             decided.push(r.id);
+        }
+        if decision == Decision::Accepted && !newly_created.is_empty() {
+            self.apply_accepted_run_links(run_idx, &newly_created);
         }
         if !decided.is_empty() {
             let action = if decision == Decision::Accepted { "results_accepted" } else { "results_rejected" };
             self.log(action, json!({"run_id": run_id, "result_ids": decided, "entity_ids": touched_entities}));
         }
+        Ok(())
+    }
+
+    /// Replay outgoing links from previously accepted/matched results in
+    /// `run_idx` whose target just became resolvable via `newly_created`,
+    /// running once per batch so deciding Review Queue items in any order
+    /// connects links in O(N) without resurrecting links deleted on existing items.
+    fn apply_accepted_run_links(&mut self, run_idx: usize, newly_created: &HashSet<Id>) {
+        if newly_created.is_empty() {
+            return;
+        }
+        let suggested = self.runs[run_idx].suggested_grade;
+        // Collect only the indices of accepted results that carry outgoing links.
+        let candidates: Vec<usize> = self.runs[run_idx]
+            .results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                if r.decision != Decision::Accepted {
+                    return None;
+                }
+                match &r.item {
+                    ProposedItem::Entity { links, .. } if !links.is_empty() => Some(i),
+                    _ => None,
+                }
+            })
+            .collect();
+        for ci in candidates {
+            let res = self.runs[run_idx].results[ci].clone();
+            let ProposedItem::Entity { kind, value, links, .. } = &res.item else { continue };
+            let Some(src_id) = res
+                .accepted_entity_id
+                .filter(|id| self.entity(*id).is_some())
+                .or_else(|| self.resolve(&EntityRef::Key { kind: *kind, value: value.clone() }))
+            else {
+                continue;
+            };
+            let mut prov: Option<Provenance> = None;
+            for link in links {
+                let Some(other) = self.resolve(&link.other) else { continue };
+                if !newly_created.contains(&other) || other == src_id {
+                    continue;
+                }
+                let p = prov.get_or_insert_with(|| self.result_provenance(run_idx, &res)).clone();
+                let (from, to) = match link.direction {
+                    Direction::Outgoing => (src_id, other),
+                    Direction::Incoming => (other, src_id),
+                };
+                self.upsert_relationship(&link.kind, from, to, &link.properties, p, suggested);
+            }
+        }
+    }
+
+    /// Accept a proposed entity as the same thing as an existing one (a
+    /// suggestion from [`crate::matching`], confirmed by the analyst). The
+    /// proposed name is kept on the existing entity as an alias, with the
+    /// proposal's provenance, properties and links.
+    pub fn accept_as_match(&mut self, run_id: Id, result_id: Id, entity_id: Id) -> Result<(), CaseError> {
+        let run_idx = self.runs.iter().position(|r| r.id == run_id).ok_or(CaseError::NotFound("run".into()))?;
+        let ri = self.runs[run_idx].results.iter().position(|r| r.id == result_id).ok_or(CaseError::NotFound("result".into()))?;
+        let result = self.runs[run_idx].results[ri].clone();
+        if result.decision != Decision::Pending {
+            return Err(CaseError::Invalid("this result has already been decided".into()));
+        }
+        let ProposedItem::Entity { kind, value, label, properties, links } = &result.item else {
+            return Err(CaseError::Invalid("only a proposed entity can be matched to an existing one".into()));
+        };
+        let target = self.entity(entity_id).ok_or(CaseError::NotFound("entity".into()))?;
+        if target.review.status == ReviewStatus::Rejected {
+            return Err(CaseError::Invalid("cannot match a proposed result to a rejected entity".into()));
+        }
+        // Snapshot links on previously accepted results in this run that are
+        // currently UNRESOLVED, so adding the new alias replays only links that
+        // just became resolvable — never resurrecting links the analyst deleted.
+        let previously_unresolved: Vec<(usize, usize)> = self.runs[run_idx]
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.decision == Decision::Accepted)
+            .flat_map(|(ci, r)| match &r.item {
+                ProposedItem::Entity { links, .. } => links
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, link)| self.resolve(&link.other).is_none())
+                    .map(move |(li, _)| (ci, li))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+
+        let norm_val = kind.normalise(value);
+        let mut names: Vec<String> = Vec::new();
+        for cand in [Some(value.as_str()), Some(norm_val.as_str()), label.as_deref()].into_iter().flatten() {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() && trimmed != target.value && trimmed != target.label && !names.iter().any(|n| n == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        }
+        let prov = self.result_provenance(run_idx, &result);
+        let suggested = self.runs[run_idx].suggested_grade;
+        let mut props = properties.clone();
+        props.extend(names.iter().map(|n| ("alias".to_string(), n.clone())));
+        let item = ProposedItem::Properties { target: EntityRef::Id { id: entity_id }, properties: props };
+        self.apply_item(&item, prov.clone(), suggested);
+        for link in links {
+            let Some(other) = self.resolve(&link.other) else { continue };
+            if other == entity_id {
+                continue;
+            }
+            let (from, to) = match link.direction {
+                Direction::Outgoing => (entity_id, other),
+                Direction::Incoming => (other, entity_id),
+            };
+            self.upsert_relationship(&link.kind, from, to, &link.properties, prov.clone(), suggested);
+        }
+        let analyst = self.analyst.clone();
+        let r = &mut self.runs[run_idx].results[ri];
+        r.decision = Decision::Accepted;
+        r.decided_by = Some(analyst);
+        r.decided_at = Some(Utc::now());
+        r.accepted_entity_id = Some(entity_id);
+        for (ci, li) in previously_unresolved {
+            let res = self.runs[run_idx].results[ci].clone();
+            let ProposedItem::Entity { kind, value, links, .. } = &res.item else { continue };
+            let Some(link) = links.get(li) else { continue };
+            let Some(other) = self.resolve(&link.other) else { continue };
+            if other != entity_id {
+                continue;
+            }
+            let Some(src_id) = res
+                .accepted_entity_id
+                .filter(|id| self.entity(*id).is_some())
+                .or_else(|| self.resolve(&EntityRef::Key { kind: *kind, value: value.clone() }))
+            else {
+                continue;
+            };
+            if src_id == other {
+                continue;
+            }
+            let p = self.result_provenance(run_idx, &res);
+            let (from, to) = match link.direction {
+                Direction::Outgoing => (src_id, other),
+                Direction::Incoming => (other, src_id),
+            };
+            self.upsert_relationship(&link.kind, from, to, &link.properties, p, suggested);
+        }
+        self.log("result_matched_to_entity", json!({"run_id": run_id, "result_id": result_id, "entity_id": entity_id, "aliases": names}));
         Ok(())
     }
 

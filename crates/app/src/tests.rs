@@ -969,3 +969,29 @@ fn the_tools_window_fits_its_content_and_the_screen() {
         }
     }
 }
+
+#[test]
+fn cloud_exfil_warning_banner_shows_on_new_case_and_locks_to_local_models() {
+    let mut h = window();
+    // Default new case starts with local_models_only = false and displays the warning banner.
+    assert!(!open_case(h.state()).settings.local_models_only);
+    h.get_by_label_contains("Confidential exfiltration risk:");
+    h.get_by_label("Lock to local models only");
+
+    // Dismissing hides the banner for this case opening...
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert_eq!(h.query_all_by_label_contains("Confidential exfiltration risk:").count(), 0);
+
+    // ...and opening a new case resets dismissal so every case starts with the warning.
+    h.state_mut().new_case();
+    h.run_steps(2);
+    assert!(!open_case(h.state()).settings.local_models_only);
+    h.get_by_label_contains("Confidential exfiltration risk:");
+
+    // Clicking "Lock to local models only" enables local_models_only and clears the banner.
+    h.get_by_label("Lock to local models only").click();
+    h.run_steps(2);
+    assert!(open_case(h.state()).settings.local_models_only);
+    assert_eq!(h.query_all_by_label_contains("Confidential exfiltration risk:").count(), 0);
+}

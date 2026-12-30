@@ -103,16 +103,20 @@ pub fn short_hash(h: &str) -> String {
     }
 }
 
+/// True if [`sanitize_display`] strips `c` (bidirectional override/mark
+/// characters and non-newline/non-tab control characters). Shared with the AI
+/// verbatim quote verifier so quotes copied from sanitized prompts still match
+/// unmodified Arabic/RTL evidence bytes.
+pub fn is_stripped_display_char(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+        || (c.is_control() && c != '\n' && c != '\t')
+}
+
 /// Make a string safe to show as plain text: drop control characters (other
 /// than newline and tab) and bidirectional overrides, which collected content
 /// can use to disguise what it says.
 pub fn sanitize_display(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
-                && (!c.is_control() || *c == '\n' || *c == '\t')
-        })
-        .collect()
+    s.chars().filter(|c| !is_stripped_display_char(*c)).collect()
 }
 
 /// The digits before and after the point, without zeros that say nothing.
