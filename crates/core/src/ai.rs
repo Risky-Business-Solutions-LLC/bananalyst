@@ -51,8 +51,9 @@ const MIN_AI_EVIDENCE_BYTES: usize = 512;
 /// The longest answer to accept from Claude, in tokens: room for the thinking
 /// of newer models and for the translation of a full part.
 const ANTHROPIC_MAX_TOKENS: usize = 32_000;
-/// Maximum UTF-8 bytes accepted for a single user chat message.
-pub const MAX_CHAT_USER_BYTES: usize = 8 * 1024;
+/// Maximum UTF-8 bytes accepted for a single user chat message on local models
+/// (cloud models without a small `num_ctx` budget allow up to `MAX_AI_TOTAL_BYTES`).
+pub const MAX_CHAT_USER_BYTES: usize = MAX_AI_EVIDENCE_BYTES;
 /// Maximum bytes stored in an `EvidenceKind::AiOutput` forensic record.
 pub const MAX_AI_AUDIT_BLOB_BYTES: usize = 256 * 1024;
 /// Default Ollama context window (`num_ctx`). Avoids Ollama's 4,096-token
@@ -740,7 +741,7 @@ impl HttpTransport<'_> {
         disable_think: bool,
         use_schema: bool,
         on_progress: &dyn Fn(AiProgress),
-    ) -> Result<(u16, String, String), AiError> {
+    ) -> Result<(u16, String, String, Option<String>), AiError> {
         let root = Self::ollama_root(&config.base_url);
         let url = format!("{root}/api/chat");
         let mut payload = build_ollama_chat_payload(config, system, user, options, disable_think, use_schema);
@@ -763,6 +764,7 @@ impl HttpTransport<'_> {
 
         let mut full_content = String::new();
         let mut raw_all = String::new();
+        let mut done_reason: Option<String> = None;
 
         let mut handle_ndjson_line = |status: u16, line: &str| -> Option<String> {
             let t = line.trim();
@@ -777,6 +779,9 @@ impl HttpTransport<'_> {
             if let Ok(v) = serde_json::from_str::<Value>(t) {
                 if let Some(err) = v.get("error").and_then(Value::as_str) {
                     return Some(err.to_string());
+                }
+                if let Some(reason) = v.get("done_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    done_reason = Some(reason.to_string());
                 }
                 if let Some(msg) = v.get("message") {
                     let think = msg.get("thinking").and_then(Value::as_str).unwrap_or("");
@@ -837,7 +842,7 @@ impl HttpTransport<'_> {
                 })
                 .map_err(|e| AiError::Transport(e.to_string()))?;
             if status >= 300 {
-                return Ok((status, String::new(), remote_raw));
+                return Ok((status, String::new(), remote_raw, None));
             }
             if let Some(err) = stream_err {
                 return Err(AiError::Transport(err));
@@ -845,7 +850,7 @@ impl HttpTransport<'_> {
             status
         };
 
-        Ok((status, full_content, raw_all))
+        Ok((status, full_content, raw_all, done_reason))
     }
 }
 
@@ -958,10 +963,19 @@ impl AiTransport for HttpTransport<'_> {
             let mut disable_think = true;
             let mut use_schema = options.json_schema.is_some();
             for _attempt in 0..3 {
-                let (status, content, raw) =
+                let (status, mut content, raw, done_reason) =
                     self.ollama_chat_stream(config, loopback, system, user, options, disable_think, use_schema, on_progress)?;
                 if (200..=299).contains(&status) && !content.trim().is_empty() {
+                    if done_reason.as_deref() == Some("length") {
+                        if options.json_mode {
+                            return Err(AiError::CutOff);
+                        }
+                        content.push_str("\n\n[Note: This answer reached the model's output length limit and was cut off.]");
+                    }
                     return Ok(content);
+                }
+                if (200..=299).contains(&status) && done_reason.as_deref() == Some("length") {
+                    return Err(AiError::CutOff);
                 }
                 if status == 404 || raw.to_ascii_lowercase().contains("not found") {
                     return Err(self.ollama_model_not_found_error(config, options.enforce_local_only));
@@ -990,9 +1004,9 @@ impl AiTransport for HttpTransport<'_> {
 
         // OpenAI-compatible & Anthropic SSE streaming path.
         let max_out = if options.max_output_tokens == 0 {
-            4096
+            0
         } else {
-            options.max_output_tokens.clamp(2048, 16_384)
+            options.max_output_tokens.clamp(512, 16_384)
         };
         let (url, mut payload, headers): (String, Value, Vec<(&str, String)>) = match config.backend {
             AiBackend::Anthropic => {
@@ -1022,7 +1036,7 @@ impl AiTransport for HttpTransport<'_> {
                         { "role": "user", "content": user }
                     ],
                 });
-                if matches!(config.backend, AiBackend::LmStudio | AiBackend::LlamaCpp) {
+                if matches!(config.backend, AiBackend::LmStudio | AiBackend::LlamaCpp) && max_out > 0 {
                     payload["max_tokens"] = json!(max_out);
                 }
                 let mut hdrs = Vec::new();
@@ -1103,7 +1117,16 @@ impl AiTransport for HttpTransport<'_> {
             return Err(AiError::Transport(format!("HTTP {status}: {}", shorten(&sanitize_display(&raw_all), 240))));
         }
         if !streamed_content.trim().is_empty() {
+            if matches!(stop_reason.as_str(), "length" | "max_tokens") {
+                if options.json_mode {
+                    return Err(AiError::CutOff);
+                }
+                streamed_content.push_str("\n\n[Note: This answer reached the model's output length limit and was cut off.]");
+            }
             return Ok(streamed_content);
+        }
+        if matches!(stop_reason.as_str(), "length" | "max_tokens") {
+            return Err(AiError::CutOff);
         }
         if !stop_reason.is_empty() {
             return Err(AiError::Parse(format!("the model ended without an answer ({})", sanitize_display(&stop_reason))));
@@ -1212,13 +1235,20 @@ fn probe_models_inner(config: &AiConfig, net: &Net, api_key: Option<&str>, local
 // Deterministic scope guardrail, quote verification & JSON extraction
 // ---------------------------------------------------------------------------
 
+/// Whether `config` points strictly to a local model on this computer
+/// (loopback URL and not an Ollama `:cloud`/`-cloud` remote proxy model).
+pub fn is_config_local(config: &AiConfig) -> bool {
+    is_loopback_url(&config.base_url).unwrap_or(false)
+        && !(config.backend == AiBackend::Ollama && is_ollama_cloud_model(&config.model))
+}
+
 /// Deterministically scan `text` (captured search results or model output) for
 /// mentions of any existing entity in the open case (matching labels, values,
 /// aliases, Unicode case, and cross-script/legal-form variants via
-/// [`crate::matching`]). Returns `(entity_id, label)` pairs.
+/// [`crate::matching::MentionIndex`]). Returns `(entity_id, label)` pairs.
 pub fn find_case_entity_match_ids(entities: &[EntitySlice], text: &str) -> Vec<(Id, String)> {
     let lower = text.to_lowercase();
-    let hay_tokens = crate::matching::text_tokens_for_mention(text);
+    let mention_index = crate::matching::MentionIndex::new(text);
     let mut matches: Vec<(Id, String)> = Vec::new();
     for e in entities {
         let mut hit = false;
@@ -1235,7 +1265,7 @@ pub fn find_case_entity_match_ids(entities: &[EntitySlice], text: &str) -> Vec<(
                 hit = true;
                 break;
             }
-            if crate::matching::text_tokens_mention_name(&hay_tokens, e.kind, trimmed) {
+            if mention_index.mentions_name(e.kind, trimmed) {
                 hit = true;
                 break;
             }
@@ -1462,24 +1492,28 @@ fn random_boundary_nonce() -> String {
     hex::encode(b)
 }
 
-/// Conservative token estimator tuned for both Latin and denser non-Latin
-/// scripts (Arabic, Cyrillic, CJK) so prompts never silently overflow `num_ctx`
-/// and drop the leading system prompt / prompt-injection boundary warning.
+/// Conservative token estimator tuned for Latin prose, digit/hex-heavy tables
+/// (wallet addresses, transaction hashes, IBANs — where modern tokenizers such
+/// as Qwen 3 and Gemma 3 spend ~1 token per digit), and denser non-Latin
+/// scripts (Arabic, Cyrillic, CJK) so prompts never silently overflow `num_ctx`.
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    let mut ascii_bytes = 0usize;
+    let mut ascii_digits = 0usize;
+    let mut ascii_other = 0usize;
     let mut non_ascii_chars = 0usize;
     for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii_bytes += 1;
+        if ch.is_ascii_digit() {
+            ascii_digits += 1;
+        } else if ch.is_ascii() {
+            ascii_other += 1;
         } else {
             non_ascii_chars += 1;
         }
     }
-    // ~3 ASCII bytes/token; ~1.1 tokens per non-ASCII char (conservative for Russian/Arabic/CJK).
-    (ascii_bytes.div_ceil(3) + non_ascii_chars.saturating_mul(11).div_ceil(10)).max(1)
+    // ~1 token per ASCII digit; ~3 other ASCII bytes/token; ~1.1 tokens per non-ASCII char.
+    (ascii_digits + ascii_other.div_ceil(3) + non_ascii_chars.saturating_mul(11).div_ceil(10)).max(1)
 }
 
 /// Truncate `text` on a valid UTF-8 character boundary so [`estimate_tokens`]
@@ -1491,16 +1525,19 @@ pub fn truncate_to_token_budget(text: &str, max_tokens: usize) -> &str {
     if estimate_tokens(text) <= max_tokens {
         return text;
     }
-    let mut ascii_bytes = 0usize;
+    let mut ascii_digits = 0usize;
+    let mut ascii_other = 0usize;
     let mut non_ascii_chars = 0usize;
     let mut last_ok = 0usize;
     for (idx, ch) in text.char_indices() {
-        if ch.is_ascii() {
-            ascii_bytes += 1;
+        if ch.is_ascii_digit() {
+            ascii_digits += 1;
+        } else if ch.is_ascii() {
+            ascii_other += 1;
         } else {
             non_ascii_chars += 1;
         }
-        let est = ascii_bytes.div_ceil(3) + non_ascii_chars.saturating_mul(11).div_ceil(10);
+        let est = ascii_digits + ascii_other.div_ceil(3) + non_ascii_chars.saturating_mul(11).div_ceil(10);
         if est > max_tokens {
             return &text[..last_ok];
         }
@@ -1522,32 +1559,24 @@ fn evidence_token_budget(config: &AiConfig, is_translation: bool, fixed_overhead
         // the remaining window for the translated output plus JSON wrapper.
         ctx.saturating_sub(fixed_overhead_tokens + 256) / 2
     } else {
-        let output_reserve = (ctx / 4).clamp(1024, 3072);
+        let output_reserve = (ctx / 4).clamp(1024, 4096);
         ctx.saturating_sub(fixed_overhead_tokens + output_reserve)
     };
     Some(available)
 }
 
 /// Compute the per-task output token cap (`num_predict` / `max_tokens`).
-fn task_max_output_tokens(config: &AiConfig, task: &AiTaskSnapshot, prompt_tokens: usize) -> u32 {
-    let ctx = config.effective_num_ctx() as usize;
-    let desired = match task {
-        AiTaskSnapshot::TranslateEvidence { .. } => {
-            // Translation output can be slightly longer than input + JSON wrapper.
-            (prompt_tokens.saturating_mul(13) / 10).clamp(2048, 16_384)
-        }
-        AiTaskSnapshot::ExtractEvidence { .. }
-        | AiTaskSnapshot::SuggestConnections { .. }
-        | AiTaskSnapshot::DraftClaims { .. }
-        | AiTaskSnapshot::StressTestClaim { .. }
-        | AiTaskSnapshot::AnalyzeSearch { .. } => 3072,
-        AiTaskSnapshot::ProposePlan { .. } | AiTaskSnapshot::ChatTurn { .. } => 2048,
-    };
+/// On local models with a configured `num_ctx`, lets the model use the full
+/// remaining context headroom (up to 16,384 tokens) instead of cutting off long
+/// extractions or chat replies early. On cloud backends, returns 0 so provider
+/// defaults (or `ANTHROPIC_MAX_TOKENS`) apply without artificial truncation.
+fn task_max_output_tokens(config: &AiConfig, _task: &AiTaskSnapshot, prompt_tokens: usize) -> u32 {
     if config.uses_num_ctx_budget() {
+        let ctx = config.effective_num_ctx() as usize;
         let remaining = ctx.saturating_sub(prompt_tokens + 128);
-        desired.min(remaining.max(512)) as u32
+        remaining.clamp(512, 16_384) as u32
     } else {
-        desired as u32
+        0
     }
 }
 
@@ -1914,6 +1943,7 @@ pub enum AiTaskSnapshot {
     },
     ChatTurn {
         user_message: String,
+        user_message_notice: Option<String>,
         history: Vec<ChatHistoryItem>,
         /// Used strictly for post-hoc deterministic case-entity cross-matching (not sent in the chat prompt).
         case_entities: Vec<EntitySlice>,
@@ -1922,6 +1952,7 @@ pub enum AiTaskSnapshot {
     },
     AnalyzeSearch {
         user_message: String,
+        user_message_notice: Option<String>,
         queries: Vec<SearchQuery>,
         case_entities: Vec<EntitySlice>,
     },
@@ -2442,14 +2473,14 @@ pub fn resolve_scope_entities(
 
     // Priority 2: Entities backed by or mentioned in the selected evidence (+ 1-hop neighborhood)
     if !selected_evidence.is_empty() {
-        let ev_texts: Vec<(String, Vec<String>)> = selected_evidence
+        let ev_texts: Vec<(String, crate::matching::MentionIndex)> = selected_evidence
             .iter()
             .filter_map(|eid| case.evidence_item(*eid))
             .filter_map(|ev| case.blobs.get(&ev.sha256))
             .filter(|bytes| !bytes.is_empty() && !bytes.iter().take(4096).any(|&b| b == 0))
             .map(|bytes| {
                 let s = String::from_utf8_lossy(bytes);
-                (s.to_lowercase(), crate::matching::text_tokens_for_mention(&s))
+                (s.to_lowercase(), crate::matching::MentionIndex::new(&s))
             })
             .collect();
 
@@ -2466,7 +2497,7 @@ pub fn resolve_scope_entities(
                 .iter()
                 .any(|p| p.evidence_ids.iter().any(|ev_id| selected_evidence.contains(ev_id)));
             let mentioned_in_text = !linked_by_prov
-                && ev_texts.iter().any(|(txt_lower, hay_tokens)| {
+                && ev_texts.iter().any(|(txt_lower, mention_idx)| {
                     [e.label.as_str(), e.value.as_str()]
                         .into_iter()
                         .chain(e.properties.iter().filter(|p| p.key == "alias").map(|p| p.value.as_str()))
@@ -2474,7 +2505,7 @@ pub fn resolve_scope_entities(
                             let trimmed = cand.trim();
                             let needle = trimmed.to_lowercase();
                             (needle.chars().count() >= 3 && contains_entity_mention(txt_lower, &needle))
-                                || crate::matching::text_tokens_mention_name(hay_tokens, e.kind, trimmed)
+                                || mention_idx.mentions_name(e.kind, trimmed)
                         })
                 });
             if linked_by_prov || mentioned_in_text {
@@ -2518,15 +2549,21 @@ fn collect_case_entities(case: &Case, preferred: &[Id], max: usize) -> Vec<Entit
 }
 
 /// Select up to `max` existing non-rejected case entities most relevant to
-/// `evidence_text`: entities mentioned in `evidence_text` (via cross-script &
-/// alias matching) and their 1-hop neighbors first, followed by highest-degree
-/// / most recent case entities.
-fn select_relevant_case_entities(case: &Case, evidence_text: &str, max: usize) -> Vec<EntitySlice> {
+/// `evidence_text`. Always includes entities already mentioned in `evidence_text`
+/// (via [`crate::matching::MentionIndex`]); when `include_unmentioned` is true
+/// (local models only), also includes 1-hop neighbors and highest-degree hubs
+/// up to `max` without leaking unrelated case entity names to cloud providers.
+fn select_relevant_case_entities(
+    case: &Case,
+    evidence_text: &str,
+    max: usize,
+    include_unmentioned: bool,
+) -> Vec<EntitySlice> {
     if case.entities.is_empty() || max == 0 {
         return Vec::new();
     }
     let lower = evidence_text.to_lowercase();
-    let hay_tokens = crate::matching::text_tokens_for_mention(evidence_text);
+    let mention_idx = crate::matching::MentionIndex::new(evidence_text);
     let mut chosen: Vec<&Entity> = Vec::new();
     for e in case.entities.iter().rev() {
         if chosen.len() >= max {
@@ -2542,29 +2579,31 @@ fn select_relevant_case_entities(case: &Case, evidence_text: &str, max: usize) -
                 let trimmed = cand.trim();
                 let needle = trimmed.to_lowercase();
                 (needle.chars().count() >= 3 && contains_entity_mention(&lower, &needle))
-                    || crate::matching::text_tokens_mention_name(&hay_tokens, e.kind, trimmed)
+                    || mention_idx.mentions_name(e.kind, trimmed)
             });
         if mentioned {
             chosen.push(e);
         }
     }
-    if !chosen.is_empty() {
-        append_connected_neighbors(case, &mut chosen, max);
-    }
-    if chosen.len() < max {
-        let mut rest: Vec<(&Entity, usize, usize)> = case
-            .entities
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.review.status != ReviewStatus::Rejected && !chosen.iter().any(|x| x.id == e.id))
-            .map(|(idx, e)| (e, case.relationships_of(e.id).count(), idx))
-            .collect();
-        rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-        for (e, _, _) in rest {
-            if chosen.len() >= max {
-                break;
+    if include_unmentioned {
+        if !chosen.is_empty() {
+            append_connected_neighbors(case, &mut chosen, max);
+        }
+        if chosen.len() < max {
+            let mut rest: Vec<(&Entity, usize, usize)> = case
+                .entities
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.review.status != ReviewStatus::Rejected && !chosen.iter().any(|x| x.id == e.id))
+                .map(|(idx, e)| (e, case.relationships_of(e.id).count(), idx))
+                .collect();
+            rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            for (e, _, _) in rest {
+                if chosen.len() >= max {
+                    break;
+                }
+                chosen.push(e);
             }
-            chosen.push(e);
         }
     }
     to_entity_slices(case, chosen, max)
@@ -2581,7 +2620,8 @@ pub fn build_extract_job(case: &Case, config: AiConfig, mask_cards: bool, eviden
         )));
     }
     let mut evidence = read_text_evidence(case, evidence_id, "E1", from, MAX_AI_EVIDENCE_BYTES, base_budget)?;
-    let known_entities = select_relevant_case_entities(case, &evidence.text, MAX_PROMPT_KNOWN_ENTITIES);
+    let local_model = is_config_local(&config);
+    let known_entities = select_relevant_case_entities(case, &evidence.text, MAX_PROMPT_KNOWN_ENTITIES, local_model);
     if let Some(total_avail) = base_budget {
         let mut hint_tokens = 0usize;
         let ids = detect_identifiers(&evidence.text);
@@ -2633,21 +2673,25 @@ pub fn build_connections_job(
             }
         }
     }
-    // Fill with newest non-AI text evidence items so "Suggest connections" works
-    // naturally across recent search bundles, captures, and lookup outputs.
-    for ev in case.evidence.iter().rev() {
-        if ev_ids.len() >= MAX_AI_EVIDENCE_ITEMS {
-            break;
-        }
-        if ev.kind == EvidenceKind::AiOutput || ev_ids.contains(&ev.id) {
-            continue;
-        }
-        let is_text = case
-            .blobs
-            .get(&ev.sha256)
-            .is_some_and(|b| !b.is_empty() && !b.iter().take(4096).any(|&x| x == 0));
-        if is_text {
-            ev_ids.push(ev.id);
+    // On local models, auto-fill up to 6 newest non-AI text evidence items so
+    // "Suggest connections" works naturally across recent captures and searches.
+    // On cloud models, only send evidence the analyst explicitly chose (or
+    // linked to selected entities) so unselected case texts never leave the machine.
+    if is_config_local(&config) {
+        for ev in case.evidence.iter().rev() {
+            if ev_ids.len() >= MAX_AI_EVIDENCE_ITEMS {
+                break;
+            }
+            if ev.kind == EvidenceKind::AiOutput || ev_ids.contains(&ev.id) {
+                continue;
+            }
+            let is_text = case
+                .blobs
+                .get(&ev.sha256)
+                .is_some_and(|b| !b.is_empty() && !b.iter().take(4096).any(|&x| x == 0));
+            if is_text {
+                ev_ids.push(ev.id);
+            }
         }
     }
 
@@ -3034,11 +3078,20 @@ pub fn build_chat_job(
     auto_run_search: bool,
 ) -> Result<AiJob, AiError> {
     let case_entities = collect_case_entities(case, selected_entities, 100);
-    let trimmed = truncate_utf8(user_message.trim(), MAX_CHAT_USER_BYTES);
+    let raw_trimmed = user_message.trim();
+    let max_bytes = if config.uses_num_ctx_budget() { MAX_CHAT_USER_BYTES } else { MAX_AI_TOTAL_BYTES };
+    let byte_capped = truncate_utf8(raw_trimmed, max_bytes);
     let capped_msg = match evidence_token_budget(&config, false, 1100) {
-        Some(tok) => truncate_to_token_budget(trimmed, tok.max(128)).to_string(),
-        None => trimmed.to_string(),
+        Some(tok) => truncate_to_token_budget(byte_capped, tok.max(128)).to_string(),
+        None => byte_capped.to_string(),
     };
+    let user_message_notice = (capped_msg.len() < raw_trimmed.len()).then(|| {
+        format!(
+            "Only the first {} KB of your {} KB message fit in the model's context.",
+            kilobytes(capped_msg.len()),
+            kilobytes(raw_trimmed.len())
+        )
+    });
     Ok(AiJob {
         settings: case.settings.clone(),
         config,
@@ -3046,6 +3099,7 @@ pub fn build_chat_job(
         read: Vec::new(),
         task: AiTaskSnapshot::ChatTurn {
             user_message: capped_msg,
+            user_message_notice,
             history: history.iter().rev().take(6).rev().cloned().collect(),
             case_entities,
             search_mode,
@@ -3066,7 +3120,16 @@ pub fn build_analyze_search_job(
         return Err(AiError::EmptyContext("No search queries to run.".into()));
     }
     let case_entities = collect_case_entities(case, selected_entities, 100);
-    let capped_msg = truncate_utf8(user_message.trim(), MAX_CHAT_USER_BYTES).to_string();
+    let raw_trimmed = user_message.trim();
+    let max_bytes = if config.uses_num_ctx_budget() { MAX_CHAT_USER_BYTES } else { MAX_AI_TOTAL_BYTES };
+    let capped_msg = truncate_utf8(raw_trimmed, max_bytes).to_string();
+    let user_message_notice = (capped_msg.len() < raw_trimmed.len()).then(|| {
+        format!(
+            "Only the first {} KB of your {} KB message fit in the model's context.",
+            kilobytes(capped_msg.len()),
+            kilobytes(raw_trimmed.len())
+        )
+    });
     Ok(AiJob {
         settings: case.settings.clone(),
         config,
@@ -3074,6 +3137,7 @@ pub fn build_analyze_search_job(
         read: Vec::new(),
         task: AiTaskSnapshot::AnalyzeSearch {
             user_message: capped_msg,
+            user_message_notice,
             queries,
             case_entities,
         },
@@ -3714,7 +3778,13 @@ pub fn execute_job_with(
     let workflow = job.task.workflow_code().to_string();
 
     // Handle AnalyzeSearch directly: run passive web/news queries first, then summarize & extract!
-    if let AiTaskSnapshot::AnalyzeSearch { user_message, queries, case_entities } = &job.task {
+    if let AiTaskSnapshot::AnalyzeSearch {
+        user_message,
+        user_message_notice,
+        queries,
+        case_entities,
+    } = &job.task
+    {
         let net = search_net.ok_or_else(|| AiError::Transport("network client unavailable for web/news search".into()))?;
         on_progress(AiProgress {
             phase: format!("Searching major engines ({} query/queries)...", queries.len()),
@@ -3728,6 +3798,7 @@ pub fn execute_job_with(
             host,
             started,
             user_message,
+            user_message_notice.as_deref(),
             case_entities,
             bundle,
             transport,
@@ -3741,6 +3812,7 @@ pub fn execute_job_with(
     // conversational replies never crash on JSON formatting.
     if let AiTaskSnapshot::ChatTurn {
         user_message,
+        user_message_notice,
         history,
         case_entities,
         search_mode,
@@ -3753,6 +3825,7 @@ pub fn execute_job_with(
             host,
             started,
             user_message,
+            user_message_notice.as_deref(),
             history,
             case_entities,
             *search_mode,
@@ -4105,6 +4178,7 @@ fn execute_open_chat(
     host: String,
     started: Instant,
     user_message: &str,
+    user_message_notice: Option<&str>,
     history: &[ChatHistoryItem],
     case_entities: &[EntitySlice],
     search_mode: ChatSearchMode,
@@ -4114,6 +4188,7 @@ fn execute_open_chat(
     api_key: Option<&str>,
     on_progress: &dyn Fn(AiProgress),
 ) -> Result<AiOutcome, AiError> {
+    let base_warnings: Vec<String> = user_message_notice.into_iter().map(str::to_string).collect();
     let detected_intent = match search_mode {
         ChatSearchMode::Always => Some(detect_search_intent(user_message).unwrap_or(SearchKind::Web)),
         ChatSearchMode::Auto => detect_search_intent(user_message),
@@ -4189,6 +4264,7 @@ fn execute_open_chat(
                     host,
                     started,
                     user_message,
+                    user_message_notice,
                     case_entities,
                     bundle,
                     transport,
@@ -4217,7 +4293,7 @@ fn execute_open_chat(
             search_bundle: None,
             search_hits: Vec::new(),
             engine_stats: Vec::new(),
-            search_warnings: Vec::new(),
+            search_warnings: base_warnings.clone(),
             entities: Vec::new(),
             relationships: Vec::new(),
             steps: Vec::new(),
@@ -4324,7 +4400,7 @@ fn execute_open_chat(
                     search_bundle: None,
                     search_hits: Vec::new(),
                     engine_stats: Vec::new(),
-                    search_warnings: Vec::new(),
+                    search_warnings: base_warnings.clone(),
                     entities: Vec::new(),
                     relationships: Vec::new(),
                     steps: Vec::new(),
@@ -4355,7 +4431,7 @@ fn execute_open_chat(
                     search_bundle: None,
                     search_hits: Vec::new(),
                     engine_stats: Vec::new(),
-                    search_warnings: Vec::new(),
+                    search_warnings: base_warnings.clone(),
                     entities: Vec::new(),
                     relationships: Vec::new(),
                     steps: Vec::new(),
@@ -4389,7 +4465,7 @@ fn execute_open_chat(
         search_bundle: None,
         search_hits: Vec::new(),
         engine_stats: Vec::new(),
-        search_warnings: Vec::new(),
+        search_warnings: base_warnings,
         entities: Vec::new(),
         relationships: Vec::new(),
         steps: Vec::new(),
@@ -4409,6 +4485,7 @@ fn analyze_search_bundle(
     host: String,
     started: Instant,
     user_message: &str,
+    user_message_notice: Option<&str>,
     case_entities: &[EntitySlice],
     bundle: SearchBundle,
     transport: &dyn AiTransport,
@@ -4416,7 +4493,8 @@ fn analyze_search_bundle(
     on_progress: &dyn Fn(AiProgress),
 ) -> Result<AiOutcome, AiError> {
     let engine_stats = bundle.engine_stats.clone();
-    let mut search_warnings = bundle.warnings.clone();
+    let mut search_warnings: Vec<String> = user_message_notice.into_iter().map(str::to_string).collect();
+    search_warnings.extend(bundle.warnings.clone());
     let title = format!(
         "Web/news search: {}",
         bundle.queries.iter().map(|q| q.query.as_str()).collect::<Vec<_>>().join("; ")
@@ -4477,8 +4555,9 @@ fn analyze_search_bundle(
         sanitize_display(truncate_utf8(user_message, MAX_CHAT_USER_BYTES))
     };
 
-    // Prioritize existing case entities that already appear in the search results,
-    // then fill with remaining case entities up to MAX_PROMPT_KNOWN_ENTITIES.
+    // Prioritize existing case entities that already appear in the search results.
+    // On local models, also fill with remaining case entities up to MAX_PROMPT_KNOWN_ENTITIES;
+    // on cloud models, send ONLY entities already mentioned in the search results.
     let pre_matched_ids: Vec<Id> = find_case_entity_match_ids(case_entities, &bundle.evidence_text)
         .into_iter()
         .map(|(id, _)| id)
@@ -4488,12 +4567,14 @@ fn analyze_search_bundle(
         .filter(|e| pre_matched_ids.contains(&e.id))
         .cloned()
         .collect();
-    for e in case_entities {
-        if prioritized_entities.len() >= MAX_PROMPT_KNOWN_ENTITIES {
-            break;
-        }
-        if !prioritized_entities.iter().any(|x| x.id == e.id) {
-            prioritized_entities.push(e.clone());
+    if is_config_local(&job.config) {
+        for e in case_entities {
+            if prioritized_entities.len() >= MAX_PROMPT_KNOWN_ENTITIES {
+                break;
+            }
+            if !prioritized_entities.iter().any(|x| x.id == e.id) {
+                prioritized_entities.push(e.clone());
+            }
         }
     }
     let search_budget = evidence_token_budget(&job.config, false, 900);
@@ -5240,7 +5321,7 @@ mod tests {
             };
             let job = build_analyze_search_job(&Case::new("Search", ""), AiConfig::default(), true, "What is known?", queries, &[]).unwrap();
             let transport = Reply(reply, Default::default());
-            let out = analyze_search_bundle(&job, true, "localhost".into(), Instant::now(), "What is known?", &[], bundle, &transport, None, &|_| {});
+            let out = analyze_search_bundle(&job, true, "localhost".into(), Instant::now(), "What is known?", None, &[], bundle, &transport, None, &|_| {});
             let AiOutcome::Chat(out) = out.unwrap() else { panic!("expected Chat") };
             (*out, transport.1.into_inner())
         };

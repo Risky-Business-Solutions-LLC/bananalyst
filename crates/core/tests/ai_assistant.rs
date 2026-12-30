@@ -2212,3 +2212,353 @@ fn suggest_connections_links_multiple_evidence_items_with_per_item_provenance() 
     let email_ent = case.entity(email).unwrap();
     assert!(email_ent.provenance.iter().any(|p| p.evidence_ids.contains(&ev2)));
 }
+
+#[test]
+fn large_case_import_and_accept_all_completes_quickly_without_resurrecting_deleted_links() {
+    use std::time::Instant;
+
+    let mut case = bananalyst_core::case::Case::new("Large Import Perf", "S.A.");
+    case.settings.results_per_lookup = 5_000;
+    for i in 0..200 {
+        case.add_entity_manual(EntityKind::Organisation, &format!("Harbor Holdings {i} Ltd"), None)
+            .unwrap();
+    }
+    let anchor = case.add_entity_manual(EntityKind::Person, "Igor Lazarev", None).unwrap();
+
+    let spec = bananalyst_core::lookup::LookupSpec {
+        id: "bulk-import".into(),
+        name: "Bulk Import".into(),
+        version: "1.0".into(),
+        description: "Bulk test".into(),
+        accepts: vec![EntityKind::Person],
+        contacts_target: false,
+        contact_note: String::new(),
+        source: "bulk-import".into(),
+        min_interval: std::time::Duration::from_millis(0),
+        docs: String::new(),
+        suggested_grade: None,
+    };
+    let run_id = case
+        .begin_run(&spec, vec![RunInput::new(Some(anchor), EntityKind::Person, "Igor Lazarev")])
+        .unwrap()
+        .run_id;
+    let results: Vec<_> = (0..2_000)
+        .map(|i| bananalyst_core::lookup::Draft {
+            item: ProposedItem::Entity {
+                kind: EntityKind::Organisation,
+                value: format!("Meridian Subsidiary {i:04} GmbH"),
+                label: None,
+                properties: Vec::new(),
+                links: vec![ProposedLink {
+                    kind: "affiliated_with".into(),
+                    direction: Direction::Incoming,
+                    other: EntityRef::Id { id: anchor },
+                    properties: Vec::new(),
+                }],
+            },
+            evidence: Vec::new(),
+            existing_evidence: Vec::new(),
+            quote: None,
+            span: None,
+        })
+        .collect();
+    let started = Instant::now();
+    case.complete_run(
+        run_id,
+        bananalyst_core::lookup::LookupOutput {
+            evidence: Vec::new(),
+            results,
+            notes: Vec::new(),
+        },
+    )
+    .unwrap();
+    case.decide_all(run_id, Decision::Accepted).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(case.entities.len(), 200 + 1 + 2_000);
+    assert_eq!(case.relationships.len(), 2_000);
+    assert!(
+        elapsed.as_secs_f32() < 3.0,
+        "2,000-row complete_run + decide_all must stay fast (took {:.2}s)",
+        elapsed.as_secs_f32()
+    );
+
+    // Deleted-link regression: accepting another result in the same run (or via accept_as_match)
+    // must NOT resurrect a link between two pre-existing entities that the analyst deleted.
+    let mut del_case = bananalyst_core::case::Case::new("Deleted Link Guard", "S.A.");
+    let alice = del_case.add_entity_manual(EntityKind::Person, "Alice Mercer", None).unwrap();
+    let bob = del_case.add_entity_manual(EntityKind::Organisation, "Northstar Corp", None).unwrap();
+    let run2 = del_case
+        .begin_run(&spec, vec![RunInput::new(Some(alice), EntityKind::Person, "Alice Mercer")])
+        .unwrap()
+        .run_id;
+    del_case
+        .complete_run(
+            run2,
+            bananalyst_core::lookup::LookupOutput {
+                evidence: Vec::new(),
+                results: vec![
+                    bananalyst_core::lookup::Draft {
+                        item: ProposedItem::Entity {
+                            kind: EntityKind::Person,
+                            value: "Alice Mercer".into(),
+                            label: None,
+                            properties: Vec::new(),
+                            links: vec![ProposedLink {
+                                kind: "director of".into(),
+                                direction: Direction::Outgoing,
+                                other: EntityRef::Key {
+                                    kind: EntityKind::Organisation,
+                                    value: "Northstar Corp".into(),
+                                },
+                                properties: Vec::new(),
+                            }],
+                        },
+                        evidence: Vec::new(),
+                        existing_evidence: Vec::new(),
+                        quote: None,
+                        span: None,
+                    },
+                    bananalyst_core::lookup::Draft {
+                        item: ProposedItem::Entity {
+                            kind: EntityKind::Organisation,
+                            value: "Northstar Corp".into(),
+                            label: None,
+                            properties: Vec::new(),
+                            links: Vec::new(),
+                        },
+                        evidence: Vec::new(),
+                        existing_evidence: Vec::new(),
+                        quote: None,
+                        span: None,
+                    },
+                    bananalyst_core::lookup::Draft {
+                        item: ProposedItem::Entity {
+                            kind: EntityKind::Organisation,
+                            value: "Northstar Corporation".into(),
+                            label: None,
+                            properties: Vec::new(),
+                            links: Vec::new(),
+                        },
+                        evidence: Vec::new(),
+                        existing_evidence: Vec::new(),
+                        quote: None,
+                        span: None,
+                    },
+                    bananalyst_core::lookup::Draft {
+                        item: ProposedItem::Entity {
+                            kind: EntityKind::Person,
+                            value: "Carol Vega".into(),
+                            label: None,
+                            properties: Vec::new(),
+                            links: Vec::new(),
+                        },
+                        evidence: Vec::new(),
+                        existing_evidence: Vec::new(),
+                        quote: None,
+                        span: None,
+                    },
+                ],
+                notes: Vec::new(),
+            },
+        )
+        .unwrap();
+    let res_ids: Vec<Id> = del_case.run(run2).unwrap().results.iter().map(|r| r.id).collect();
+    // Accept the first two results so Alice -> Northstar Corp is created.
+    del_case.decide_many(run2, &[res_ids[0], res_ids[1]], Decision::Accepted).unwrap();
+    let rel_id = del_case
+        .relationships
+        .iter()
+        .find(|r| r.from == alice && r.to == bob && r.kind == "director of")
+        .expect("initial link created")
+        .id;
+    // Analyst explicitly deletes the link.
+    assert_eq!(del_case.delete_relationships(&[rel_id]), 1);
+    assert!(del_case.relationships.is_empty());
+    // Accepting another result via decide_many or matching an alias via accept_as_match must NOT resurrect it.
+    del_case.decide_many(run2, &[res_ids[3]], Decision::Accepted).unwrap();
+    assert!(del_case.relationships.is_empty(), "decide_many resurrected a deleted link");
+    del_case.accept_as_match(run2, res_ids[2], bob).unwrap();
+    assert!(del_case.relationships.is_empty(), "accept_as_match resurrected a deleted link");
+}
+
+#[test]
+fn large_text_entity_mention_and_extraction_prep_is_fast() {
+    use std::time::Instant;
+
+    let mut case = bananalyst_core::case::Case::new("Large Text Mention Perf", "S.A.");
+    case.set_ai_settings(true, true);
+    let igor = case.add_entity_manual(EntityKind::Person, "Igor Lazarev", None).unwrap();
+    let org = case.add_entity_manual(EntityKind::Organisation, "Severny Put LLC", None).unwrap();
+    for i in 0..450 {
+        case.add_entity_manual(EntityKind::Organisation, &format!("Baltic Logistics Group {i} SA"), None)
+            .unwrap();
+    }
+    let mut big_text = "Quarterly shipping manifest entry: container cleared at terminal with routine customs inspection.\n".repeat(2_000);
+    big_text.push_str("\nДиректор ООО «Северный Путь» Игорь Валентинович Лазарев подписал накладную.\n");
+    assert!(big_text.len() > 190_000);
+    let ev = case.add_pasted_text("200KB Manifest", &big_text);
+
+    let started = Instant::now();
+    let job = ai::build_extract_job(&case, AiConfig::default(), true, ev, 0).unwrap();
+    let slices: Vec<ai::EntitySlice> = case
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ai::EntitySlice {
+            tag: format!("E{}", i + 1),
+            id: e.id,
+            kind: e.kind,
+            label: e.label.clone(),
+            value: e.value.clone(),
+            aliases: Vec::new(),
+            degree: 0,
+        })
+        .collect();
+    let hits = ai::find_case_entity_match_ids(&slices, &big_text);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed.as_secs_f32() < 3.0,
+        "200 KB text x 452 entities must stay fast (took {:.2}s)",
+        elapsed.as_secs_f32()
+    );
+    assert!(hits.iter().any(|(id, _)| *id == igor), "must still catch cross-script person mention: {hits:?}");
+    assert!(hits.iter().any(|(id, _)| *id == org), "must still catch cross-script org mention: {hits:?}");
+    let _ = job;
+}
+
+#[test]
+fn digit_heavy_token_estimator_and_chat_truncation_notice() {
+    // 24 KB of wallet addresses & transaction rows (dense ASCII digits) must estimate conservatively.
+    let wallet_line = "2026-04-12 14:22:09,tx_9847162534109823,0x742d35cc6634c0532925a3b844bc454e4438f44e,184920.55\n";
+    let table = wallet_line.repeat(260);
+    assert!(table.len() >= 24_000);
+    let est = ai::estimate_tokens(&table);
+    assert!(est >= 15_000, "digit-heavy 24 KB table must estimate >= 15k tokens, got {est}");
+
+    // Local chat trims messages past 24 KB and reports an explicit visible notice.
+    let mut case = bananalyst_core::case::Case::new("Chat Trim", "S.A.");
+    case.set_ai_settings(true, false);
+    let long_msg = "Investigate wire transfer batch record 4491827364550019.\n".repeat(550);
+    assert!(long_msg.len() > 30_000);
+
+    let local_job = ai::build_chat_job(&case, AiConfig::default(), true, &long_msg, &[], &[], ai::ChatSearchMode::Off, false).unwrap();
+    let local_transport = MockTransport::new("Reviewed the provided records.");
+    let AiOutcome::Chat(local_out) = ai::execute_job(&local_job, &local_transport, None).unwrap() else {
+        panic!("expected Chat");
+    };
+    assert!(
+        local_out.search_warnings.iter().any(|w| w.contains("fit in the model's context")),
+        "trimmed local chat message must warn the analyst: {:?}",
+        local_out.search_warnings
+    );
+
+    // Cloud chat accepts up to 48 KB whole without truncating a 30 KB message.
+    let cloud_cfg = AiConfig {
+        backend: AiBackend::OpenAi,
+        base_url: "https://api.openai.com".into(),
+        model: "gpt-4o-mini".into(),
+        num_ctx: None,
+    };
+    let cloud_job = ai::build_chat_job(&case, cloud_cfg, true, &long_msg, &[], &[], ai::ChatSearchMode::Off, false).unwrap();
+    let cloud_transport = MockTransport::new("Reviewed all 30 KB.");
+    let AiOutcome::Chat(cloud_out) = ai::execute_job(&cloud_job, &cloud_transport, None).unwrap() else {
+        panic!("expected Chat");
+    };
+    assert!(
+        cloud_out.search_warnings.is_empty(),
+        "30 KB cloud chat message should fit whole without truncation warning: {:?}",
+        cloud_out.search_warnings
+    );
+}
+
+#[test]
+fn cloud_models_do_not_receive_unmentioned_case_entities_or_unselected_evidence() {
+    let mut case = bananalyst_core::case::Case::new("Cloud OPSEC Scoping", "S.A.");
+    case.set_ai_settings(true, false);
+    let igor = case.add_entity_manual(EntityKind::Person, "Igor Lazarev", None).unwrap();
+    let _secret = case.add_entity_manual(EntityKind::Organisation, "Project Obsidian Secret Client", None).unwrap();
+
+    let ev1 = case.add_pasted_text("Public filing", "Igor Lazarev is listed as sole director of Meridian Freight Ltd.");
+    let _ev2 = case.add_pasted_text("Classified Whistleblower Note", "Confidential source codename NIGHTJAR met at Zurich airport.");
+
+    let cloud_cfg = AiConfig {
+        backend: AiBackend::OpenAi,
+        base_url: "https://api.openai.com".into(),
+        model: "gpt-4o-mini".into(),
+        num_ctx: None,
+    };
+
+    // 1. Extraction on a cloud model only includes entities mentioned in ev1, never unmentioned case entities.
+    let extract_job = ai::build_extract_job(&case, cloud_cfg.clone(), true, ev1, 0).unwrap();
+    let extract_transport = MockTransport::new(r#"{"entities":[],"relationships":[]}"#);
+    let _ = ai::execute_job(&extract_job, &extract_transport, None).unwrap();
+    let sent_extract = &extract_transport.prompts()[0];
+    assert!(sent_extract.contains("Igor Lazarev"), "mentioned entity should be kept");
+    assert!(
+        !sent_extract.contains("Project Obsidian Secret Client"),
+        "unmentioned case entity must NEVER be sent to a cloud model"
+    );
+
+    // 2. SuggestConnections on a cloud model only sends explicitly selected evidence, never auto-filling unselected texts.
+    let conn_job = ai::build_connections_job(&case, cloud_cfg, true, &[ev1], &[igor], None).unwrap();
+    let conn_transport = MockTransport::new(r#"{"summary":"Done","entities":[],"relationships":[]}"#);
+    let AiOutcome::SuggestedConnections(conn_out) = ai::execute_job(&conn_job, &conn_transport, None).unwrap() else {
+        panic!("expected SuggestedConnections");
+    };
+    let sent_conn = &conn_transport.prompts()[0];
+    assert_eq!(conn_out.evidence_ids, vec![ev1]);
+    assert!(
+        !sent_conn.contains("NIGHTJAR") && !sent_conn.contains("Classified Whistleblower Note"),
+        "unselected case evidence must NEVER be auto-filled to a cloud model"
+    );
+}
+
+#[test]
+fn loopback_ollama_length_cutoff_and_output_headroom_are_handled() {
+    let net = bananalyst_core::net::Net::new();
+    let transport = ai::HttpTransport { net: &net, cancel: None };
+    let mut case = bananalyst_core::case::Case::new("Cutoff Check", "S.A.");
+    case.set_ai_settings(true, true);
+    let ev = case.add_pasted_text("Short note", "Igor Lazarev directs Meridian Freight Ltd.");
+
+    // Mock Ollama returning done_reason: "length" (hit output token cap).
+    let (base_url, requests) = ai_server(|path, _| match path {
+        "/api/show" => (200, r#"{"modelfile":"FROM qwen3.5:9b"}"#.into()),
+        "/api/ps" => (200, r#"{"models":[]}"#.into()),
+        "/api/chat" => (
+            200,
+            "{\"message\":{\"content\":\"Partial answer that stopped mid-sentence\"},\"done\":true,\"done_reason\":\"length\"}\n".into(),
+        ),
+        _ => (404, "{}".into()),
+    });
+    let cfg = AiConfig {
+        backend: AiBackend::Ollama,
+        base_url,
+        model: "qwen3.5:9b".into(),
+        num_ctx: Some(25_000),
+    };
+
+    // 1. JSON task (ExtractEvidence) must return AiError::CutOff, not silently accept partial output.
+    let extract_job = ai::build_extract_job(&case, cfg.clone(), true, ev, 0).unwrap();
+    let err = ai::execute_job(&extract_job, &transport, None).unwrap_err();
+    assert!(matches!(err, AiError::CutOff), "expected AiError::CutOff on done_reason=length JSON task, got {err:?}");
+
+    // Verify num_predict uses remaining num_ctx headroom (> 3072) rather than an artificial 2048/3072 cap.
+    let reqs = requests.lock().unwrap();
+    let (_, chat_body) = reqs.iter().find(|(p, _)| p == "/api/chat").unwrap();
+    let num_predict = chat_body["options"]["num_predict"].as_u64().unwrap_or(0);
+    assert!(num_predict > 8_000, "local 25k num_ctx extract should get full remaining headroom, got num_predict={num_predict}");
+    drop(reqs);
+
+    // 2. Plain-text ChatTurn must append a visible cutoff notice rather than silently ending mid-sentence.
+    let chat_job = ai::build_chat_job(&case, cfg, true, "Summarize this case.", &[], &[], ai::ChatSearchMode::Off, false).unwrap();
+    let AiOutcome::Chat(chat_out) = ai::execute_job(&chat_job, &transport, None).unwrap() else {
+        panic!("expected Chat");
+    };
+    assert!(
+        chat_out.reply_text.contains("output length limit and was cut off"),
+        "truncated chat reply must display a visible cutoff notice: {}",
+        chat_out.reply_text
+    );
+}

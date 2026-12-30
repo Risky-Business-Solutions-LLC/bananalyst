@@ -462,6 +462,7 @@ pub enum Action {
     ExportSvg,
     // AI Assistant (Milestone 3B & 4)
     AiEnable,
+    EnableLocalModelsOnly,
     // The assistant reads a long text in parts, each from the byte `from` on.
     AiExtract { evidence_id: Id, from: usize },
     AiSuggestConnections { evidence_ids: Vec<Id>, entity_ids: Vec<Id> },
@@ -645,6 +646,8 @@ pub struct App {
     pub last_window_saved: Option<prefs::WindowBounds>,
     /// Last time window bounds were polled.
     pub window_checked_at: Instant,
+    /// Whether the analyst dismissed the case-start cloud AI exfiltration warning banner for this case opening.
+    pub cloud_exfil_banner_dismissed: bool,
 }
 
 impl App {
@@ -713,6 +716,7 @@ impl App {
             pending_startup_update_check,
             last_window_saved,
             window_checked_at: Instant::now(),
+            cloud_exfil_banner_dismissed: false,
         };
         app.reload_tools();
         // Check in the background that the tools found really start (a
@@ -1510,6 +1514,7 @@ impl App {
         self.queue = queue::QueueState::default();
         self.views = views::ViewsState::default();
         self.view = View::Canvas;
+        self.cloud_exfil_banner_dismissed = false;
         if !is_sample && !case.analyst.is_empty() {
             self.prefs.analyst = case.analyst.clone();
             self.prefs.save();
@@ -2741,6 +2746,15 @@ impl App {
                         "AI assistant enabled for this case"
                     };
                     self.toast(msg, Tone::Info);
+                }
+            }
+            Action::EnableLocalModelsOnly => {
+                if let Some(doc) = &mut self.doc {
+                    let ai_on = doc.case.settings.ai_enabled;
+                    doc.case.set_ai_settings(ai_on, true);
+                    self.cloud_exfil_banner_dismissed = true;
+                    self.mark_dirty();
+                    self.toast("Locked case to local models only (127.0.0.1 / localhost)", Tone::Info);
                 }
             }
             Action::AiExtract { evidence_id, from } => {

@@ -806,9 +806,12 @@ impl Case {
                 }
             }
         }
-        for r in &mut results {
-            if let ProposedItem::Entity { kind, value, label, .. } = &r.item {
-                r.possible_matches = crate::matching::possible_matches(self, *kind, value, label.as_deref());
+        if results.iter().any(|r| matches!(&r.item, ProposedItem::Entity { kind, .. } if crate::matching::is_name_kind(*kind))) {
+            let index = crate::matching::NameIndex::new(self);
+            for r in &mut results {
+                if let ProposedItem::Entity { kind, value, label, .. } = &r.item {
+                    r.possible_matches = index.possible_matches(self, *kind, value, label.as_deref());
+                }
             }
         }
         let run = LookupRun {
@@ -947,9 +950,12 @@ impl Case {
                 });
             }
         }
-        for r in &mut results {
-            if let ProposedItem::Entity { kind, value, label, .. } = &r.item {
-                r.possible_matches = crate::matching::possible_matches(self, *kind, value, label.as_deref());
+        if results.iter().any(|r| matches!(&r.item, ProposedItem::Entity { kind, .. } if crate::matching::is_name_kind(*kind))) {
+            let index = crate::matching::NameIndex::new(self);
+            for r in &mut results {
+                if let ProposedItem::Entity { kind, value, label, .. } = &r.item {
+                    r.possible_matches = index.possible_matches(self, *kind, value, label.as_deref());
+                }
             }
         }
         let inputs: Vec<RunInput> = out
@@ -1893,14 +1899,18 @@ impl Case {
                 "Showing the first {limit} of {total_entities} results (the results-per-lookup limit). The full response is kept as evidence."
             ));
         }
+        let name_index = drafts
+            .iter()
+            .any(|d| matches!(&d.item, ProposedItem::Entity { kind, .. } if crate::matching::is_name_kind(*kind)))
+            .then(|| crate::matching::NameIndex::new(self));
         let results: Vec<ProposedResult> = drafts
             .into_iter()
             .map(|d| {
-                let possible_matches = match &d.item {
-                    ProposedItem::Entity { kind, value, label, .. } => {
-                        crate::matching::possible_matches(self, *kind, value, label.as_deref())
+                let possible_matches = match (&name_index, &d.item) {
+                    (Some(idx), ProposedItem::Entity { kind, value, label, .. }) => {
+                        idx.possible_matches(self, *kind, value, label.as_deref())
                     }
-                    ProposedItem::Properties { .. } => Vec::new(),
+                    _ => Vec::new(),
                 };
                 ProposedResult {
                     possible_matches,
@@ -2070,6 +2080,7 @@ impl Case {
             .map(|(i, _)| i)
             .collect();
         let mut touched_entities = Vec::new();
+        let mut newly_created: HashSet<Id> = HashSet::new();
         let mut decided = Vec::new();
         for ri in order {
             let result = self.runs[run_idx].results[ri].clone();
@@ -2077,9 +2088,13 @@ impl Case {
             if decision == Decision::Accepted {
                 let prov = self.result_provenance(run_idx, &result);
                 let suggested = self.runs[run_idx].suggested_grade;
+                let entities_before = self.entities.len();
                 if let Some(id) = self.apply_item(&result.item, prov, suggested) {
                     touched_entities.push(id);
                     accepted_id = Some(id);
+                    if self.entities.len() > entities_before {
+                        newly_created.insert(id);
+                    }
                 }
             }
             let analyst = self.analyst.clone();
@@ -2089,9 +2104,9 @@ impl Case {
             r.decided_at = Some(Utc::now());
             r.accepted_entity_id = accepted_id;
             decided.push(r.id);
-            if let Some(id) = accepted_id {
-                self.apply_accepted_run_links(run_idx, id);
-            }
+        }
+        if decision == Decision::Accepted && !newly_created.is_empty() {
+            self.apply_accepted_run_links(run_idx, &newly_created);
         }
         if !decided.is_empty() {
             let action = if decision == Decision::Accepted { "results_accepted" } else { "results_rejected" };
@@ -2101,21 +2116,32 @@ impl Case {
     }
 
     /// Replay outgoing links from previously accepted/matched results in
-    /// `run_idx` whose target now resolves to `resolved_entity_id`, so deciding
-    /// Review Queue items in any order never silently drops relationships.
-    fn apply_accepted_run_links(&mut self, run_idx: usize, resolved_entity_id: Id) {
+    /// `run_idx` whose target just became resolvable via `newly_created`,
+    /// running once per batch so deciding Review Queue items in any order
+    /// connects links in O(N) without resurrecting links deleted on existing items.
+    fn apply_accepted_run_links(&mut self, run_idx: usize, newly_created: &HashSet<Id>) {
+        if newly_created.is_empty() {
+            return;
+        }
         let suggested = self.runs[run_idx].suggested_grade;
-        let accepted: Vec<ProposedResult> = self.runs[run_idx]
+        // Collect only the indices of accepted results that carry outgoing links.
+        let candidates: Vec<usize> = self.runs[run_idx]
             .results
             .iter()
-            .filter(|r| r.decision == Decision::Accepted)
-            .cloned()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                if r.decision != Decision::Accepted {
+                    return None;
+                }
+                match &r.item {
+                    ProposedItem::Entity { links, .. } if !links.is_empty() => Some(i),
+                    _ => None,
+                }
+            })
             .collect();
-        for res in accepted {
+        for ci in candidates {
+            let res = self.runs[run_idx].results[ci].clone();
             let ProposedItem::Entity { kind, value, links, .. } = &res.item else { continue };
-            if links.is_empty() {
-                continue;
-            }
             let Some(src_id) = res
                 .accepted_entity_id
                 .filter(|id| self.entity(*id).is_some())
@@ -2123,17 +2149,18 @@ impl Case {
             else {
                 continue;
             };
-            let prov = self.result_provenance(run_idx, &res);
+            let mut prov: Option<Provenance> = None;
             for link in links {
                 let Some(other) = self.resolve(&link.other) else { continue };
-                if other != resolved_entity_id || other == src_id {
+                if !newly_created.contains(&other) || other == src_id {
                     continue;
                 }
+                let p = prov.get_or_insert_with(|| self.result_provenance(run_idx, &res)).clone();
                 let (from, to) = match link.direction {
                     Direction::Outgoing => (src_id, other),
                     Direction::Incoming => (other, src_id),
                 };
-                self.upsert_relationship(&link.kind, from, to, &link.properties, prov.clone(), suggested);
+                self.upsert_relationship(&link.kind, from, to, &link.properties, p, suggested);
             }
         }
     }
@@ -2156,6 +2183,25 @@ impl Case {
         if target.review.status == ReviewStatus::Rejected {
             return Err(CaseError::Invalid("cannot match a proposed result to a rejected entity".into()));
         }
+        // Snapshot links on previously accepted results in this run that are
+        // currently UNRESOLVED, so adding the new alias replays only links that
+        // just became resolvable — never resurrecting links the analyst deleted.
+        let previously_unresolved: Vec<(usize, usize)> = self.runs[run_idx]
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.decision == Decision::Accepted)
+            .flat_map(|(ci, r)| match &r.item {
+                ProposedItem::Entity { links, .. } => links
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, link)| self.resolve(&link.other).is_none())
+                    .map(move |(li, _)| (ci, li))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+
         let norm_val = kind.normalise(value);
         let mut names: Vec<String> = Vec::new();
         for cand in [Some(value.as_str()), Some(norm_val.as_str()), label.as_deref()].into_iter().flatten() {
@@ -2187,7 +2233,31 @@ impl Case {
         r.decided_by = Some(analyst);
         r.decided_at = Some(Utc::now());
         r.accepted_entity_id = Some(entity_id);
-        self.apply_accepted_run_links(run_idx, entity_id);
+        for (ci, li) in previously_unresolved {
+            let res = self.runs[run_idx].results[ci].clone();
+            let ProposedItem::Entity { kind, value, links, .. } = &res.item else { continue };
+            let Some(link) = links.get(li) else { continue };
+            let Some(other) = self.resolve(&link.other) else { continue };
+            if other != entity_id {
+                continue;
+            }
+            let Some(src_id) = res
+                .accepted_entity_id
+                .filter(|id| self.entity(*id).is_some())
+                .or_else(|| self.resolve(&EntityRef::Key { kind: *kind, value: value.clone() }))
+            else {
+                continue;
+            };
+            if src_id == other {
+                continue;
+            }
+            let p = self.result_provenance(run_idx, &res);
+            let (from, to) = match link.direction {
+                Direction::Outgoing => (src_id, other),
+                Direction::Incoming => (other, src_id),
+            };
+            self.upsert_relationship(&link.kind, from, to, &link.properties, p, suggested);
+        }
         self.log("result_matched_to_entity", json!({"run_id": run_id, "result_id": result_id, "entity_id": entity_id, "aliases": names}));
         Ok(())
     }

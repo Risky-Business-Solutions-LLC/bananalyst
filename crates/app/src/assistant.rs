@@ -542,7 +542,8 @@ fn show_chat(
             );
         }
         if !out.search_warnings.is_empty() {
-            ui.label(RichText::new(format!("Engine notes: {}", out.search_warnings.join("; "))).small().color(c(p.text_muted)));
+            let prefix = if out.mode == ChatReplyMode::Answered { "Note" } else { "Engine notes" };
+            ui.label(RichText::new(format!("{prefix}: {}", out.search_warnings.join("; "))).small().color(c(p.text_muted)));
         }
         if !out.matched_case_entities.is_empty() {
             ui.add_space(style::tokens::SP1);
