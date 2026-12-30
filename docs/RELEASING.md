@@ -74,7 +74,7 @@ A [release approver](../CODE_SIGNING_POLICY.md) downloads the files of the draft
 them. `V` is the version:
 
 ```sh
-V=1.2.1
+V=1.2.2
 export GH_REPO=Risky-Business-Solutions-LLC/bananalyst
 gh release download "v$V" --dir "release-$V" && cd "release-$V"
 shasum -a 256 --check SHA256SUMS.txt
