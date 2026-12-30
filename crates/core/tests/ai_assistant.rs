@@ -2562,3 +2562,45 @@ fn loopback_ollama_length_cutoff_and_output_headroom_are_handled() {
         chat_out.reply_text
     );
 }
+
+#[test]
+fn local_models_only_pauses_auto_web_search_for_approval() {
+    let mut case = bananalyst_core::case::Case::new("Local Search Gate", "S.A.");
+    case.set_ai_settings(true, true);
+
+    let reply = serde_json::json!({
+        "queries": [
+            {
+                "source": "news",
+                "query": "Meridian Freight sanctions",
+                "recent_only": true,
+                "rationale": "Check recent news"
+            }
+        ]
+    })
+    .to_string();
+    let transport = MockTransport::new(reply);
+    let net = bananalyst_core::net::Net::offline();
+    let job = ai::build_chat_job(
+        &case,
+        AiConfig::default(),
+        true,
+        "Run a recent news search on Meridian Freight sanctions",
+        &[],
+        &[],
+        ai::ChatSearchMode::Auto,
+        true,
+    )
+    .unwrap();
+    let AiOutcome::Chat(out) = ai::execute_job_with(&job, &transport, Some(&net), None, &|_| {}).unwrap() else {
+        panic!("expected Chat outcome");
+    };
+    assert_eq!(out.mode, ai::ChatReplyMode::SearchProposed, "Local models only must pause auto web search for 1-click approval");
+    assert_eq!(out.proposed_searches.len(), 1);
+    assert!(out.search_hits.is_empty(), "must not execute external search automatically");
+    assert!(
+        out.reply_text.contains("Local models only is on"),
+        "reply text should explain why approval is required: {}",
+        out.reply_text
+    );
+}

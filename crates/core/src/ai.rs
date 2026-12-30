@@ -3103,7 +3103,7 @@ pub fn build_chat_job(
             history: history.iter().rev().take(6).rev().cloned().collect(),
             case_entities,
             search_mode,
-            auto_run_search,
+            auto_run_search: auto_run_search && !case.settings.local_models_only,
         },
     })
 }
@@ -4249,7 +4249,7 @@ fn execute_open_chat(
             }
         }
 
-        if auto_run_search {
+        if auto_run_search && !job.settings.local_models_only {
             if let Some(net) = search_net {
                 let q_preview = queries.iter().map(|q| q.query.as_str()).collect::<Vec<_>>().join(", ");
                 on_progress(AiProgress {
@@ -4285,10 +4285,15 @@ fn execute_open_chat(
             0,
             started.elapsed().as_millis() as u64,
         );
+        let reply_text = if job.settings.local_models_only {
+            "Local models only is on for this case \u{2014} review and approve the query below before contacting external search engines.".into()
+        } else {
+            "Ready to search major engines with the query below.".into()
+        };
         return Ok(AiOutcome::Chat(Box::new(AiChatOutcome {
             mode: ChatReplyMode::SearchProposed,
             user_message: user_message.to_string(),
-            reply_text: "Ready to search major engines with the query below.".into(),
+            reply_text,
             proposed_searches: queries,
             search_bundle: None,
             search_hits: Vec::new(),
@@ -4621,7 +4626,12 @@ fn analyze_search_bundle(
         thinking_delta: String::new(),
         content_delta: String::new(),
     });
-    let raw_response = transport.complete_with_options(&job.config, &system, &user, api_key, &req_opts, on_progress)?;
+    // An answer that broke off must not cost the results that were just captured: the fallback below keeps them.
+    let (raw_response, cut_off) = match transport.complete_with_options(&job.config, &system, &user, api_key, &req_opts, on_progress) {
+        Ok(text) => (text, false),
+        Err(AiError::CutOff) => (String::new(), true),
+        Err(e) => return Err(e),
+    };
 
     on_progress(AiProgress {
         phase: "Verifying proposed entities against captured search text...".into(),
@@ -4629,7 +4639,8 @@ fn analyze_search_bundle(
         content_delta: String::new(),
     });
 
-    let (summary, found_ents, found_rels, dropped) = match extract_json_value(&raw_response) {
+    let parsed = if cut_off { Err(AiError::CutOff) } else { extract_json_value(&raw_response) };
+    let (summary, found_ents, found_rels, dropped) = match parsed {
         Ok(parsed) => {
             let summary = parsed
                 .get("summary")
@@ -5334,5 +5345,56 @@ mod tests {
         assert!(sent.contains("0001: ") && sent.contains("0700: "), "all of it is sent");
         let (out, _) = ask(1, &summary[..30]);
         assert!(out.reply_text.starts_with("Captured 1 search result(s). The model's answer broke off"), "{}", out.reply_text);
+    }
+
+    #[test]
+    fn analyze_search_bundle_keeps_results_when_model_hits_length_limit() {
+        struct CutOffTransport;
+        impl AiTransport for CutOffTransport {
+            fn complete(&self, _: &AiConfig, _: &str, _: &str, _: Option<&str>) -> Result<String, AiError> {
+                Err(AiError::CutOff)
+            }
+        }
+        let queries = vec![SearchQuery { kind: SearchKind::News, query: "ledger".into(), recent_only: false, rationale: String::new() }];
+        let hit = SearchHit {
+            tag: "S1".into(),
+            source: "Bing News".into(),
+            title: "Ledger".into(),
+            url: "https://news.example/1".into(),
+            published: None,
+            snippet: String::new(),
+        };
+        let bundle = SearchBundle {
+            queries: queries.clone(),
+            hits: vec![hit],
+            warnings: Vec::new(),
+            engine_stats: Vec::new(),
+            evidence_text: "S1: The ledger of that week had missing pages.\n".into(),
+            source_urls: vec!["https://news.example/1".into()],
+        };
+        let job = build_analyze_search_job(&Case::new("Search", ""), AiConfig::default(), true, "What is known?", queries, &[]).unwrap();
+        let out = analyze_search_bundle(
+            &job,
+            true,
+            "localhost".into(),
+            Instant::now(),
+            "What is known?",
+            None,
+            &[],
+            bundle,
+            &CutOffTransport,
+            None,
+            &|_| {},
+        )
+        .expect("AiError::CutOff must preserve captured search results instead of failing the run");
+        let AiOutcome::Chat(out) = out else { panic!("expected Chat") };
+        assert_eq!(out.mode, ChatReplyMode::SearchAnalyzed);
+        assert_eq!(out.search_hits.len(), 1);
+        assert!(out.search_bundle.is_some());
+        assert!(
+            out.reply_text.starts_with("Captured 1 search result(s). The model's answer broke off"),
+            "unexpected summary: {}",
+            out.reply_text
+        );
     }
 }

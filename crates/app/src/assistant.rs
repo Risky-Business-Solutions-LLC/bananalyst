@@ -429,13 +429,19 @@ fn show_chat(
         }
     });
     if app.assistant.search_mode != ChatSearchMode::Off {
-        let mut ask_first = !app.assistant.auto_run_search;
-        if ui
-            .checkbox(&mut ask_first, "Review search queries before running")
-            .on_hover_text("When checked, proposed search queries pause for your one-click approval before contacting search engines.")
-            .changed()
-        {
-            app.assistant.auto_run_search = !ask_first;
+        if case.settings.local_models_only {
+            let mut ask_first = true;
+            ui.add_enabled(false, egui::Checkbox::new(&mut ask_first, "Review search queries before running (required by Local models only)"))
+                .on_disabled_hover_text("While Local models only is on for this case, proposed web search queries always pause for your one-click approval before contacting search engines.");
+        } else {
+            let mut ask_first = !app.assistant.auto_run_search;
+            if ui
+                .checkbox(&mut ask_first, "Review search queries before running")
+                .on_hover_text("When checked, proposed search queries pause for your one-click approval before contacting search engines.")
+                .changed()
+            {
+                app.assistant.auto_run_search = !ask_first;
+            }
         }
     }
 
